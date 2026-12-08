@@ -5935,8 +5935,11 @@ type CreateSshSessionRequest struct {
 	// Workspace scope. Only a named workspace selection is accepted.
 	WorkspaceScope *datamodelv1.WorkspaceSelector `protobuf:"bytes,3,opt,name=workspace_scope,json=workspaceScope,proto3" json:"workspace_scope,omitempty"`
 	Sandbox        string                         `protobuf:"bytes,1,opt,name=sandbox,proto3" json:"sandbox,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// Optional nested organization runtime id. Empty selects the legacy
+	// sandbox-level runtime.
+	OrgId         string `protobuf:"bytes,4,opt,name=org_id,json=orgId,proto3" json:"org_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *CreateSshSessionRequest) Reset() {
@@ -5983,6 +5986,13 @@ func (x *CreateSshSessionRequest) GetSandbox() string {
 	return ""
 }
 
+func (x *CreateSshSessionRequest) GetOrgId() string {
+	if x != nil {
+		return x.OrgId
+	}
+	return ""
+}
+
 // Create SSH session response.
 //
 // Fields are interpolated into an SSH `ProxyCommand` string that OpenSSH
@@ -5994,6 +6004,9 @@ type CreateSshSessionResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Sandbox id. [A-Za-z0-9._-]{1,128}.
 	SandboxId string `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
+	// Optional nested organization runtime id. Empty selects the legacy
+	// sandbox-level runtime.
+	OrgId string `protobuf:"bytes,9,opt,name=org_id,json=orgId,proto3" json:"org_id,omitempty"`
 	// Session token for the gateway tunnel. URL-safe ASCII
 	// ([A-Za-z0-9._~+/=-]) up to 4096 bytes. No shell metacharacters or
 	// whitespace.
@@ -6047,6 +6060,13 @@ func (*CreateSshSessionResponse) Descriptor() ([]byte, []int) {
 func (x *CreateSshSessionResponse) GetSandboxId() string {
 	if x != nil {
 		return x.SandboxId
+	}
+	return ""
+}
+
+func (x *CreateSshSessionResponse) GetOrgId() string {
+	if x != nil {
+		return x.OrgId
 	}
 	return ""
 }
@@ -6776,11 +6796,16 @@ type ExecSandboxRequest struct {
 	// sourced by them) are applied. When true, the command runs without those
 	// files (`bash -c`), for automation that needs predictable startup behavior.
 	NoLoginShell bool `protobuf:"varint,10,opt,name=no_login_shell,json=noLoginShell,proto3" json:"no_login_shell,omitempty"`
+	// Optional nested organization runtime id. Empty selects the legacy
+	// sandbox-level runtime.
+	OrgId string `protobuf:"bytes,11,opt,name=org_id,json=orgId,proto3" json:"org_id,omitempty"`
 	// Optional nonzero UUID for durable launch admission. Also applies to the
 	// initial ExecSandboxInteractive start message. Duplicates never relaunch,
 	// reattach, or replay output/stdin. Unconfirmed executions remain fenced;
 	// confirmed terminal executions retain the fence for 24 hours.
-	RequestId     string `protobuf:"bytes,11,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	// Fork note: upstream assigns tag 11, which the fork already uses for
+	// org_id (tag 12 is workspace_scope), so the fork carries it as tag 13.
+	RequestId     string `protobuf:"bytes,13,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -6890,6 +6915,13 @@ func (x *ExecSandboxRequest) GetNoLoginShell() bool {
 		return x.NoLoginShell
 	}
 	return false
+}
+
+func (x *ExecSandboxRequest) GetOrgId() string {
+	if x != nil {
+		return x.OrgId
+	}
+	return ""
 }
 
 func (x *ExecSandboxRequest) GetRequestId() string {
@@ -7135,9 +7167,12 @@ func (*ExecSandboxEvent_Exit) isExecSandboxEvent_Payload() {}
 
 // Initial frame for one TCP forward stream.
 type TcpForwardInit struct {
-	state     protoimpl.MessageState `protogen:"open.v1"`
-	Sandbox   string                 `protobuf:"bytes,1,opt,name=sandbox,proto3" json:"sandbox,omitempty"`
-	Workspace string                 `protobuf:"bytes,3,opt,name=workspace,proto3" json:"workspace,omitempty"`
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	Sandbox string                 `protobuf:"bytes,1,opt,name=sandbox,proto3" json:"sandbox,omitempty"`
+	// Optional nested organization runtime id. Empty selects the legacy
+	// sandbox-level runtime.
+	OrgId     string `protobuf:"bytes,2,opt,name=org_id,json=orgId,proto3" json:"org_id,omitempty"`
+	Workspace string `protobuf:"bytes,3,opt,name=workspace,proto3" json:"workspace,omitempty"`
 	// Optional service identifier for audit/correlation.
 	ServiceId string `protobuf:"bytes,4,opt,name=service_id,json=serviceId,proto3" json:"service_id,omitempty"`
 	// Target the gateway should request from the supervisor.
@@ -7187,6 +7222,13 @@ func (*TcpForwardInit) Descriptor() ([]byte, []int) {
 func (x *TcpForwardInit) GetSandbox() string {
 	if x != nil {
 		return x.Sandbox
+	}
+	return ""
+}
+
+func (x *TcpForwardInit) GetOrgId() string {
+	if x != nil {
+		return x.OrgId
 	}
 	return ""
 }
@@ -7503,7 +7545,10 @@ type SshSession struct {
 	// Absolute expiry. Absence means no expiry.
 	ExpirationTime *timestamppb.Timestamp `protobuf:"bytes,104,opt,name=expiration_time,json=expirationTime,proto3" json:"expiration_time,omitempty"`
 	// Revoked flag.
-	Revoked       bool `protobuf:"varint,5,opt,name=revoked,proto3" json:"revoked,omitempty"`
+	Revoked bool `protobuf:"varint,5,opt,name=revoked,proto3" json:"revoked,omitempty"`
+	// Optional nested organization runtime id this session is bound to. Empty
+	// selects the legacy sandbox-level runtime.
+	OrgId         string `protobuf:"bytes,6,opt,name=org_id,json=orgId,proto3" json:"org_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -7571,6 +7616,13 @@ func (x *SshSession) GetRevoked() bool {
 		return x.Revoked
 	}
 	return false
+}
+
+func (x *SshSession) GetOrgId() string {
+	if x != nil {
+		return x.OrgId
+	}
+	return ""
 }
 
 // Watch sandbox request.
@@ -13678,7 +13730,10 @@ type RelayOpen struct {
 	//	*RelayOpen_Tcp
 	Target isRelayOpen_Target `protobuf_oneof:"target"`
 	// Optional service identifier for audit/correlation.
-	ServiceId     string `protobuf:"bytes,5,opt,name=service_id,json=serviceId,proto3" json:"service_id,omitempty"`
+	ServiceId string `protobuf:"bytes,5,opt,name=service_id,json=serviceId,proto3" json:"service_id,omitempty"`
+	// Optional nested organization runtime id. Empty selects the legacy
+	// sandbox-level runtime.
+	OrgId         string `protobuf:"bytes,6,opt,name=org_id,json=orgId,proto3" json:"org_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -13748,6 +13803,13 @@ func (x *RelayOpen) GetTcp() *TcpRelayTarget {
 func (x *RelayOpen) GetServiceId() string {
 	if x != nil {
 		return x.ServiceId
+	}
+	return ""
+}
+
+func (x *RelayOpen) GetOrgId() string {
+	if x != nil {
+		return x.OrgId
 	}
 	return ""
 }
@@ -18051,13 +18113,15 @@ const file_openshell_proto_rawDesc = "" +
 	"\x15DeleteSandboxResponse\x127\n" +
 	"\aoutcome\x18\x02 \x01(\x0e2\x1d.openshell.v1.DeletionOutcomeR\aoutcome\x12\x1d\n" +
 	"\n" +
-	"sandbox_id\x18\x03 \x01(\tR\tsandboxIdJ\x04\b\x01\x10\x02R\adeleted\"\x87\x01\n" +
+	"sandbox_id\x18\x03 \x01(\tR\tsandboxIdJ\x04\b\x01\x10\x02R\adeleted\"\x9e\x01\n" +
 	"\x17CreateSshSessionRequest\x12R\n" +
 	"\x0fworkspace_scope\x18\x03 \x01(\v2).openshell.datamodel.v1.WorkspaceSelectorR\x0eworkspaceScope\x12\x18\n" +
-	"\asandbox\x18\x01 \x01(\tR\asandbox\"\xce\x02\n" +
+	"\asandbox\x18\x01 \x01(\tR\asandbox\x12\x15\n" +
+	"\x06org_id\x18\x04 \x01(\tR\x05orgId\"\xe5\x02\n" +
 	"\x18CreateSshSessionResponse\x12\x1d\n" +
 	"\n" +
-	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12\x1a\n" +
+	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12\x15\n" +
+	"\x06org_id\x18\t \x01(\tR\x05orgId\x12\x1a\n" +
 	"\x05token\x18\x02 \x01(\tB\x04\x88\xb5\x18\x01R\x05token\x12!\n" +
 	"\fgateway_host\x18\x03 \x01(\tR\vgatewayHost\x12!\n" +
 	"\fgateway_port\x18\x04 \x01(\rR\vgatewayPort\x12%\n" +
@@ -18111,7 +18175,7 @@ const file_openshell_proto_rawDesc = "" +
 	"\x05token\x18\x01 \x01(\tB\x04\x88\xb5\x18\x01R\x05token\x12#\n" +
 	"\rallow_missing\x18\x02 \x01(\bR\fallowMissing\"b\n" +
 	"\x18RevokeSshSessionResponse\x127\n" +
-	"\aoutcome\x18\x02 \x01(\x0e2\x1d.openshell.v1.DeletionOutcomeR\aoutcomeJ\x04\b\x01\x10\x02R\arevoked\"\xbf\x04\n" +
+	"\aoutcome\x18\x02 \x01(\x0e2\x1d.openshell.v1.DeletionOutcomeR\aoutcomeJ\x04\b\x01\x10\x02R\arevoked\"\xd6\x04\n" +
 	"\x12ExecSandboxRequest\x12R\n" +
 	"\x0fworkspace_scope\x18\f \x01(\v2).openshell.datamodel.v1.WorkspaceSelectorR\x0eworkspaceScope\x12\x18\n" +
 	"\asandbox\x18\x01 \x01(\tR\asandbox\x12\x18\n" +
@@ -18124,9 +18188,10 @@ const file_openshell_proto_rawDesc = "" +
 	"\x04cols\x18\b \x01(\rR\x04cols\x12\x12\n" +
 	"\x04rows\x18\t \x01(\rR\x04rows\x12$\n" +
 	"\x0eno_login_shell\x18\n" +
-	" \x01(\bR\fnoLoginShell\x12\x1d\n" +
+	" \x01(\bR\fnoLoginShell\x12\x15\n" +
+	"\x06org_id\x18\v \x01(\tR\x05orgId\x12\x1d\n" +
 	"\n" +
-	"request_id\x18\v \x01(\tR\trequestId\x1a>\n" +
+	"request_id\x18\r \x01(\tR\trequestId\x1a>\n" +
 	"\x10EnvironmentEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01J\x04\b\x05\x10\x06R\x0ftimeout_seconds\"'\n" +
@@ -18140,9 +18205,10 @@ const file_openshell_proto_rawDesc = "" +
 	"\x06stdout\x18\x01 \x01(\v2\x1f.openshell.v1.ExecSandboxStdoutH\x00R\x06stdout\x129\n" +
 	"\x06stderr\x18\x02 \x01(\v2\x1f.openshell.v1.ExecSandboxStderrH\x00R\x06stderr\x123\n" +
 	"\x04exit\x18\x03 \x01(\v2\x1d.openshell.v1.ExecSandboxExitH\x00R\x04exitB\t\n" +
-	"\apayload\"\x8c\x02\n" +
+	"\apayload\"\xa3\x02\n" +
 	"\x0eTcpForwardInit\x12\x18\n" +
-	"\asandbox\x18\x01 \x01(\tR\asandbox\x12\x1c\n" +
+	"\asandbox\x18\x01 \x01(\tR\asandbox\x12\x15\n" +
+	"\x06org_id\x18\x02 \x01(\tR\x05orgId\x12\x1c\n" +
 	"\tworkspace\x18\x03 \x01(\tR\tworkspace\x12\x1d\n" +
 	"\n" +
 	"service_id\x18\x04 \x01(\tR\tserviceId\x120\n" +
@@ -18161,7 +18227,7 @@ const file_openshell_proto_rawDesc = "" +
 	"\apayload\"A\n" +
 	"\x17ExecSandboxWindowResize\x12\x12\n" +
 	"\x04cols\x18\x01 \x01(\rR\x04cols\x12\x12\n" +
-	"\x04rows\x18\x02 \x01(\rR\x04rows\"\xfb\x01\n" +
+	"\x04rows\x18\x02 \x01(\rR\x04rows\"\x92\x02\n" +
 	"\n" +
 	"SshSession\x12>\n" +
 	"\bmetadata\x18\x01 \x01(\v2\".openshell.datamodel.v1.ObjectMetaR\bmetadata\x12\x1d\n" +
@@ -18169,7 +18235,8 @@ const file_openshell_proto_rawDesc = "" +
 	"sandbox_id\x18\x02 \x01(\tR\tsandboxId\x12\x1a\n" +
 	"\x05token\x18\x03 \x01(\tB\x04\x88\xb5\x18\x01R\x05token\x12C\n" +
 	"\x0fexpiration_time\x18h \x01(\v2\x1a.google.protobuf.TimestampR\x0eexpirationTime\x12\x18\n" +
-	"\arevoked\x18\x05 \x01(\bR\arevokedJ\x04\b\x04\x10\x05R\rexpires_at_ms\"\xa1\x04\n" +
+	"\arevoked\x18\x05 \x01(\bR\arevoked\x12\x15\n" +
+	"\x06org_id\x18\x06 \x01(\tR\x05orgIdJ\x04\b\x04\x10\x05R\rexpires_at_ms\"\xa1\x04\n" +
 	"\x13WatchSandboxRequest\x12R\n" +
 	"\x0fworkspace_scope\x18\v \x01(\v2).openshell.datamodel.v1.WorkspaceSelectorR\x0eworkspaceScope\x12\x18\n" +
 	"\asandbox\x18\x01 \x01(\tR\asandbox\x12#\n" +
@@ -18673,14 +18740,15 @@ const file_openshell_proto_rawDesc = "" +
 	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12\x1f\n" +
 	"\vinstance_id\x18\x02 \x01(\tR\n" +
 	"instanceId\"!\n" +
-	"\x1fFinalizeMainProcessExitResponse\"\xb7\x01\n" +
+	"\x1fFinalizeMainProcessExitResponse\"\xce\x01\n" +
 	"\tRelayOpen\x12\x1d\n" +
 	"\n" +
 	"channel_id\x18\x01 \x01(\tR\tchannelId\x120\n" +
 	"\x03ssh\x18\x02 \x01(\v2\x1c.openshell.v1.SshRelayTargetH\x00R\x03ssh\x120\n" +
 	"\x03tcp\x18\x03 \x01(\v2\x1c.openshell.v1.TcpRelayTargetH\x00R\x03tcp\x12\x1d\n" +
 	"\n" +
-	"service_id\x18\x05 \x01(\tR\tserviceIdB\b\n" +
+	"service_id\x18\x05 \x01(\tR\tserviceId\x12\x15\n" +
+	"\x06org_id\x18\x06 \x01(\tR\x05orgIdB\b\n" +
 	"\x06target\"\x10\n" +
 	"\x0eSshRelayTarget\"8\n" +
 	"\x0eTcpRelayTarget\x12\x12\n" +
