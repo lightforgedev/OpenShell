@@ -7772,7 +7772,9 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
         );
         assert_eq!(
             mapped.format_shorthand(),
-            "NET:OPEN [MED] DENIED /usr/bin/curl(0) -> blocked.invalid:80 [reason:transparent_tcp_policy_denied]"
+            // The fork's shorthand keeps the bounded message on every
+            // Failure-status event (see openshell-ocsf shorthand.rs).
+            "NET:OPEN [MED] DENIED /usr/bin/curl(0) -> blocked.invalid:80 [reason:transparent_tcp_policy_denied] [msg:Transparent TCP denied before relay: endpoint blocked.invalid:80 is not allowed by any policy]"
         );
         assert_eq!(
             serde_json::to_value(mapped).unwrap()["dst_endpoint"],
