@@ -6,7 +6,8 @@
 # CI runner image with all development tools pre-installed
 # Rebuild triggered automatically when mise.toml, mise.lock, tasks, or this file changes
 
-FROM nvcr.io/nvidia/base/ubuntu:noble-20251013
+ARG CI_BASE_IMAGE=nvcr.io/nvidia/base/ubuntu:noble-20251013
+FROM ${CI_BASE_IMAGE}
 
 ARG DOCKER_VERSION=29.5.1
 ARG BUILDX_VERSION=v0.34.0
@@ -67,7 +68,7 @@ RUN case "$TARGETARCH" in \
     | tar xz --strip-components=2 -C /usr/local/bin "gh_${GH_VERSION}_linux_${gh_arch}/bin/gh"
 
 # Install mise (NOTE: keep this version in sync with mise.toml)
-ARG MISE_VERSION=v2026.4.25
+ARG MISE_VERSION=v2026.9.9
 RUN curl https://mise.run | MISE_VERSION=$MISE_VERSION sh
 
 # Copy mise.toml and task includes, then install all tools via mise
