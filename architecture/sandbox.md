@@ -27,6 +27,12 @@ TCP Service, or VM vsock channel. Independent bidirectional `Exchange` RPCs
 carry lifecycle, exec, TCP, and forwarding traffic, while one persistent
 bidirectional `Mediate` RPC carries multiplexed DNS traffic. General application
 UDP is unsupported; UDP DNS remains mediated by the supervisor.
+Both ends size HTTP/2 flow control so the connection window exceeds the
+per-stream window times the concurrent-stream limit plus a reserve. Relays whose
+workload stops reading therefore stall only their own streams and cannot starve
+DNS, exec, or control traffic of connection-level credit. The supervisor caps
+concurrent TCP relay and pending-accept streams below the stream limit, so new
+workload connections queue before control exchanges lose stream slots.
 The sandbox probes HTTP/2 connection liveness every five seconds and closes
 connections that miss a ten-second acknowledgement deadline. Closing a
 connection freezes the owned workload process tree and cancels its stream
@@ -39,9 +45,21 @@ credentials to claim the existing runtime generation. Confirmation resumes the
 workload; expiration terminates it. A credential replacement does not displace
 the active connection until the new connection is confirmed. Idle healthy
 connections remain usable.
+A failed stream alone does not trigger reconnection. The supervisor first
+reconfirms on the current connection and keeps it if the boundary answers.
+Otherwise it closes that transport before replaying attach, and retries while
+the sandbox still reports the equal-epoch connection as active, until the
+boundary observes the disconnect. The sandbox reports attach and confirm
+rejections as typed errors rather than closing the stream.
 TCP mediation accepts use the same authenticated transport recovery as process waits. A healthy idle accept has no timeout. An interrupted pending open fails closed, while a replacement accept waits for new workload traffic; decisions and established byte streams are not replayed. Boundary rejections and failed recovery remain terminal to the proxy.
 
 A renewed Sandbox Protocol bearer is authenticated even when its credential epoch is unchanged. The supervisor confirms that bearer on the active physical connection and records its fingerprint only after confirmation succeeds, preserving pending streams and the mediation session. Changing the credential epoch still requires an authenticated replacement connection.
+
+Local single-player Docker, Podman, and VM gateways propagate an omitted
+`gateway_jwt.ttl_secs` value to both launch-scoped credential profiles. Those
+credentials use `exp = 0`, so host suspension cannot strand the supervisor
+after a refresh deadline passes. Shared deployments retain expiring credentials
+and a durable compute-platform bootstrap identity.
 
 Unauthenticated TLS handshakes have a separate bounded asynchronous pool and
 five-second deadline, never consuming authenticated control slots or threads.
@@ -113,6 +131,11 @@ When the admitted main process exits, its status and retained terminal output
 remain available. The confirmed sandbox and supervisor-owned access plane continue
 to serve policy-authorized exec and loopback forwarding until explicit stop or
 delete tears down the boundary and terminates any remaining workload processes.
+When the sandbox is PID 1, it reaps adopted workload children after child-exit
+notifications, with a low-frequency recovery sweep. Children owned by an
+explicit process waiter remain registered and are never consumed by the orphan
+reaper. This keeps idle sandboxes from scanning procfs continuously while
+preserving wait results and eventual zombie cleanup.
 
 Completed exec output handles can be reclaimed, but execution request IDs remain
 reserved for the boundary generation. The sandbox accepts at most 4,096 exec
@@ -122,6 +145,16 @@ While an exec handle is retained, independent waits return its stable exit or
 signal status, whether or not an output attachment is open or the main process
 has exited. Waiting never holds the exec registry lock, so other operations can
 still signal or attach to the process.
+Exec output uses a bounded queue that backpressures the process reader until its
+attachment consumes the bytes. An attached reader can apply backpressure
+without losing bytes; an absent reader that leaves the queue full eventually
+fails the exec and terminates its process. The final stream status carries
+delivery failures separately from the process handle's stable wait result.
+After the exec parent exits, output drains until its pipes close. If a
+descendant keeps a pipe open beyond 30 seconds, the exec reports an output
+delivery failure and drains later writes without retaining them. This avoids
+guessing which bytes belong to the parent.
+Canonical main-process output retains its bounded replay log.
 
 ## Isolation Layers
 
@@ -135,8 +168,11 @@ OpenShell uses overlapping controls rather than a single sandbox primitive:
 | Outer network fence | The component that owns network enforcement prevents any missed or unsupported kernel path from escaping. Current examples are Docker `network_mode=none`, a NIC-less VM, and Kubernetes NetworkPolicy. |
 | Policy proxy | Evaluates destination, binary identity, TLS/L7 rules, SSRF checks, and inference interception. |
 
-The supervisor may enrich baseline filesystem allowances for runtime-required
-paths, such as proxy support files or GPU device paths when a GPU is present.
+The supervisor may enrich baseline filesystem allowances for proxy support
+files. GPU allowances are added by the workload-side sandbox only when the
+immutable driver resource claims request a GPU and GPU devices are visible
+inside the workload. Host supervisor device discovery must not influence these
+allowances; a CPU-only VM preserves read-only `/proc` even on a GPU host.
 These internal allowances must stay sandbox-scoped and avoid exposing host
 secrets. For example, MXC governed egress grants the generated public CA bundle
 while the ephemeral CA private key remains in the host proxy's memory.
@@ -205,13 +241,49 @@ The sandbox reserves `SIGUSR2` with a non-restarting no-op handler for these
 broker threads; startup rejects a conflicting handler. This signal disposition
 is process-global kernel state, while registrations and cancellation state are
 owned by the broker. Workload exec resets the caught handler to its default.
-This sandbox runtime requires Linux 6.2 or newer for Landlock ABI v3 and treats
-`SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV` as mandatory so cancelled
-notifications cannot race task-memory writes.
+The broker copies pointer-bearing syscall arguments from a same-UID workload
+child with `process_vm_readv` / `process_vm_writev`, falling back to
+`/proc/<pid>/mem` when those system calls are unavailable or blocked. Runtime
+qualification keeps the trusted broker non-dumpable and proves read/write
+access against a dumpable child, matching the production process topology.
+It never treats access to the broker's own memory as workload evidence.
 
-DNS uses an exact sandbox-local resolver at `127.0.0.53:53`. The driver sets the
-nameserver and permits an unprivileged bind to port 53. UDP and TCP DNS requests
+This sandbox runtime requires Landlock ABI v3 (Linux 6.2, or an equivalent
+vendor backport). The seccomp listener is installed in one of two cancellation
+modes, and the launch confirmation enforces the invariant
+`cancellation || task_memory_writes_disabled`:
+
+- **Killable** (`SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV`, Linux 5.19+): the
+  notified workload thread waits kill-only, so a non-fatal signal cannot resume
+  a mediated syscall between notification validation and the broker's result
+  write. Full mediation, including task-memory output writes.
+- **LegacyReadOnly** (kernels < 5.19, e.g. RHEL 9.x / 5.14): the flag is
+  unavailable (`EINVAL`), so the listener falls back to a plain notifier and the
+  broker refuses every task-memory *output* write to stay cancellation-safe.
+  Concretely, in this mode `getpeername`, `accept`/`accept4` **with a non-null
+  peer-address argument**, and `sendmmsg` paths that write per-message lengths
+  fail closed with `EOPNOTSUPP`. `accept` with a null address, and socket
+  creation, `connect`, `bind`, `listen`, `sendto`, and `sendmsg` continue to
+  work — they use copied inputs, scalar responses, or atomic `ADDFD_SEND`, none
+  of which write into workload memory. Some server workloads whose accept
+  wrappers request the peer address will therefore not run until the kernel
+  provides `WAIT_KILLABLE_RECV` (a distribution backport); outbound-oriented
+  workloads are unaffected.
+
+Input mediation, DNS/TCP authorization, and outer-fence enforcement are
+identical in both modes. The selected mode is emitted in the sandbox
+qualification output (`seccomp_listener_mode`).
+
+DNS uses an exact sandbox-local resolver at `127.0.0.53:53`. The driver sets that
+nameserver without search domains, so names reach policy DNS as the workload
+wrote them, and permits an unprivileged bind to port 53. UDP and TCP DNS requests
 are forwarded through the supervisor, which applies hostname-based DNS policy.
+The Podman driver supplies that resolver configuration as a driver-owned,
+read-only secret mounted at `/etc/resolv.conf`; the workload remains on
+`network=none` and receives no host aliases directly. For
+`host.openshell.internal`, the supervisor returns the trusted concrete host
+destination carried in its runtime descriptor rather than relying on Podman's
+workload-side host-gateway injection.
 DNS sender identity is explicitly unavailable: native writes can come from an
 inheriting process or after exec, and neither the connecting binary nor a later
 descriptor-owner snapshot proves who sent an already queued query. Consumers
@@ -248,16 +320,34 @@ the shared raw byte relay after the existing adapter gates. Forward HTTP retains
 its guarded single-request relay while sharing authorization, request context,
 policy-pinning, and destination boundaries.
 Adapter-specific response and OCSF event shapes remain at the protocol boundary.
+HTTP response framing and connection persistence are separate decisions. After
+forwarding a complete closing response (explicit `Connection: close` or HTTP/1.0
+without keep-alive), the relay flushes and shuts down downstream writes before
+ending the exchange, including TLS close notification. Response middleware
+preserves this lifetime rule; persistent responses remain eligible for reuse.
+
 An explicit `protocol: tcp` endpoint with a valid DNS hostname opts into native
 DNS and transparent TCP when the selected runtime advertises that substrate.
 Hostless `allowed_ips` and literal-IP selectors remain available only to the
-legacy explicit-proxy path when `protocol` is omitted. The shared supervisor
-answers only eligible DNS names, returns an epoch-scoped synthetic address, and
+legacy explicit-proxy path when `protocol` is omitted. For an eligible DNS
+name, the shared supervisor returns an epoch-scoped synthetic address and
 publishes the expiring name, endpoint, ports, policy generation, and validated
-real addresses as one correlation. A connection to that synthetic address is
+real addresses as one correlation. A name absent from policy receives at most a
+contract-free observation address for policy advisor proposals; see
+[Security Policy](security-policy.md). A connection to that synthetic address is
 captured before the bypass fence, mapped back to its workload process, authorized
 through the same egress pipeline, and dialed only through the pinned addresses.
 Omitted protocol endpoints retain explicit-proxy behavior.
+
+Policy DNS reserves `policy.local` inside each sandbox without requiring an
+authored network endpoint or a trusted external lookup. The source-backed TCP
+boundary routes plain HTTP on the reserved address and port 80 to the
+supervisor's sandbox-local policy API; it does not open an upstream connection.
+The API checks the effective agent proposal setting for every request. Policy
+denials at the staged TCP authorization gate enter the supervisor's denial
+aggregator with the resolved binary and destination, so the mechanistic mapper
+can propose a scoped rule. Invalid mappings and destination validation failures
+do not become policy proposals.
 
 Provider credential placeholders are resolved through the live provider state
 for each HTTP request, after destination and L7 policy admission. A static
@@ -307,7 +397,13 @@ support `params` matchers; generic JSON-RPC rules match only the method.
 JSON-RPC responses and server-to-client MCP messages on response or SSE streams
 are relayed but are not currently parsed for policy enforcement.
 
-Every `protocol: mcp` endpoint carries a canonical, nonempty `mcp.versions` allowlist drawn from OpenShell's exact revision registry: `2025-03-26`, `2025-06-18`, and `2025-11-25`. A policy author may omit the entire `mcp` object when using the other endpoint defaults, or omit `mcp.versions` while setting another MCP option. Both forms resolve immediately to the exact allowlist `["2025-11-25"]`; omission never means latest or all known revisions. Defaulting applies only when the corresponding YAML key is absent: `mcp: null`, `versions: null`, and an explicit `versions: []` are invalid. At protobuf ingress, an empty repeated field means omission and uses the same default because protobuf repeated fields do not preserve presence. Normalization stores and serializes the materialized allowlist in semantic order, so adding a supported revision to the registry never widens a previously normalized policy. An explicit nonempty allowlist remains available as an advanced compatibility or downgrade control. The registry is a closed set rather than a date range, so duplicate or padded values, unknown dates, and moving aliases such as `draft` or `latest` are rejected. The sessionless `2026-07-28` revision is not accepted until OpenShell supports its distinct per-request runtime contract. A version names a core protocol revision only; there is no policy syntax for layering a separately named SEP onto it. The registry owns immutable batch-shape metadata: `2025-03-26` permits nonempty same-side top-level JSON-RPC batches, which OpenShell's planned enforcement caps at 64 members, while `2025-06-18` and `2025-11-25` prohibit top-level arrays. These are declared profile facts, not current forwarding claims. The allowlist does not yet select request parsing or forwarding behavior. Later response-aware runtime state must observe the successful server response, require the selected revision to be in the allowlist, and apply that one exact profile without a union or fallback; OpenShell must not bind the client proposal in `initialize` as though it were the server-selected revision.
+Every `protocol: mcp` endpoint carries a canonical, nonempty `mcp.versions` allowlist drawn from OpenShell's exact revision registry: `2025-03-26`, `2025-06-18`, `2025-11-25`, and `2026-07-28`. Omitting the `mcp` object or its `versions` key resolves immediately to `["2025-11-25"]`. Normalization stores and serializes the materialized allowlist in semantic order, so adding a supported revision never widens a normalized policy. Explicit `mcp: null`, `versions: null`, and `versions: []` are invalid; at protobuf ingress, an empty repeated field means omission because repeated fields do not preserve presence. The registry is a closed set, so duplicate or padded values, unknown dates, and moving aliases such as `draft` or `latest` are rejected. A version names a core protocol revision; separately named extensions have no policy version selector.
+
+For the 2025 revisions, a valid standalone `initialize` proposes a version in its body. Every subsequent HTTP request selects its inspection revision through one `MCP-Protocol-Version` header. An absent header selects the transport's `2025-03-26` compatibility fallback, which is permitted only when the endpoint allowlist contains it. The supervisor does not inspect initialization responses, bind `MCP-Session-Id`, or infer a version from an earlier request. Duplicate, empty, or unsupported version headers receive `400 Bad Request`; a supported revision outside the allowlist receives `403 Forbidden`. The `2025-03-26` profile permits nonempty same-side top-level JSON-RPC batches capped at 64 members. Later profiles prohibit top-level arrays.
+
+The sessionless `2026-07-28` profile requires an explicit allowlist entry. Each HTTP POST carries one JSON-RPC request or explicitly allowed extension notification. JSON-RPC requests carry their protocol version and client capabilities in `params._meta`. The supervisor requires the version header to match that metadata, `Mcp-Method` to match the JSON-RPC method, and `Mcp-Name` to match the name for `tools/call` and `prompts/get` or the URI for `resources/read`. It decodes the standard base64 header sentinel before comparing names. These checks also apply to unknown extension requests. Extension notifications require an exact method allow rule and `MCP-Protocol-Version: 2026-07-28` to select this profile; they do not require request metadata or method/name mirrors because this revision defines no notification-header contract. This profile has no `initialize` or `notifications/initialized` handshake, standalone GET stream, or DELETE session operation. Clients may call `server/discover` before other methods; `subscriptions/listen` receives notifications on its POST response stream. Client response frames and the stdio-only `notifications/cancelled` method are rejected. Custom tool-schema header mappings and response payloads, including multi-round tool results and SSE messages, are outside request policy inspection.
+
+After the transport selects a revision, the supervisor delegates structural JSON-RPC and exact-profile MCP batch availability, method, direction, message-kind, parameter, and metadata type checks to `tower-mcp-types`, pinned to `0.22.2`. MCP type validation follows Tower's deserialization and inspection APIs; OpenShell does not maintain a second MCP field schema or claim complete JSON-schema validation. Tool authorization and standard HTTP name headers use the same Tower-typed parameters. OpenShell owns request-size and duplicate-key defenses, revision selection and allowlisting, HTTP/body consistency, the batch-member resource bound, strict tool-name policy, authorization, logging, and forwarding. It repeats the request checks after middleware changes the request and before any upstream write. Methods available in the selected profile may use normal MCP policy matching; known methods unavailable in that profile are rejected; unknown extensions require an exact method literal and are never covered by `mcp.allow_all_known_mcp_methods`.
 
 For admitted HTTP requests, the proxy can run an ordered supervisor middleware
 chain after L7 policy evaluation and before credential injection. Destination
@@ -380,8 +476,9 @@ against body-aware L7 policy before later stages or the upstream can observe
 them. Requests, results, chain length, execution time, and diagnostics are
 bounded; external free-form diagnostic text is not exposed in responses or
 security logs. See
-[Supervisor Middleware](../docs/extensibility/supervisor-middleware.mdx) for
-configuration and protocol details.
+[Supervisor Middleware](../docs/extensibility/supervisor-middleware/index.mdx) for
+an introduction, or the [configuration guide](../docs/extensibility/supervisor-middleware/configure.mdx)
+for service registration and policy attachment.
 
 Inference providers use the same egress path as other external services. An
 attached provider profile contributes endpoint and binary policy. The proxy
@@ -461,6 +558,15 @@ every intercepted upstream connection failing. The bundle is valid with either
 an `http://` or `https://` proxy (an intercepting proxy can be reached over
 plain HTTP) and is fail-closed: an unreadable or certificate-free file is fatal.
 
+How the bundle reaches the supervisor is driver-specific. Drivers that run the
+supervisor locally bind-mount the operator's file. The Kubernetes driver cannot:
+the supervisor Pod is scheduled remotely, and a trust anchor for every upstream
+the sandbox reaches must not be sourced from the workload namespace, where it
+would widen to anyone holding write access there. The gateway instead reads the
+PEM from its own filesystem and stages it into the per-generation supervisor
+bootstrap Secret, which is immutable, so the anchor cannot change underneath a
+running sandbox.
+
 Proxy credentials are never embedded in the URL: an inline `user:pass@` is
 rejected because it would be stored in `gateway.toml` and exposed in container
 metadata. Operators supply credentials via `proxy_auth_file`; the driver
@@ -479,8 +585,13 @@ cross the authenticated vsock channel. A gateway-host proxy is addressed as
 
 The Docker driver runs `openshell-supervisor` in a separate companion container.
 Its private named volume contains supervisor bootstrap and channel material.
-The workload container receives only `openshell-sandbox`, public interception
-CA material, and the other sandbox half of the authenticated channel.
+The driver bounded-reads operator proxy credentials and CA bundles into that
+supervisor-only volume and passes fixed container paths to the supervisor; it
+never exposes gateway-host paths to sandbox-controlled configuration. The
+corporate CA extends supervisor upstream trust and is folded into the public
+combined trust bundle generated for workload processes. The workload container
+receives only `openshell-sandbox`, public interception and combined CA
+material, and the other sandbox half of the authenticated channel.
 
 For Kubernetes, the operator configures a Secret name and key rather than a
 gateway-host file path. Kubernetes projects that Secret only into the separate
@@ -607,7 +718,16 @@ sandbox workload directly. The relay supports:
 
 - Attachment to the canonical main process through the `openshell-main` SSH
   subsystem. The supervisor owns its retained PTY or pipes, a 1 MiB replay
-  buffer, and a single stdin lease across client disconnects.
+  buffer, and a single stdin lease across client disconnects. Ctrl-C interrupts
+  the foreground process. For read-only attachments, Ctrl-C only exits the
+  current viewer. Ctrl-D or Ctrl-P followed by Ctrl-Q detaches without closing
+  the canonical process stdin.
+- Supervised CLI attachment. After an established SSH transport fails, the CLI
+  remains alive, requests a fresh SSH session from the gateway, and reattaches
+  to the same canonical main process within a bounded recovery window. It does
+  not stop or restart the sandbox to recover the client connection. The same
+  deadline bounds replacement-session RPCs. Process-targeted termination is
+  forwarded to the SSH child, which the CLI reaps before exiting.
 - Independent interactive shell sessions.
 - Command execution. Commands run through a login shell (`bash -lc`) by default,
   so the first of the user's `.bash_profile`, `.bash_login`, or `.profile` is
@@ -617,7 +737,10 @@ sandbox workload directly. The relay supports:
   which selects `bash -c` instead of `bash -lc`. Note `bash -c` still reads
   `BASH_ENV` when the child environment sets it.
 - Tar-based file sync.
-- Port forwarding where supported by the CLI/TUI surface.
+- Port forwarding where supported by the CLI/TUI surface. CLI-owned forwards
+  disable SSH connection sharing and automatic forking so the spawned process
+  owns the listener. Background forwards are recorded by PID only after the
+  listener is reachable; failed startup reaps the child.
 - Persistent HTTP and WebSocket service routing through gateway-managed
   `ServiceEndpoint` records. `CreateSandboxRequest.service_exposures` registers
   named or unnamed endpoints as part of sandbox creation, and the gateway
@@ -801,9 +924,16 @@ the runtime policy it would enforce.
   for that finalized supervisor session to disconnect before deleting an
   ephemeral sandbox. Exit code 0 records
   `Completed/MainProcessCompleted`; nonzero and signal-normalized exits record
-  `Error/MainProcessFailed`. Infrastructure failures also use `Error`, with a
-  distinct condition reason and no fabricated canonical-process result. Runtime
-  restart policies must not replace the canonical process.
+  `Error/MainProcessFailed` when the gateway policy is `Never`. `OnFailure`
+  replaces the runtime after a nonzero result; `Always` replaces it after any
+  result. The gateway starts the first replacement after terminal delivery, then
+  persists a 1-second doubling backoff for repeated quick exits, capped at 3
+  minutes. A 10-second run resets the count. A bounded fallback recovers a
+  restart when terminal finalization is lost. Each replacement starts a new
+  runtime generation with fresh launch credentials. Infrastructure failures also
+  use `Error`, with a distinct condition reason and no fabricated canonical-process
+  result.
+  Native runtime restart policies remain disabled.
 
 ## Shared Boundary Primitives
 

@@ -302,7 +302,12 @@ impl SandboxConnectionRegistry {
                         ..AttachOutcome::default()
                     });
                 }
-                if epoch <= active.epoch {
+                // Same epoch on a new connection: the previous connection's
+                // disconnect has not been observed yet (retryable).
+                if epoch == active.epoch {
+                    return Err(SandboxAuthError::ConnectionStillActive);
+                }
+                if epoch < active.epoch {
                     return Err(SandboxAuthError::StaleCredentialEpoch);
                 }
             }
@@ -490,8 +495,11 @@ pub enum SandboxAuthError {
     WrongSandbox,
     #[error("authenticated runtime generation does not match this sandbox runtime")]
     WrongRuntimeGeneration,
-    #[error("Sandbox Protocol credential epoch is stale or already active")]
+    #[error("Sandbox Protocol credential epoch is stale")]
     StaleCredentialEpoch,
+    /// Retryable: the previous connection's disconnect has not been observed yet.
+    #[error("another Sandbox Protocol connection with this credential epoch is still active")]
+    ConnectionStillActive,
     #[error("sandbox runtime is already bound to another supervisor process")]
     WrongSupervisorInstance,
     #[error("supervisor generation {requested} is stale; generation {current} is current")]
@@ -544,7 +552,7 @@ mod tests {
             key.serialize_pem().as_bytes(),
             "current",
             "test",
-            DEFAULT_SESSION_TOKEN_TTL,
+            Some(DEFAULT_SESSION_TOKEN_TTL),
             clock.clone(),
         )
         .expect("issuer");
@@ -628,7 +636,19 @@ mod tests {
         assert_eq!(registry.confirm(&first), Ok(None));
         assert_eq!(registry.confirm(&first), Ok(None));
 
+        let second_id = SandboxConnectionId::new();
+        let second = first_authenticator
+            .authenticate(second_id, &metadata(first_token.token.expose_secret()))
+            .expect("second principal");
+        assert_eq!(
+            registry.attach(&second, instance),
+            Err(SandboxAuthError::ConnectionStillActive)
+        );
+
         assert!(registry.disconnect(first_id));
+        assert_eq!(registry.attach(&second, instance), Ok(None));
+        assert_eq!(registry.confirm(&second), Ok(None));
+        assert!(registry.disconnect(second_id));
         assert_eq!(registry.attach(&first, instance), Ok(None));
         assert_eq!(registry.confirm(&first), Ok(None));
         registry.mark_terminal();

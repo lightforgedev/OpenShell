@@ -6,11 +6,13 @@
 use clap::parser::ValueSource;
 use clap::{ArgAction, ArgMatches, Command, CommandFactory, FromArgMatches, Parser};
 use miette::{IntoDiagnostic, Result};
+use openshell_core::Error as CoreError;
 use openshell_core::config::{DEFAULT_GATEWAY_NAME, DEFAULT_SERVER_PORT};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -273,6 +275,15 @@ struct RunArgs {
         action = ArgAction::Set
     )]
     enable_loopback_service_http: bool,
+
+    /// Enable the WebSocket tunnel for an authenticated edge proxy.
+    #[arg(
+        long,
+        env = "OPENSHELL_ENABLE_WEBSOCKET_TUNNEL",
+        default_value_t = false,
+        action = ArgAction::Set
+    )]
+    enable_websocket_tunnel: bool,
 }
 
 pub fn command() -> Command {
@@ -524,7 +535,8 @@ fn prepare_server_config_with_drivers(
                 .unwrap_or_default(),
         )
         .with_server_sans(args.server_sans.clone())
-        .with_loopback_service_http(args.enable_loopback_service_http);
+        .with_loopback_service_http(args.enable_loopback_service_http)
+        .with_websocket_tunnel(args.enable_websocket_tunnel);
     if let Some(sources) = file
         .as_ref()
         .and_then(|file| file.openshell.gateway.provider_profile_sources.clone())
@@ -606,7 +618,23 @@ fn prepare_server_config_with_drivers(
     })
 }
 
+static STARTUP_FAILURE_EMITTED: AtomicBool = AtomicBool::new(false);
+
 async fn run_from_args(
+    args: RunArgs,
+    matches: ArgMatches,
+    compute_drivers: ComputeDriverRegistry,
+) -> Result<()> {
+    let result = run_from_args_inner(args, matches, compute_drivers).await;
+
+    if result.is_err() {
+        emit_startup_failure("startup_failed");
+    }
+
+    result
+}
+
+async fn run_from_args_inner(
     mut args: RunArgs,
     matches: ArgMatches,
     compute_drivers: ComputeDriverRegistry,
@@ -695,9 +723,49 @@ async fn run_from_args(
 
     let result = Box::pin(run_server(prepared, tracing_log_bus, compute_drivers)).await;
 
+    if let Err(error) = &result {
+        emit_startup_failure(startup_failure_code(error));
+    }
+
     tracing_handle.shutdown();
 
     result.into_diagnostic()
+}
+
+fn emit_startup_failure(code: &'static str) {
+    if STARTUP_FAILURE_EMITTED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        println!("CK_gateway_startup_failed code={code}");
+    }
+}
+
+fn startup_failure_code(error: &CoreError) -> &'static str {
+    match error {
+        CoreError::Config { message } | CoreError::Execution { message }
+            if message.contains("TLS materials require an https:// endpoint")
+                || message.contains("TLS materials are configured") =>
+        {
+            "tls_config_invalid"
+        }
+        CoreError::Execution { message }
+            if message.contains("Docker client") || message.contains("Docker daemon") =>
+        {
+            "docker_unavailable"
+        }
+        CoreError::Transport { message } if message.contains("Address already in use") => {
+            "bind_conflict"
+        }
+        CoreError::Execution { message }
+            if message.contains("database")
+                || message.contains("SQLite")
+                || message.contains("sqlite") =>
+        {
+            "db_open_failed"
+        }
+        _ => "startup_failed",
+    }
 }
 
 fn parse_compute_driver(value: &str) -> std::result::Result<String, String> {
@@ -1109,6 +1177,11 @@ fn merge_file_into_args(args: &mut RunArgs, file: &GatewayFileSection, matches: 
     {
         args.enable_loopback_service_http = enabled;
     }
+    if let Some(enabled) = file.enable_websocket_tunnel
+        && arg_defaulted(matches, "enable_websocket_tunnel")
+    {
+        args.enable_websocket_tunnel = enabled;
+    }
     if let Some(mtls_auth) = &file.mtls_auth
         && arg_defaulted(matches, "enable_mtls_auth")
     {
@@ -1407,6 +1480,40 @@ mod tests {
     }
 
     #[test]
+    fn startup_failure_codes_are_content_free_and_bounded() {
+        let cases = [
+            (
+                openshell_core::Error::execution(
+                    "failed to create compute runtime: configuration error: guest_tls_ca was provided but grpc_endpoint is plaintext; TLS materials require an https:// endpoint",
+                ),
+                "tls_config_invalid",
+            ),
+            (
+                openshell_core::Error::execution("failed to query Docker daemon version"),
+                "docker_unavailable",
+            ),
+            (
+                openshell_core::Error::transport(
+                    "failed to bind to 127.0.0.1:8080: Address already in use",
+                ),
+                "bind_conflict",
+            ),
+            (
+                openshell_core::Error::execution("failed to open SQLite database"),
+                "db_open_failed",
+            ),
+            (
+                openshell_core::Error::process("customer-controlled details"),
+                "startup_failed",
+            ),
+        ];
+
+        for (error, expected) in cases {
+            assert_eq!(super::startup_failure_code(&error), expected);
+        }
+    }
+
+    #[test]
     fn command_defaults_bind_address_to_loopback() {
         let _lock = ENV_LOCK
             .lock()
@@ -1458,6 +1565,30 @@ mod tests {
             Cli::try_parse_from(["openshell-gateway", "--db-url", "sqlite::memory:"]).unwrap();
 
         assert!(cli.run.enable_loopback_service_http);
+    }
+
+    #[test]
+    fn websocket_tunnel_is_disabled_by_default_and_can_be_enabled_from_file() {
+        let _lock = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = EnvVarGuard::remove("OPENSHELL_ENABLE_WEBSOCKET_TUNNEL");
+        let (mut args, matches) =
+            parse_with_args(&["openshell-gateway", "--db-url", "sqlite::memory:"]);
+        assert!(!args.enable_websocket_tunnel);
+
+        let file = config_file_from_toml("[openshell.gateway]\nenable_websocket_tunnel = true\n");
+        merge_file_into_args(&mut args, &file.openshell.gateway, &matches);
+        assert!(args.enable_websocket_tunnel);
+
+        let (mut args, matches) = parse_with_args(&[
+            "openshell-gateway",
+            "--db-url",
+            "sqlite::memory:",
+            "--enable-websocket-tunnel=false",
+        ]);
+        merge_file_into_args(&mut args, &file.openshell.gateway, &matches);
+        assert!(!args.enable_websocket_tunnel, "CLI flag must override file");
     }
 
     #[test]
