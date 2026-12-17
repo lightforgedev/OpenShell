@@ -647,22 +647,18 @@ pub(crate) fn read_proxy_ca_bundle(path: &str, var_name: &str) -> Result<String,
 }
 
 /// Build the TLS client config used to connect to an `https://` corporate
-/// proxy and to verify re-signed upstream certificates: built-in Mozilla
-/// roots + the system CA bundle + the optional corporate CA bundle PEM.
+/// proxy and to verify re-signed upstream certificates: the build's base roots
+/// (+ the system CA bundle in `bundled-ca-roots` mode) + the optional
+/// corporate CA bundle PEM.
 ///
-/// Reuses [`build_upstream_client_config`](crate::l7::tls::build_upstream_client_config),
-/// which already folds the built-in and passed-in roots, so the proxy-listener
-/// trust store matches the L7 upstream store exactly.
+/// Reuses [`build_upstream_client_config`](crate::l7::tls::build_upstream_client_config)
+/// so the proxy-listener trust store matches the L7 upstream store exactly.
 fn build_proxy_tls_config(corporate_ca_pem: Option<&str>) -> Arc<ClientConfig> {
-    let mut bundle = crate::l7::tls::read_system_ca_bundle();
-    if let Some(pem) = corporate_ca_pem {
-        if !bundle.is_empty() && !bundle.ends_with('\n') {
-            bundle.push('\n');
-        }
-        bundle.push_str(pem);
-    }
-    crate::l7::tls::build_upstream_client_config(&bundle)
-        .expect("corporate proxy TLS config must be valid")
+    crate::l7::tls::build_upstream_client_config(
+        &crate::l7::tls::read_system_ca_bundle(),
+        corporate_ca_pem,
+    )
+    .expect("corporate proxy TLS config must be valid")
 }
 
 /// Build a `Proxy-Authorization: Basic <base64>` header value from a raw
@@ -2058,10 +2054,10 @@ mod tests {
         // Trusted CA; the client config trusts it, and the fake upstream
         // server presents a leaf for SERVER_HOSTNAME signed by it.
         let ca = tls::SandboxCa::generate().unwrap();
-        let client_config = tls::build_upstream_client_config(ca.cert_pem()).unwrap();
+        let client_config = tls::build_upstream_client_config("", Some(ca.cert_pem())).unwrap();
         let tls_state = Arc::new(tls::ProxyTlsState::new(
             tls::CertCache::new(ca),
-            tls::build_upstream_client_config("").unwrap(),
+            tls::build_upstream_client_config("", None).unwrap(),
         ));
 
         // Fake upstream TLS server: accepts tunneled connections and completes
