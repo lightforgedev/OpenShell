@@ -354,7 +354,8 @@ pub struct UpstreamProxyArgs {
     /// TLS handshake with an `https://` proxy and, because TLS-intercepting
     /// proxies re-sign tunneled server certificates with the same CA, the
     /// sandbox trust bundle and upstream verification too (folded in by
-    /// `run.rs`).
+    /// `run.rs`). Valid without a proxy URL, where it only adds upstream
+    /// trust anchors (e.g. a private control plane's CA).
     pub proxy_ca_bundle: Option<String>,
 }
 
@@ -455,11 +456,17 @@ impl UpstreamProxyConfig {
                 (ARG_PROXY_AUTH_ALLOW_INSECURE, &auth_allow_insecure),
                 (ARG_PROXY_CONNECT_BY_HOSTNAME, &connect_by_hostname_raw),
                 (ARG_NO_PROXY, &no_proxy_list),
-                (ARG_PROXY_CA_BUNDLE, &ca_bundle),
             ] {
                 if value.is_some() {
                     return Err(format!("{name} is set but no upstream proxy is configured"));
                 }
+            }
+            // A CA bundle without a proxy is a set of extra upstream trust
+            // anchors (e.g. a private control plane's CA), folded into the
+            // sandbox trust bundle and L7 upstream store by `run.rs`. It
+            // weakens nothing, but is still validated fail-closed here.
+            if let Some(path) = ca_bundle.as_deref() {
+                read_proxy_ca_bundle(path, ARG_PROXY_CA_BUNDLE)?;
             }
             return Ok(None);
         };
@@ -1309,11 +1316,34 @@ mod tests {
     }
 
     #[test]
-    fn ca_bundle_without_a_proxy_is_fatal() {
-        let err = config_from(&[(PROXY_CA_BUNDLE, "/etc/openshell/tls/proxy/ca-bundle.pem")])
-            .unwrap_err();
+    fn ca_bundle_without_a_proxy_is_accepted_as_extra_trust_anchors() {
+        // A private-CA bundle with no proxy only adds upstream trust anchors
+        // (folded in by `run.rs`); it does not configure a proxy.
+        let tls = crate::l7::tls::SandboxCa::generate().unwrap();
+        let bundle = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(bundle.path(), tls.cert_pem()).unwrap();
+        let path = bundle.path().to_string_lossy().into_owned();
+        assert!(
+            config_from(&[(PROXY_CA_BUNDLE, path.as_str())])
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn unreadable_ca_bundle_without_a_proxy_is_fatal() {
+        let err = config_from(&[(PROXY_CA_BUNDLE, "/nonexistent/private-ca.pem")]).unwrap_err();
         assert!(err.contains(PROXY_CA_BUNDLE), "{err}");
-        assert!(err.contains("no upstream proxy"), "{err}");
+        assert!(err.contains("could not be read"), "{err}");
+    }
+
+    #[test]
+    fn certificate_free_ca_bundle_without_a_proxy_is_fatal() {
+        let bundle = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(bundle.path(), "not a certificate\n").unwrap();
+        let path = bundle.path().to_string_lossy().into_owned();
+        let err = config_from(&[(PROXY_CA_BUNDLE, path.as_str())]).unwrap_err();
+        assert!(err.contains("no PEM certificate blocks"), "{err}");
     }
 
     #[test]

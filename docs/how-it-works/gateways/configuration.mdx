@@ -901,7 +901,8 @@ proxy_auth_allow_insecure = false
 # then performs DNS resolution and becomes part of the effective egress boundary.
 proxy_connect_by_hostname = false
 # Operator-owned gateway-host PEM bundle trusted for an HTTPS proxy and for
-# destination certificates re-signed by a TLS-intercepting proxy.
+# destination certificates re-signed by a TLS-intercepting proxy. Also valid
+# without https_proxy, as extra trust anchors for private-CA upstreams.
 proxy_ca_bundle = "/etc/openshell/tls/proxy-ca.pem"
 # Project a host Unix Workload API socket into the supervisor for provider
 # token exchange. The socket parent must be a dedicated absolute directory.

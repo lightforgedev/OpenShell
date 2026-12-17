@@ -295,6 +295,22 @@ fn write_test_proxy_ca_bundle(directory: &TempDir) -> PathBuf {
 }
 
 #[test]
+fn docker_config_parses_proxy_ca_bundle_without_https_proxy() {
+    let config: DockerComputeConfig = toml::from_str(
+        r#"
+proxy_ca_bundle = "/etc/openshell/tls/private-ca.pem"
+"#,
+    )
+    .expect("parse Docker private CA configuration");
+
+    assert_eq!(config.upstream_proxy.https_proxy, None);
+    assert_eq!(
+        config.proxy_ca_bundle,
+        Some(PathBuf::from("/etc/openshell/tls/private-ca.pem"))
+    );
+}
+
+#[test]
 fn docker_config_parses_operator_proxy_ca_bundle() {
     let config: DockerComputeConfig = toml::from_str(
         r#"
@@ -325,11 +341,25 @@ fn docker_proxy_ca_bundle_validation_is_fail_closed() {
 
     let mut without_proxy = valid.clone();
     without_proxy.upstream_proxy.https_proxy = None;
-    let error = without_proxy
+    without_proxy
         .validate_configuration(gateway_bind_address)
-        .expect_err("a CA bundle without a proxy must fail");
-    assert!(error.to_string().contains("proxy_ca_bundle"), "{error}");
-    assert!(error.to_string().contains("https_proxy"), "{error}");
+        .expect("a valid CA bundle without a proxy adds upstream trust anchors");
+
+    let malformed_no_proxy_path = directory.path().join("malformed-no-proxy.pem");
+    fs::write(&malformed_no_proxy_path, "not a certificate\n").unwrap();
+    let mut malformed_no_proxy = without_proxy.clone();
+    malformed_no_proxy.proxy_ca_bundle = Some(malformed_no_proxy_path);
+    let error = malformed_no_proxy
+        .validate_configuration(gateway_bind_address)
+        .expect_err("a certificate-free CA bundle must fail without a proxy too");
+    assert!(error.to_string().contains("no PEM certificate"), "{error}");
+
+    let mut missing_no_proxy = without_proxy;
+    missing_no_proxy.proxy_ca_bundle = Some(directory.path().join("missing-no-proxy.pem"));
+    let error = missing_no_proxy
+        .validate_configuration(gateway_bind_address)
+        .expect_err("a missing CA bundle must fail without a proxy too");
+    assert!(error.to_string().contains("could not be read"), "{error}");
 
     let mut empty_path = valid.clone();
     empty_path.proxy_ca_bundle = Some(PathBuf::new());
@@ -356,11 +386,13 @@ fn docker_proxy_ca_bundle_validation_is_fail_closed() {
 }
 
 #[tokio::test]
-async fn docker_constructor_rejects_proxy_ca_bundle_without_proxy() {
+async fn docker_constructor_rejects_certificate_free_proxy_ca_bundle_without_proxy() {
     let directory = TempDir::new().expect("create CA directory");
+    let malformed = directory.path().join("malformed.pem");
+    fs::write(&malformed, "not a certificate\n").unwrap();
     let mut config = DockerComputeConfig {
         socket_path: Some(directory.path().join("unused-docker.sock")),
-        proxy_ca_bundle: Some(write_test_proxy_ca_bundle(&directory)),
+        proxy_ca_bundle: Some(malformed),
         ..DockerComputeConfig::default()
     };
     config.upstream_proxy.https_proxy = None;
@@ -368,11 +400,51 @@ async fn docker_constructor_rejects_proxy_ca_bundle_without_proxy() {
     let Err(error) =
         DockerComputeDriver::new("127.0.0.1:17670".parse().unwrap(), "info", &config).await
     else {
-        panic!("constructor must reject incoherent proxy CA configuration before Docker I/O");
+        panic!("constructor must reject an unusable proxy CA bundle before Docker I/O");
     };
 
     assert!(error.to_string().contains("proxy_ca_bundle"), "{error}");
-    assert!(error.to_string().contains("https_proxy"), "{error}");
+    assert!(error.to_string().contains("no PEM certificate"), "{error}");
+}
+
+#[test]
+fn docker_proxy_ca_bundle_without_proxy_is_staged_and_passed_to_supervisor() {
+    // Private-CA upstream trust (e.g. a private control plane) with no
+    // corporate proxy: the bundle is still staged and the supervisor gets
+    // `--upstream-proxy-ca-bundle` and no proxy URL.
+    let directory = TempDir::new().expect("create CA directory");
+    let ca_bundle = write_test_proxy_ca_bundle(&directory);
+    let config = DockerComputeConfig {
+        proxy_ca_bundle: Some(ca_bundle.clone()),
+        ..DockerComputeConfig::default()
+    };
+    config
+        .validate_configuration("127.0.0.1:17670".parse().unwrap())
+        .expect("a CA bundle without a proxy is a valid configuration");
+
+    let args = docker_upstream_proxy_cli_args(&config.upstream_proxy, true);
+    assert_eq!(
+        args,
+        [
+            "--upstream-proxy-ca-bundle".to_string(),
+            SUPERVISOR_PROXY_CA_BUNDLE_MOUNT_PATH.to_string(),
+        ]
+    );
+
+    let mut builder = tar::Builder::new(Vec::new());
+    append_docker_proxy_ca_bundle(&mut builder, Some(&ca_bundle)).expect("append proxy CA bundle");
+    let archive = builder.into_inner().expect("finish proxy CA archive");
+    let mut archive = tar::Archive::new(archive.as_slice());
+    let entry = archive
+        .entries()
+        .unwrap()
+        .next()
+        .expect("proxy CA entry")
+        .unwrap();
+    assert_eq!(
+        entry.path().unwrap().as_ref(),
+        Path::new("upstream-proxy-ca-bundle.pem")
+    );
 }
 
 #[test]

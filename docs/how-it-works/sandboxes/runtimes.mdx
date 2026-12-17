@@ -110,6 +110,11 @@ The supervisor uses the bundle for an HTTPS proxy connection and for upstream
 certificates re-signed by a TLS-intercepting proxy. Workload processes receive
 the same corporate roots through their generated combined trust bundle.
 
+`proxy_ca_bundle` is also valid without `https_proxy`. It then adds private
+upstream trust anchors only, for example the CA of a private control plane
+reached through a `protocol: rest` endpoint whose TLS the policy proxy
+terminates. An unreadable or certificate-free bundle still fails closed.
+
 Sandbox environment, image contents, and `template.driver_config.docker`
 cannot alter these settings. Invalid proxy relationships or CA files prevent
 the gateway or sandbox from starting and never degrade to direct egress. See
