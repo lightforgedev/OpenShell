@@ -271,46 +271,57 @@ pub async fn tls_connect_upstream(
 
 /// Build a rustls `ClientConfig` using the configured CA root source.
 ///
-/// In `bundled-ca-roots` mode this uses Mozilla roots from `webpki-roots` overlaid
-/// with any locally-installed CAs from `system_ca_bundle` (e.g. corporate or private
-/// CAs added to `/etc/pki/ca-trust`). Duplicates with the Mozilla bundle are harmless.
+/// In `bundled-ca-roots` mode this uses Mozilla roots from `webpki-roots`
+/// overlaid with any locally-installed CAs from `system_ca_bundle` (e.g.
+/// corporate or private CAs added to `/etc/pki/ca-trust`). Duplicates with the
+/// Mozilla bundle are harmless.
 ///
-/// Without `bundled-ca-roots` this uses the platform/native trust store exclusively;
-/// `system_ca_bundle` is ignored because the native store already reflects all
+/// Without `bundled-ca-roots` this uses the platform/native trust store;
+/// `system_ca_bundle` is ignored because the native store already reflects
+/// (or deliberately restricts, via `SSL_CERT_FILE`/`SSL_CERT_DIR`) the
 /// operator-installed trust anchors.
-pub fn build_upstream_client_config(system_ca_bundle: &str) -> Result<Arc<ClientConfig>> {
+///
+/// In both modes `operator_ca_pem` (the explicit `--upstream-proxy-ca-bundle`,
+/// e.g. a corporate proxy CA or a private control plane's CA) is added on top,
+/// so explicitly configured anchors are honoured regardless of the build's
+/// root source.
+pub fn build_upstream_client_config(
+    system_ca_bundle: &str,
+    operator_ca_pem: Option<&str>,
+) -> Result<Arc<ClientConfig>> {
     let mut config = ClientConfig::builder()
-        .with_root_certificates(build_upstream_root_store(system_ca_bundle)?)
+        .with_root_certificates(build_upstream_root_store(
+            system_ca_bundle,
+            operator_ca_pem,
+        )?)
         .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
 
     Ok(Arc::new(config))
 }
 
-fn build_upstream_root_store(system_ca_bundle: &str) -> Result<rustls::RootCertStore> {
+fn build_upstream_root_store(
+    system_ca_bundle: &str,
+    operator_ca_pem: Option<&str>,
+) -> Result<rustls::RootCertStore> {
     let mut root_store = rustls::RootCertStore::empty();
 
     #[cfg(feature = "bundled-ca-roots")]
     {
         root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        // Overlay system/corporate CAs so custom trust anchors are honoured in
-        // default upstream builds. Duplicates with webpki-roots are harmless.
-        let (added, ignored) = load_pem_certs_into_store(&mut root_store, system_ca_bundle);
-        if added > 0 {
-            tracing::debug!(added, "loaded system CA certificates for upstream TLS");
-        }
-        if ignored > 0 {
-            tracing::warn!(
-                ignored,
-                "some system CA certificates could not be parsed and were ignored"
-            );
-        }
+        overlay_pem_trust_anchors(&mut root_store, system_ca_bundle);
     }
 
     #[cfg(not(feature = "bundled-ca-roots"))]
     {
-        let _ = system_ca_bundle; // native store already includes operator-installed CAs
+        // Native store already includes (or deliberately restricts) the
+        // ambient system CAs; never widen it with the ambient bundle text.
+        let _ = system_ca_bundle;
         add_native_roots(&mut root_store)?;
+    }
+
+    if let Some(pem) = operator_ca_pem {
+        overlay_pem_trust_anchors(&mut root_store, pem);
     }
 
     if root_store.is_empty() {
@@ -318,6 +329,20 @@ fn build_upstream_root_store(system_ca_bundle: &str) -> Result<rustls::RootCertS
     }
 
     Ok(root_store)
+}
+
+/// Overlay system/corporate/operator CAs from `pem` onto the base roots.
+fn overlay_pem_trust_anchors(root_store: &mut rustls::RootCertStore, pem: &str) {
+    let (added, ignored) = load_pem_certs_into_store(root_store, pem);
+    if added > 0 {
+        tracing::debug!(added, "loaded system CA certificates for upstream TLS");
+    }
+    if ignored > 0 {
+        tracing::warn!(
+            ignored,
+            "some system CA certificates could not be parsed and were ignored"
+        );
+    }
 }
 
 #[cfg(not(feature = "bundled-ca-roots"))]
@@ -422,7 +447,6 @@ fn write_tls_output(path: &Path, contents: &[u8]) -> Result<()> {
 /// Returns `(added, ignored)` counts. Invalid or unparseable certificates
 /// are silently ignored, matching the behavior of
 /// `RootCertStore::add_parsable_certificates`.
-#[cfg_attr(not(feature = "bundled-ca-roots"), allow(dead_code))]
 fn load_pem_certs_into_store(
     root_store: &mut rustls::RootCertStore,
     pem_data: &str,
@@ -581,8 +605,108 @@ mod tests {
 
     #[test]
     fn upstream_config_alpn() {
-        let config = build_upstream_client_config("").unwrap();
+        let config = build_upstream_client_config("", None).unwrap();
         assert_eq!(config.alpn_protocols, vec![b"http/1.1".to_vec()]);
+    }
+
+    /// TLS handshake from the upstream client config built over
+    /// (`system_pem`, `operator_pem`) to a server whose leaf is issued by
+    /// `private_ca`.
+    async fn handshake_with_private_ca_server(
+        private_ca: SandboxCa,
+        system_pem: &str,
+        operator_pem: Option<&str>,
+    ) -> Result<()> {
+        let client_config = build_upstream_client_config(system_pem, operator_pem)?;
+        let server_state = ProxyTlsState::new(CertCache::new(private_ca), client_config.clone());
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            tls_terminate_client(server_io, &server_state, "cp.private.test")
+                .await
+                .map(|_| ())
+        });
+        let client = tls_connect_upstream(client_io, "cp.private.test", &client_config)
+            .await
+            .map(|_| ());
+        let _ = server.await;
+        client
+    }
+
+    /// An explicit operator PEM anchor (e.g. `--upstream-proxy-ca-bundle`
+    /// for a private control plane) must be honoured by the upstream
+    /// verifier in whichever root mode this build uses: `bundled-ca-roots`
+    /// (webpki) and `system-ca-roots` (native). Run under both feature sets.
+    #[tokio::test]
+    async fn explicit_operator_anchor_is_trusted_in_this_build_mode() {
+        let private_ca = SandboxCa::generate().unwrap();
+        let anchor_pem = private_ca.cert_pem().to_string();
+
+        let base = build_upstream_root_store("", None).unwrap();
+        let with_anchor = build_upstream_root_store("", Some(&anchor_pem)).unwrap();
+        assert_eq!(with_anchor.len(), base.len() + 1, "anchor added to store");
+
+        handshake_with_private_ca_server(private_ca, "", Some(&anchor_pem))
+            .await
+            .expect("upstream handshake must trust the explicit operator anchor");
+    }
+
+    #[tokio::test]
+    async fn private_ca_upstream_is_rejected_without_the_explicit_anchor() {
+        let private_ca = SandboxCa::generate().unwrap();
+        let err = handshake_with_private_ca_server(private_ca, "", None)
+            .await
+            .expect_err("a private-CA upstream must not verify against base roots");
+        assert!(format!("{err:?}").contains("UnknownIssuer"), "{err:?}");
+    }
+
+    /// Native mode: with no explicit operator anchor the store is the native
+    /// roots only. The ambient system bundle text is never imported, so a
+    /// native store restricted via `SSL_CERT_FILE`/`SSL_CERT_DIR` is not
+    /// widened.
+    #[cfg(not(feature = "bundled-ca-roots"))]
+    #[tokio::test]
+    async fn native_mode_does_not_import_the_ambient_system_bundle() {
+        let ambient_ca = SandboxCa::generate().unwrap();
+        let ambient_pem = ambient_ca.cert_pem().to_string();
+
+        let native_only = build_upstream_root_store("", None).unwrap();
+        let with_ambient = build_upstream_root_store(&ambient_pem, None).unwrap();
+        assert_eq!(with_ambient.len(), native_only.len());
+        // Native enumeration order is not stable across loads; compare sets.
+        let anchors = |store: &rustls::RootCertStore| {
+            store
+                .roots
+                .iter()
+                .map(|a| {
+                    (
+                        a.subject.as_ref().to_vec(),
+                        a.subject_public_key_info.as_ref().to_vec(),
+                    )
+                })
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        assert_eq!(anchors(&with_ambient), anchors(&native_only));
+
+        let err = handshake_with_private_ca_server(ambient_ca, &ambient_pem, None)
+            .await
+            .expect_err("an ambient-bundle-only CA must not be trusted in native mode");
+        assert!(format!("{err:?}").contains("UnknownIssuer"), "{err:?}");
+    }
+
+    /// Bundled mode: the system bundle is still overlaid on the webpki roots.
+    #[cfg(feature = "bundled-ca-roots")]
+    #[tokio::test]
+    async fn bundled_mode_overlays_the_system_bundle() {
+        let system_ca = SandboxCa::generate().unwrap();
+        let system_pem = system_ca.cert_pem().to_string();
+
+        let base = build_upstream_root_store("", None).unwrap();
+        let with_system = build_upstream_root_store(&system_pem, None).unwrap();
+        assert_eq!(with_system.len(), base.len() + 1);
+
+        handshake_with_private_ca_server(system_ca, &system_pem, None)
+            .await
+            .expect("bundled mode trusts locally-installed system CAs");
     }
 
     /// Helper: generate a self-signed CA and return its PEM string.

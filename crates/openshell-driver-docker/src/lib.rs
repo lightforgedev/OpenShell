@@ -223,8 +223,13 @@ pub struct DockerComputeConfig {
     #[serde(flatten)]
     pub upstream_proxy: UpstreamProxyConfig,
 
-    /// Gateway-host PEM CA bundle trusted for the corporate proxy and for
-    /// server certificates re-signed by a TLS-intercepting proxy.
+    /// Gateway-host PEM CA bundle of extra trust anchors for the supervisor:
+    /// the corporate proxy and server certificates re-signed by a
+    /// TLS-intercepting proxy, or, with no `https_proxy`, upstream servers
+    /// issued by a private CA (e.g. a private control plane reached through a
+    /// `protocol: rest` endpoint whose TLS the L7 proxy terminates). The
+    /// bundle is folded into the L7 upstream verification store and the
+    /// sandbox trust bundle in either case.
     pub proxy_ca_bundle: Option<PathBuf>,
 
     /// Host UNIX socket projected into the supervisor for provider identity.
@@ -6135,11 +6140,9 @@ fn validate_docker_proxy_ca_bundle(config: &DockerComputeConfig) -> CoreResult<(
     if path.as_os_str().is_empty() {
         return Err(Error::config("proxy_ca_bundle must not be empty when set"));
     }
-    if config.upstream_proxy.https_proxy.is_none() {
-        return Err(Error::config(
-            "proxy_ca_bundle is set but no https_proxy is configured",
-        ));
-    }
+    // No `https_proxy` requirement: without a proxy the bundle is still a
+    // meaningful set of extra upstream trust anchors (private CA). It stays
+    // fail-closed on an unreadable or certificate-free file below.
     let path = path
         .to_str()
         .ok_or_else(|| Error::config("proxy_ca_bundle must be valid UTF-8"))?;

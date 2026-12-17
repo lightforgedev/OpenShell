@@ -120,7 +120,7 @@ pub async fn start_host_proxy(config: HostProxyConfig) -> Result<HostProxyHandle
             Ok(ca) => {
                 let system_ca_bundle = read_system_ca_bundle();
                 match write_ca_files(&ca, tls_dir.path(), &system_ca_bundle) {
-                    Ok(paths) => match build_upstream_client_config(&system_ca_bundle) {
+                    Ok(paths) => match build_upstream_client_config(&system_ca_bundle, None) {
                         Ok(upstream_config) => {
                             let cert_cache = CertCache::new(ca);
                             let state = Arc::new(ProxyTlsState::new(cert_cache, upstream_config));

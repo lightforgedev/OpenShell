@@ -349,34 +349,47 @@ pub async fn run_networking(
                     .unwrap_or_else(|| {
                         std::path::Path::new(openshell_core::container_paths::TLS_ROOT)
                     });
-                let mut system_ca_bundle = read_system_ca_bundle();
-                // A TLS-intercepting corporate proxy (issue #1792) re-signs
-                // tunneled server certificates with the corporate CA, so the
-                // operator-provided bundle must be trusted for upstream
-                // re-encryption (build_upstream_client_config below) and by
-                // sandbox processes (the combined bundle written by
-                // write_ca_files) — not only for the TLS handshake with an
-                // https:// proxy listener. Fail closed on an unreadable or
-                // certificate-free bundle, matching the rest of the
-                // operator-owned proxy configuration.
-                if let Some(path) = upstream_proxy_args.proxy_ca_bundle.as_deref() {
-                    let pem = crate::upstream_proxy::read_proxy_ca_bundle(
-                        path,
-                        crate::upstream_proxy::ARG_PROXY_CA_BUNDLE,
-                    )
-                    .map_err(|err| miette::miette!("{err}"))?;
-                    if !system_ca_bundle.is_empty() && !system_ca_bundle.ends_with('\n') {
-                        system_ca_bundle.push('\n');
+                let system_ca_bundle = read_system_ca_bundle();
+                // The operator bundle (`--upstream-proxy-ca-bundle`) holds
+                // explicit extra trust anchors: a TLS-intercepting corporate
+                // proxy's re-sign CA (issue #1792) or, with no proxy, a
+                // private upstream's CA. It must be trusted for upstream
+                // re-encryption (build_upstream_client_config below, in both
+                // root modes) and by sandbox processes (the combined bundle
+                // written by write_ca_files) — not only for the TLS handshake
+                // with an https:// proxy listener. It is kept separate from
+                // the ambient system bundle so a native (system-ca-roots)
+                // store is widened only by explicitly configured anchors.
+                // Fail closed on an unreadable or certificate-free bundle,
+                // matching the rest of the operator-owned proxy configuration.
+                let operator_ca_pem = upstream_proxy_args
+                    .proxy_ca_bundle
+                    .as_deref()
+                    .map(|path| {
+                        crate::upstream_proxy::read_proxy_ca_bundle(
+                            path,
+                            crate::upstream_proxy::ARG_PROXY_CA_BUNDLE,
+                        )
+                        .map_err(|err| miette::miette!("{err}"))
+                    })
+                    .transpose()?;
+                let mut sandbox_ca_bundle = system_ca_bundle.clone();
+                if let Some(pem) = operator_ca_pem.as_deref() {
+                    if !sandbox_ca_bundle.is_empty() && !sandbox_ca_bundle.ends_with('\n') {
+                        sandbox_ca_bundle.push('\n');
                     }
-                    system_ca_bundle.push_str(&pem);
+                    sandbox_ca_bundle.push_str(pem);
                 }
-                match write_ca_files(&ca, tls_dir, &system_ca_bundle) {
+                match write_ca_files(&ca, tls_dir, &sandbox_ca_bundle) {
                     Ok(paths) => {
                         // /etc/openshell-tls is subsumed by the /etc baseline
                         // path injected by enrich_*_baseline_paths(), so no
                         // explicit Landlock entry is needed here.
 
-                        let upstream_config = build_upstream_client_config(&system_ca_bundle)?;
+                        let upstream_config = build_upstream_client_config(
+                            &system_ca_bundle,
+                            operator_ca_pem.as_deref(),
+                        )?;
                         let cert_cache = CertCache::new(ca);
                         let state = Arc::new(ProxyTlsState::new(cert_cache, upstream_config));
                         ocsf_emit!(
