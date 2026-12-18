@@ -729,7 +729,8 @@ pub async fn read_stream_frame(
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestEnvelope {
-    /// Cryptographically random idempotency key scoped to one sandbox generation.
+    /// Idempotency key scoped to one sandbox generation. Exec requires a
+    /// canonical UUIDv7 so the boundary can reject stale IDs after reclaiming tombstones.
     pub request_id: String,
     /// SHA-256 of the canonically serialized request payload.
     pub payload_digest: String,
@@ -742,7 +743,12 @@ impl RequestEnvelope {
     pub fn new(request: Request) -> Result<Self, FrameError> {
         let payload_digest = request_payload_digest(&request)?;
         Ok(Self {
-            request_id: uuid::Uuid::new_v4().to_string(),
+            request_id: if matches!(request, Request::Exec { .. }) {
+                uuid::Uuid::now_v7()
+            } else {
+                uuid::Uuid::new_v4()
+            }
+            .to_string(),
             payload_digest,
             request,
         })
