@@ -49,6 +49,11 @@ impl Handler for ExecPeer {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if data == b"refused" {
+            session.channel_failure(channel)?;
+            session.close(channel)?;
+            return Ok(());
+        }
         session.channel_success(channel)?;
         if data == b"duplex" {
             let channel = self.channel.take().unwrap();
@@ -501,6 +506,50 @@ async fn interactive_exec_response_drop_unblocks_full_output_queue() {
     .await
     .unwrap();
     assert_eq!(result.unwrap_err().code(), tonic::Code::Cancelled);
+}
+
+#[tokio::test]
+async fn exec_refusal_is_reported_before_sending_stdin() {
+    let buffered_peer = Fixture::new().await;
+    let streaming_peer = Fixture::new().await;
+    let (output_tx, _output_rx) = mpsc::channel(1);
+    let buffered = run_exec_with_russh(
+        buffered_peer.port,
+        "refused",
+        b"buffered input".to_vec(),
+        false,
+        false,
+        (0, 0),
+        output_tx.clone(),
+    );
+    let streaming = run_interactive_exec_with_russh(
+        streaming_peer.port,
+        "refused",
+        futures::stream::iter([Ok(ExecSandboxInput {
+            payload: Some(exec_sandbox_input::Payload::Stdin(
+                b"streaming input".to_vec(),
+            )),
+        })]),
+        false,
+        false,
+        0,
+        0,
+        output_tx,
+    );
+    let (buffered, streaming) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(buffered, streaming)
+    })
+    .await
+    .unwrap();
+    for result in [buffered, streaming] {
+        let status = result.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert_eq!(status.message(), "sandbox rejected SSH exec request");
+    }
+    for peer in [buffered_peer, streaming_peer] {
+        assert!(peer.input.lock().unwrap().is_empty());
+        assert!(!peer.eof.load(Ordering::SeqCst));
+    }
 }
 
 #[tokio::test]

@@ -3468,6 +3468,28 @@ fn exec_loop_result(exit_code: Option<i32>, close_seen: bool) -> Result<i32, Sta
     }
 }
 
+async fn request_ssh_exec(
+    channel: &mut russh::Channel<russh::client::Msg>,
+    command: &str,
+) -> Result<(), Status> {
+    channel
+        .exec(true, command.as_bytes())
+        .await
+        .map_err(|e| Status::internal(format!("failed to execute command over ssh: {e}")))?;
+
+    // A successful send only queued the request. Wait for launch admission so
+    // a refusal is reported before either caller tries to write stdin.
+    match channel.wait().await {
+        Some(russh::ChannelMsg::Success) => Ok(()),
+        Some(russh::ChannelMsg::Failure) => {
+            Err(Status::unavailable("sandbox rejected SSH exec request"))
+        }
+        _ => Err(Status::unavailable(
+            "sandbox did not acknowledge SSH exec request",
+        )),
+    }
+}
+
 fn build_remote_exec_command(req: &ExecSandboxRequest) -> Result<String, String> {
     let mut parts = Vec::new();
     let mut env_entries = req.environment.iter().collect::<Vec<_>>();
@@ -3741,7 +3763,7 @@ async fn run_interactive_exec_with_russh(
         }
     }
 
-    let channel = client
+    let mut channel = client
         .channel_open_session()
         .await
         .map_err(|e| Status::internal(format!("failed to open ssh channel: {e}")))?;
@@ -3766,10 +3788,7 @@ async fn run_interactive_exec_with_russh(
             .map_err(|e| Status::internal(format!("failed to set login-shell env: {e}")))?;
     }
 
-    channel
-        .exec(true, command.as_bytes())
-        .await
-        .map_err(|e| Status::internal(format!("failed to execute command over ssh: {e}")))?;
+    request_ssh_exec(&mut channel, command).await?;
 
     let (mut read_half, write_half) = channel.split();
 
@@ -4026,10 +4045,7 @@ async fn run_exec_with_russh(
             .map_err(|e| Status::internal(format!("failed to set login-shell env: {e}")))?;
     }
 
-    channel
-        .exec(true, command.as_bytes())
-        .await
-        .map_err(|e| Status::internal(format!("failed to execute command over ssh: {e}")))?;
+    request_ssh_exec(&mut channel, command).await?;
 
     if !stdin_payload.is_empty() {
         channel
