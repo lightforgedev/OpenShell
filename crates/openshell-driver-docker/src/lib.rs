@@ -5,8 +5,11 @@
 
 #![allow(clippy::result_large_err)]
 
+pub mod connected_folders;
 mod isolation;
 pub mod otel_tracing;
+
+pub use connected_folders::ConnectedFoldersConfig;
 
 use bollard::Docker;
 use bollard::errors::Error as BollardError;
@@ -40,14 +43,15 @@ use openshell_core::progress::{
     format_bytes, mark_progress_active, mark_progress_complete, mark_progress_detail,
 };
 use openshell_core::proto::compute::v1::{
-    CpuResourceCapabilities, CreateSandboxRequest, CreateSandboxResponse, DeleteSandboxRequest,
-    DeleteSandboxResponse, DeleteWorkspaceRequest, DeleteWorkspaceResponse, DriverCondition,
-    DriverPlatformEvent, DriverSandbox, DriverSandboxStatus, DriverSandboxTemplate,
-    EnsureWorkspaceRequest, EnsureWorkspaceResponse, GetCapabilitiesRequest,
-    GetCapabilitiesResponse, GetSandboxRequest, GetSandboxResponse, GpuResourceCapabilities,
-    GpuResourceRequirements, ListSandboxesRequest, ListSandboxesResponse,
-    MemoryResourceCapabilities, ResourceCapabilities, StartSandboxRequest, StartSandboxResponse,
-    StopSandboxRequest, StopSandboxResponse, ValidateSandboxCreateRequest,
+    AttachConnectedFolderRequest, AttachConnectedFolderResponse, CpuResourceCapabilities,
+    CreateSandboxRequest, CreateSandboxResponse, DeleteSandboxRequest, DeleteSandboxResponse,
+    DeleteWorkspaceRequest, DeleteWorkspaceResponse, DetachConnectedFolderRequest,
+    DetachConnectedFolderResponse, DriverCondition, DriverConnectedFolder, DriverPlatformEvent,
+    DriverSandbox, DriverSandboxStatus, DriverSandboxTemplate, EnsureWorkspaceRequest,
+    EnsureWorkspaceResponse, GetCapabilitiesRequest, GetCapabilitiesResponse, GetSandboxRequest,
+    GetSandboxResponse, GpuResourceCapabilities, GpuResourceRequirements, ListSandboxesRequest,
+    ListSandboxesResponse, MemoryResourceCapabilities, ResourceCapabilities, StartSandboxRequest,
+    StartSandboxResponse, StopSandboxRequest, StopSandboxResponse, ValidateSandboxCreateRequest,
     ValidateSandboxCreateResponse, WatchSandboxesDeletedEvent, WatchSandboxesEvent,
     WatchSandboxesPlatformEvent, WatchSandboxesRequest, WatchSandboxesSandboxEvent,
     compute_driver_server::ComputeDriver, watch_sandboxes_event,
@@ -219,6 +223,16 @@ pub struct DockerComputeConfig {
     #[serde(default)]
     pub enable_bind_mounts: bool,
 
+    /// Give every new sandbox a driver-owned read-only share at
+    /// `<workspace>/connected` and allow `AttachConnectedFolder`. Independent
+    /// of `enable_bind_mounts`.
+    #[serde(default)]
+    pub enable_connected_folders: bool,
+
+    /// Host path policy and helper image for connected folders.
+    #[serde(default)]
+    pub connected_folders: ConnectedFoldersConfig,
+
     /// Corporate forward-proxy settings supplied to the supervisor.
     #[serde(flatten)]
     pub upstream_proxy: UpstreamProxyConfig,
@@ -257,6 +271,9 @@ impl DockerComputeConfig {
         self.upstream_proxy.validate().map_err(Error::config)?;
         validate_docker_proxy_auth_file(&self.upstream_proxy)?;
         validate_docker_proxy_ca_bundle(self)?;
+        if self.enable_connected_folders {
+            self.connected_folders.validate().map_err(Error::config)?;
+        }
         if let Some(socket) = self.provider_spiffe_workload_api_socket.as_deref() {
             openshell_core::driver_utils::validate_provider_spiffe_unix_socket(socket)
                 .map_err(Error::config)?;
@@ -290,6 +307,8 @@ impl Default for DockerComputeConfig {
             ssh_socket_path: openshell_core::container_paths::SSH_SOCKET_PATH.to_string(),
             sandbox_pids_limit: openshell_core::config::default_sandbox_pids_limit(),
             enable_bind_mounts: false,
+            enable_connected_folders: false,
+            connected_folders: ConnectedFoldersConfig::default(),
             upstream_proxy: UpstreamProxyConfig::default(),
             proxy_ca_bundle: None,
             provider_spiffe_workload_api_socket: None,
@@ -326,6 +345,17 @@ struct DockerDriverRuntimeConfig {
     proxy_ca_bundle: Option<PathBuf>,
     provider_spiffe_workload_api_socket: Option<PathBuf>,
     app_armor_profile: Option<AppArmorProfile>,
+    /// Present only when connected folders are enabled and the startup
+    /// self-test succeeded.
+    connected_folders: Option<Arc<ConnectedFoldersRuntime>>,
+}
+
+/// Effective connected folder settings after the startup self-test.
+#[derive(Debug)]
+struct ConnectedFoldersRuntime {
+    policy: connected_folders::FolderPolicy,
+    host_kind: connected_folders::DockerHostKind,
+    helper_image: String,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -937,6 +967,13 @@ impl DockerComputeDriver {
             )
         };
         let guest_tls = docker_guest_tls_paths(&docker_config)?;
+        let connected_folders = if docker_config.enable_connected_folders {
+            init_connected_folders(&docker, &docker_config, &info)
+                .await
+                .map(Arc::new)
+        } else {
+            None
+        };
         let driver = Self {
             docker: Arc::new(docker),
             config: DockerDriverRuntimeConfig {
@@ -961,6 +998,7 @@ impl DockerComputeDriver {
                     .provider_spiffe_workload_api_socket
                     .clone(),
                 app_armor_profile: docker_config.app_armor_profile.clone(),
+                connected_folders,
             },
             events: broadcast::channel(WATCH_BUFFER).0,
             pending: Arc::new(Mutex::new(HashMap::new())),
@@ -1286,6 +1324,13 @@ impl DockerComputeDriver {
                     }
                 }
                 Some(bollard::models::MountPointTypeEnum::TMPFS) => {}
+                Some(bollard::models::MountPointTypeEnum::BIND)
+                    if self.config.connected_folders.is_some()
+                        && connected_folders::is_share_mount(
+                            sandbox_id,
+                            mount.source.as_deref(),
+                            mount.destination.as_deref(),
+                        ) => {}
                 _ => self
                     .config
                     .resource_admission
@@ -1683,6 +1728,17 @@ impl DockerComputeDriver {
                     DockerProvisioningFailure::new("ResourceAdmissionDenied", error.to_string())
                 })?,
             );
+        if self.config.connected_folders.is_some()
+            && let Err(status) = self.ensure_connected_share(&sandbox.id).await
+        {
+            let _ =
+                remove_docker_channel_volume_by_id(&self.docker, &sandbox.id, &self.config).await;
+            cleanup_docker_boundary_state(sandbox, &self.config);
+            return Err(DockerProvisioningFailure::new(
+                "ConnectedFoldersShareFailed",
+                status.message(),
+            ));
+        }
         let create_result = async {
             openshell_otel::record_error_result(
                 self.docker
@@ -1881,6 +1937,10 @@ impl DockerComputeDriver {
             return span_status.finish(Ok(()));
         }
         self.replace_control_process(&sandbox.id, control).await;
+        if let Some(spec) = sandbox.spec.as_ref() {
+            self.replay_connected_folders(&sandbox.id, &sandbox.name, &spec.connected_folders)
+                .await;
+        }
         self.publish_docker_progress(
             &sandbox.id,
             "Started",
@@ -1976,6 +2036,7 @@ impl DockerComputeDriver {
                     LABEL_ISOLATION_ROLE_SUPERVISOR
                         | LABEL_ISOLATION_ROLE_STAGING
                         | LABEL_ISOLATION_ROLE_IDENTITY
+                        | connected_folders::LABEL_ISOLATION_ROLE_CONNECTED_FOLDERS
                 )
             ) {
                 continue;
@@ -2038,6 +2099,7 @@ impl DockerComputeDriver {
                     LABEL_ISOLATION_ROLE_SUPERVISOR
                         | LABEL_ISOLATION_ROLE_STAGING
                         | LABEL_ISOLATION_ROLE_IDENTITY
+                        | connected_folders::LABEL_ISOLATION_ROLE_CONNECTED_FOLDERS
                 )
             ) {
                 continue;
@@ -2376,6 +2438,7 @@ impl DockerComputeDriver {
         sandbox_name: &str,
         generation_id: &str,
         launch_authentication: &[u8],
+        connected_folders: &[DriverConnectedFolder],
     ) -> Result<bool, Status> {
         let span_status = openshell_otel::ErrorStatusGuard::current();
         require_sandbox_identifier(sandbox_id, sandbox_name)?;
@@ -2402,6 +2465,10 @@ impl DockerComputeDriver {
             launch_authentication,
         ))
         .await;
+        if matches!(result, Ok(true)) {
+            self.replay_connected_folders(sandbox_id, sandbox_name, connected_folders)
+                .await;
+        }
         span_status.finish(result)
     }
 
@@ -2548,6 +2615,15 @@ impl DockerComputeDriver {
         )
         .await?;
 
+        if self.config.connected_folders.is_some()
+            && container.labels.as_ref().is_some_and(|labels| {
+                labels.contains_key(connected_folders::LABEL_CONNECTED_FOLDERS)
+            })
+        {
+            // Mounts in the daemon do not survive a Docker restart; recreate
+            // the share before Docker resolves the bind source.
+            self.ensure_connected_share(resolved_sandbox_id).await?;
+        }
         match self.docker.start_container(&target, None).await {
             Ok(()) => {}
             // Already running — race with another start path or the
@@ -2561,6 +2637,206 @@ impl DockerComputeDriver {
         self.ensure_control_process_for_container(&container)
             .await?;
         Ok(true)
+    }
+
+    fn connected_folders_runtime(&self) -> Result<&ConnectedFoldersRuntime, Status> {
+        self.config.connected_folders.as_deref().ok_or_else(|| {
+            Status::failed_precondition(
+                "connected folders are not enabled for the Docker compute driver",
+            )
+        })
+    }
+
+    async fn run_connected_helper(
+        &self,
+        sandbox_id: Option<&str>,
+        op: &connected_folders::HelperOp,
+    ) -> Result<(), Status> {
+        let runtime = self.connected_folders_runtime()?;
+        connected_folders::run_helper(
+            &self.docker,
+            &runtime.helper_image,
+            connected_folder_helper_labels(&self.config.sandbox_namespace, sandbox_id),
+            op,
+        )
+        .await
+    }
+
+    async fn ensure_connected_share(&self, sandbox_id: &str) -> Result<(), Status> {
+        connected_folders::validate_sandbox_id(sandbox_id)?;
+        self.run_connected_helper(
+            Some(sandbox_id),
+            &connected_folders::HelperOp::Ensure {
+                sandbox_id: sandbox_id.to_string(),
+            },
+        )
+        .await
+    }
+
+    /// Attach one folder. Returns whether it is live in a running sandbox.
+    async fn attach_connected_folder_inner(
+        &self,
+        sandbox_id: &str,
+        sandbox_name: &str,
+        folder: &DriverConnectedFolder,
+    ) -> Result<bool, Status> {
+        let runtime = self.connected_folders_runtime()?;
+        connected_folders::validate_folder_name(&folder.name).map_err(Status::invalid_argument)?;
+        let host_path = connected_folders::normalize_host_path(&folder.host_path)
+            .map_err(Status::invalid_argument)?;
+        runtime.policy.check(&host_path).map_err(|error| {
+            Status::permission_denied(format!("connected folder refused: {error}"))
+        })?;
+        require_sandbox_identifier(sandbox_id, sandbox_name)?;
+        let Some(container) = self
+            .find_managed_container_summary(sandbox_id, sandbox_name)
+            .await?
+        else {
+            return Err(Status::not_found("sandbox not found"));
+        };
+        let Some(target) = summary_container_target(&container) else {
+            return Err(Status::not_found("sandbox not found"));
+        };
+        let resolved_sandbox_id = container
+            .labels
+            .as_ref()
+            .and_then(|labels| labels.get(LABEL_SANDBOX_ID))
+            .map_or(sandbox_id, String::as_str)
+            .to_string();
+        connected_folders::validate_sandbox_id(&resolved_sandbox_id)?;
+        let inspected = self
+            .docker
+            .inspect_container(&target, None)
+            .await
+            .map_err(|error| {
+                internal_status("inspect Docker sandbox for connected folder", error)
+            })?;
+        let Some(container_target) = inspected
+            .mounts
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find(|mount| {
+                connected_folders::is_share_mount(
+                    &resolved_sandbox_id,
+                    mount.source.as_deref(),
+                    mount.destination.as_deref(),
+                )
+            })
+            .and_then(|mount| mount.destination.clone())
+        else {
+            return Err(Status::failed_precondition(
+                "recreate_required: sandbox was created without the connected folder share",
+            ));
+        };
+        let container_pid = inspected
+            .state
+            .as_ref()
+            .filter(|state| state.running == Some(true))
+            .and_then(|state| state.pid)
+            .filter(|pid| *pid > 0)
+            .unwrap_or(0);
+        self.run_connected_helper(
+            Some(&resolved_sandbox_id),
+            &connected_folders::HelperOp::Attach {
+                sandbox_id: resolved_sandbox_id.clone(),
+                name: folder.name.clone(),
+                daemon_source: runtime.host_kind.daemon_path(&host_path),
+                container_pid,
+                container_target,
+            },
+        )
+        .await?;
+        info!(
+            sandbox_id = %resolved_sandbox_id,
+            folder = %folder.name,
+            live = container_pid != 0,
+            "Connected folder attached"
+        );
+        Ok(container_pid != 0)
+    }
+
+    async fn detach_connected_folder_inner(
+        &self,
+        sandbox_id: &str,
+        sandbox_name: &str,
+        folder_name: &str,
+    ) -> Result<(), Status> {
+        self.connected_folders_runtime()?;
+        connected_folders::validate_folder_name(folder_name).map_err(Status::invalid_argument)?;
+        require_sandbox_identifier(sandbox_id, sandbox_name)?;
+        let resolved_sandbox_id = self
+            .find_managed_container_summary(sandbox_id, sandbox_name)
+            .await?
+            .and_then(|container| container.labels?.get(LABEL_SANDBOX_ID).cloned())
+            .unwrap_or_else(|| sandbox_id.to_string());
+        connected_folders::validate_sandbox_id(&resolved_sandbox_id)?;
+        self.run_connected_helper(
+            Some(&resolved_sandbox_id),
+            &connected_folders::HelperOp::Detach {
+                sandbox_id: resolved_sandbox_id.clone(),
+                name: folder_name.to_string(),
+            },
+        )
+        .await?;
+        info!(sandbox_id = %resolved_sandbox_id, folder = %folder_name, "Connected folder detached");
+        Ok(())
+    }
+
+    /// Re-attach persisted folders after a start. Each folder is re-checked
+    /// against policy and the no-symlink rule; failures leave that folder
+    /// detached and are logged, without failing the start.
+    async fn replay_connected_folders(
+        &self,
+        sandbox_id: &str,
+        sandbox_name: &str,
+        folders: &[DriverConnectedFolder],
+    ) {
+        if folders.is_empty() {
+            return;
+        }
+        if self.config.connected_folders.is_none() {
+            warn!(
+                sandbox_id,
+                count = folders.len(),
+                "Connected folders not re-attached: feature is disabled"
+            );
+            return;
+        }
+        for folder in folders {
+            if let Err(error) = self
+                .attach_connected_folder_inner(sandbox_id, sandbox_name, folder)
+                .await
+            {
+                warn!(
+                    sandbox_id,
+                    folder = %folder.name,
+                    error = %error.message(),
+                    "Connected folder not re-attached"
+                );
+            }
+        }
+    }
+
+    /// Remove a deleted sandbox's share directory. Failures are logged; the
+    /// next startup self-test removes orphaned shares.
+    async fn remove_connected_share(&self, sandbox_id: &str) {
+        if self.config.connected_folders.is_none()
+            || connected_folders::validate_sandbox_id(sandbox_id).is_err()
+        {
+            return;
+        }
+        if let Err(error) = self
+            .run_connected_helper(
+                Some(sandbox_id),
+                &connected_folders::HelperOp::Remove {
+                    sandbox_id: sandbox_id.to_string(),
+                },
+            )
+            .await
+        {
+            warn!(sandbox_id, error = %error.message(), "Failed to remove connected folder share");
+        }
     }
 
     async fn reserve_pending_sandbox(&self, sandbox: &DriverSandbox) -> Result<(), Status> {
@@ -3201,6 +3477,30 @@ impl ComputeDriver for ComputeDriverService {
             )
             .await
     }
+
+    async fn attach_connected_folder(
+        &self,
+        request: Request<AttachConnectedFolderRequest>,
+    ) -> Result<Response<AttachConnectedFolderResponse>, Status> {
+        self.rpc_tracer
+            .trace(
+                openshell_otel::rpc::ATTACH_CONNECTED_FOLDER,
+                ComputeDriver::attach_connected_folder(&self.driver, request),
+            )
+            .await
+    }
+
+    async fn detach_connected_folder(
+        &self,
+        request: Request<DetachConnectedFolderRequest>,
+    ) -> Result<Response<DetachConnectedFolderResponse>, Status> {
+        self.rpc_tracer
+            .trace(
+                openshell_otel::rpc::DETACH_CONNECTED_FOLDER,
+                ComputeDriver::detach_connected_folder(&self.driver, request),
+            )
+            .await
+    }
 }
 
 #[tonic::async_trait]
@@ -3358,6 +3658,7 @@ impl ComputeDriver for DockerComputeDriver {
             &request.name,
             &request.generation_id,
             &request.launch_authentication,
+            &request.connected_folders,
         ))
         .await?
         {
@@ -3390,6 +3691,9 @@ impl ComputeDriver for DockerComputeDriver {
         let deleted = self
             .delete_sandbox_inner(&request.sandbox_id, &request.name)
             .await?;
+        if !request.sandbox_id.is_empty() {
+            self.remove_connected_share(&request.sandbox_id).await;
+        }
         self.lifecycle_event_fences
             .remove(&event_sandbox_id, &request.name);
         if deleted && !event_sandbox_id.is_empty() {
@@ -3462,6 +3766,34 @@ impl ComputeDriver for DockerComputeDriver {
         _request: Request<DeleteWorkspaceRequest>,
     ) -> Result<Response<DeleteWorkspaceResponse>, Status> {
         Ok(Response::new(DeleteWorkspaceResponse {}))
+    }
+
+    async fn attach_connected_folder(
+        &self,
+        request: Request<AttachConnectedFolderRequest>,
+    ) -> Result<Response<AttachConnectedFolderResponse>, Status> {
+        let request = request.into_inner();
+        let folder = request
+            .folder
+            .ok_or_else(|| Status::invalid_argument("folder is required"))?;
+        let live = self
+            .attach_connected_folder_inner(&request.sandbox_id, &request.name, &folder)
+            .await?;
+        Ok(Response::new(AttachConnectedFolderResponse { live }))
+    }
+
+    async fn detach_connected_folder(
+        &self,
+        request: Request<DetachConnectedFolderRequest>,
+    ) -> Result<Response<DetachConnectedFolderResponse>, Status> {
+        let request = request.into_inner();
+        self.detach_connected_folder_inner(
+            &request.sandbox_id,
+            &request.name,
+            &request.folder_name,
+        )
+        .await?;
+        Ok(Response::new(DetachConnectedFolderResponse {}))
     }
 }
 
@@ -5956,6 +6288,12 @@ fn build_container_create_body_for_image(
         }),
         ..Default::default()
     });
+    if config.connected_folders.is_some() {
+        user_mounts.push(connected_folders::share_mount(
+            &sandbox.id,
+            &workspace_root,
+        )?);
+    }
     let user_bind_strings = docker_driver_bind_strings(driver_config)?;
     let device_requests = gpu_device_ids.map(|device_ids| {
         vec![DeviceRequest {
@@ -6004,6 +6342,12 @@ fn build_container_create_body_for_image(
         LABEL_ISOLATION_ROLE.to_string(),
         LABEL_ISOLATION_ROLE_SANDBOX.to_string(),
     );
+    if config.connected_folders.is_some() {
+        labels.insert(
+            connected_folders::LABEL_CONNECTED_FOLDERS.to_string(),
+            connected_folders::LABEL_CONNECTED_FOLDERS_VALUE.to_string(),
+        );
+    }
 
     Ok(ContainerCreateBody {
         image: Some(image.id.clone()),
@@ -6625,6 +6969,107 @@ async fn ensure_runtime_image(docker: &Docker, image: &str, role: &str) -> CoreR
             "Docker {role} image '{image}' has no immutable image ID"
         ))
     })
+}
+
+/// Enable connected folders after a self-test: classify the Docker host, make
+/// the helper image available, and prepare the share root (removing share
+/// directories of sandboxes that no longer exist). Any failure disables the
+/// feature for this driver process; sandboxes are then created without the
+/// share and attach requests fail closed.
+async fn init_connected_folders(
+    docker: &Docker,
+    docker_config: &DockerComputeConfig,
+    info: &SystemInfo,
+) -> Option<ConnectedFoldersRuntime> {
+    let config = &docker_config.connected_folders;
+    let Some(host_kind) = connected_folders::DockerHostKind::detect(
+        info.operating_system.as_deref(),
+        info.os_type.as_deref(),
+    ) else {
+        warn!("connected folders disabled: unsupported Docker platform");
+        return None;
+    };
+    let policy = match config.policy() {
+        Ok(policy) => policy,
+        Err(error) => {
+            warn!(%error, "connected folders disabled: invalid policy");
+            return None;
+        }
+    };
+    let helper_image = config.helper_image().to_string();
+    if let Err(error) =
+        ensure_runtime_image(docker, &helper_image, "connected folders helper").await
+    {
+        warn!(%error, "connected folders disabled: helper image unavailable");
+        return None;
+    }
+    // Keep shares of every sandbox that carries the share bind, across all
+    // gateway namespaces sharing this daemon.
+    let keep = match docker
+        .list_containers(Some(
+            ListContainersOptionsBuilder::default()
+                .all(true)
+                .filters(&label_filters([format!(
+                    "{}={}",
+                    connected_folders::LABEL_CONNECTED_FOLDERS,
+                    connected_folders::LABEL_CONNECTED_FOLDERS_VALUE
+                )]))
+                .build(),
+        ))
+        .await
+    {
+        Ok(containers) => containers
+            .iter()
+            .filter_map(|container| container.labels.as_ref()?.get(LABEL_SANDBOX_ID).cloned())
+            .filter(|id| connected_folders::validate_sandbox_id(id).is_ok())
+            .collect::<Vec<_>>(),
+        Err(error) => {
+            warn!(%error, "connected folders disabled: cannot list sandboxes");
+            return None;
+        }
+    };
+    let labels = connected_folder_helper_labels(&docker_config.sandbox_label, None);
+    if let Err(error) = connected_folders::run_helper(
+        docker,
+        &helper_image,
+        labels,
+        &connected_folders::HelperOp::Init { keep },
+    )
+    .await
+    {
+        warn!(error = %error.message(), "connected folders disabled: self-test failed");
+        return None;
+    }
+    info!(?host_kind, "connected folders enabled");
+    Some(ConnectedFoldersRuntime {
+        policy,
+        host_kind,
+        helper_image,
+    })
+}
+
+fn connected_folder_helper_labels(
+    sandbox_namespace: &str,
+    sandbox_id: Option<&str>,
+) -> HashMap<String, String> {
+    let mut labels = HashMap::from([
+        (
+            LABEL_MANAGED_BY.to_string(),
+            LABEL_MANAGED_BY_VALUE.to_string(),
+        ),
+        (
+            LABEL_SANDBOX_NAMESPACE.to_string(),
+            sandbox_namespace.to_string(),
+        ),
+        (
+            LABEL_ISOLATION_ROLE.to_string(),
+            connected_folders::LABEL_ISOLATION_ROLE_CONNECTED_FOLDERS.to_string(),
+        ),
+    ]);
+    if let Some(sandbox_id) = sandbox_id {
+        labels.insert(LABEL_SANDBOX_ID.to_string(), sandbox_id.to_string());
+    }
+    labels
 }
 
 /// Create a short-lived container from `image`, stream out the sandbox

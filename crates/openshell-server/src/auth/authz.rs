@@ -435,6 +435,15 @@ mod tests {
         assert_eq!(err.code(), tonic::Code::PermissionDenied);
         assert!(err.message().contains("sandbox:write"));
 
+        for method in [
+            "/openshell.v1.OpenShell/AttachConnectedFolder",
+            "/openshell.v1.OpenShell/DetachConnectedFolder",
+        ] {
+            let err = policy.check(&id, method).unwrap_err();
+            assert_eq!(err.code(), tonic::Code::PermissionDenied);
+            assert!(err.message().contains("sandbox:write"));
+        }
+
         let err = policy
             .check(&id, "/openshell.v1.OpenShell/ExposeService")
             .unwrap_err();

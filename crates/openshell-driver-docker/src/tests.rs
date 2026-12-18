@@ -16,8 +16,9 @@ use openshell_core::progress::{
     PROGRESS_STEP_STARTING_SANDBOX,
 };
 use openshell_core::proto::compute::v1::{
-    DriverResourceRequirements, DriverSandboxSpec, DriverSandboxTemplate, GpuResourceRequirements,
-    ResourceRequirements, WorkloadIdentityRequest,
+    AttachConnectedFolderRequest, DriverConnectedFolder, DriverResourceRequirements,
+    DriverSandboxSpec, DriverSandboxTemplate, GpuResourceRequirements, ResourceRequirements,
+    WorkloadIdentityRequest,
 };
 use std::fs;
 use std::io::Read as _;
@@ -156,6 +157,7 @@ fn test_sandbox() -> DriverSandbox {
             await_main_process_attachment: false,
             workload_identity: None,
             launch_authentication: test_launch_authentication(),
+            connected_folders: Vec::new(),
         }),
         status: None,
         workspace: String::new(),
@@ -283,6 +285,7 @@ fn runtime_config() -> DockerDriverRuntimeConfig {
         proxy_ca_bundle: None,
         provider_spiffe_workload_api_socket: None,
         app_armor_profile: Some(AppArmorProfile::Unconfined),
+        connected_folders: None,
     }
 }
 
@@ -1047,6 +1050,7 @@ async fn start_sandbox_span_does_not_capture_launch_authentication() {
             "sandbox",
             "invalid-generation",
             b"secret-launch-authentication",
+            &[],
         )
         .with_subscriber(subscriber)
         .await
@@ -1136,7 +1140,8 @@ async fn tracing_direct_start_exports_a_docker_start_span() {
     let driver = test_driver_with_config(runtime_config());
 
     Box::pin(
-        DockerComputeDriver::start_sandbox(&driver, "", "", "", &[]).with_subscriber(subscriber),
+        DockerComputeDriver::start_sandbox(&driver, "", "", "", &[], &[])
+            .with_subscriber(subscriber),
     )
     .await
     .expect_err("missing identifier should fail");
@@ -1482,6 +1487,162 @@ fn repository_e2e_docker_configuration_uses_the_supported_schema() {
 
     assert_eq!(config.image_pull_policy, ImagePullPolicy::IfNotPresent);
     assert_eq!(config.sandbox_label, "openshell-e2e");
+}
+
+fn connected_folders_runtime_config() -> DockerDriverRuntimeConfig {
+    let mut config = runtime_config();
+    config.connected_folders = Some(Arc::new(ConnectedFoldersRuntime {
+        policy: ConnectedFoldersConfig {
+            allowed_roots: vec![PathBuf::from("/Users/dev")],
+            ..Default::default()
+        }
+        .policy()
+        .unwrap(),
+        host_kind: connected_folders::DockerHostKind::DockerDesktop,
+        helper_image: connected_folders::DEFAULT_HELPER_IMAGE.to_string(),
+    }));
+    config
+}
+
+#[test]
+fn container_create_body_adds_connected_folder_share_only_when_enabled() {
+    let body = build_container_create_body(&test_sandbox(), &runtime_config()).unwrap();
+    let mounts = body.host_config.unwrap().mounts.unwrap();
+    assert!(
+        mounts
+            .iter()
+            .all(|mount| mount.target.as_deref() != Some("/sandbox/connected"))
+    );
+    assert!(
+        !body
+            .labels
+            .unwrap()
+            .contains_key(connected_folders::LABEL_CONNECTED_FOLDERS)
+    );
+
+    let body =
+        build_container_create_body(&test_sandbox(), &connected_folders_runtime_config()).unwrap();
+    let labels = body.labels.clone().unwrap();
+    assert_eq!(
+        labels
+            .get(connected_folders::LABEL_CONNECTED_FOLDERS)
+            .map(String::as_str),
+        Some(connected_folders::LABEL_CONNECTED_FOLDERS_VALUE)
+    );
+    let host_config = body.host_config.unwrap();
+    let share = host_config
+        .mounts
+        .unwrap()
+        .into_iter()
+        .find(|mount| mount.target.as_deref() == Some("/sandbox/connected"))
+        .expect("connected folder share mount");
+    assert_eq!(
+        share.source.as_deref(),
+        Some("/var/lib/openshell-connected/sbx-123")
+    );
+    assert_eq!(share.typ, Some(MountTypeEnum::BIND));
+    assert_eq!(share.read_only, Some(true));
+    assert_eq!(
+        share.bind_options.and_then(|options| options.propagation),
+        Some(bollard::models::MountBindOptionsPropagationEnum::RSLAVE)
+    );
+    // Driver-owned: never a legacy `-v` bind, so no host-exists check applies.
+    assert!(
+        host_config
+            .binds
+            .unwrap_or_default()
+            .iter()
+            .all(|bind| !bind.contains("openshell-connected"))
+    );
+}
+
+#[test]
+fn docker_config_parses_connected_folders_and_requires_roots() {
+    let config: DockerComputeConfig = toml::from_str(
+        r#"
+enable_connected_folders = true
+
+[connected_folders]
+allowed_roots = ["/Users/dev"]
+denied_paths = ["/Users/dev/work/secrets"]
+"#,
+    )
+    .expect("connected folder config parses");
+    assert!(config.enable_connected_folders);
+    assert!(!config.enable_bind_mounts);
+    assert_eq!(
+        config.connected_folders.allowed_roots,
+        vec![PathBuf::from("/Users/dev")]
+    );
+    config
+        .validate_configuration("127.0.0.1:17670".parse().unwrap())
+        .expect("valid connected folder config");
+
+    let missing_roots: DockerComputeConfig =
+        toml::from_str("enable_connected_folders = true\n").unwrap();
+    let error = missing_roots
+        .validate_configuration("127.0.0.1:17670".parse().unwrap())
+        .unwrap_err();
+    assert!(error.to_string().contains("allowed_roots"), "{error}");
+
+    // Disabled by default; an unset policy is fine while disabled.
+    let default_config = DockerComputeConfig::default();
+    assert!(!default_config.enable_connected_folders);
+    default_config
+        .validate_configuration("127.0.0.1:17670".parse().unwrap())
+        .unwrap();
+}
+
+#[tokio::test]
+async fn connected_folder_rpcs_fail_closed_when_disabled() {
+    let driver = test_driver_with_config(runtime_config());
+    let error = ComputeDriver::attach_connected_folder(
+        &driver,
+        Request::new(AttachConnectedFolderRequest {
+            sandbox_id: "sbx-123".into(),
+            name: "demo".into(),
+            folder: Some(DriverConnectedFolder {
+                name: "docs".into(),
+                host_path: "/Users/dev/docs".into(),
+            }),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert!(error.message().contains("not enabled"));
+}
+
+#[tokio::test]
+async fn connected_folder_attach_enforces_policy_before_docker() {
+    let driver = test_driver_with_config(connected_folders_runtime_config());
+    for (name, path, code) in [
+        ("docs", "/Users/dev/.ssh", tonic::Code::PermissionDenied),
+        (
+            "docs",
+            "/Users/dev/Library/Keychains",
+            tonic::Code::PermissionDenied,
+        ),
+        ("docs", "/Users/dev", tonic::Code::PermissionDenied),
+        ("docs", "/etc", tonic::Code::PermissionDenied),
+        ("docs", "/Users/dev/../etc", tonic::Code::InvalidArgument),
+        ("Docs", "/Users/dev/docs", tonic::Code::InvalidArgument),
+    ] {
+        let error = ComputeDriver::attach_connected_folder(
+            &driver,
+            Request::new(AttachConnectedFolderRequest {
+                sandbox_id: "sbx-123".into(),
+                name: "demo".into(),
+                folder: Some(DriverConnectedFolder {
+                    name: name.into(),
+                    host_path: path.into(),
+                }),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), code, "{name} {path}: {}", error.message());
+    }
 }
 
 #[test]

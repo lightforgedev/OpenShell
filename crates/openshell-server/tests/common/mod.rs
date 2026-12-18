@@ -672,6 +672,20 @@ impl OpenShell for TestOpenShell {
     ) -> Result<Response<openshell_core::proto::ListWorkspaceMembersResponse>, Status> {
         Err(Status::unimplemented("not implemented in test"))
     }
+
+    async fn attach_connected_folder(
+        &self,
+        _request: tonic::Request<openshell_core::proto::AttachConnectedFolderRequest>,
+    ) -> Result<Response<SandboxResponse>, Status> {
+        Err(Status::unimplemented("not used in this test"))
+    }
+
+    async fn detach_connected_folder(
+        &self,
+        _request: tonic::Request<openshell_core::proto::DetachConnectedFolderRequest>,
+    ) -> Result<Response<SandboxResponse>, Status> {
+        Err(Status::unimplemented("not used in this test"))
+    }
 }
 
 // ---------------------------------------------------------------------------

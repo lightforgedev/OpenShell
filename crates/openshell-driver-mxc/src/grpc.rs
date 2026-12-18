@@ -177,6 +177,30 @@ impl ComputeDriver for ComputeDriverService {
     ) -> Result<Response<DeleteWorkspaceResponse>, Status> {
         Ok(Response::new(DeleteWorkspaceResponse {}))
     }
+
+    async fn attach_connected_folder(
+        &self,
+        _request: tonic::Request<openshell_core::proto::compute::v1::AttachConnectedFolderRequest>,
+    ) -> Result<
+        tonic::Response<openshell_core::proto::compute::v1::AttachConnectedFolderResponse>,
+        tonic::Status,
+    > {
+        Err(tonic::Status::unimplemented(
+            "connected folders are not supported by the MXC compute driver",
+        ))
+    }
+
+    async fn detach_connected_folder(
+        &self,
+        _request: tonic::Request<openshell_core::proto::compute::v1::DetachConnectedFolderRequest>,
+    ) -> Result<
+        tonic::Response<openshell_core::proto::compute::v1::DetachConnectedFolderResponse>,
+        tonic::Status,
+    > {
+        Err(tonic::Status::unimplemented(
+            "connected folders are not supported by the MXC compute driver",
+        ))
+    }
 }
 
 #[cfg(test)]

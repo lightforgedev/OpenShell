@@ -1087,6 +1087,20 @@ impl OpenShell for TestOpenShell {
     ) -> Result<Response<proto::ListWorkspaceMembersResponse>, Status> {
         Err(Status::unimplemented("unused"))
     }
+
+    async fn attach_connected_folder(
+        &self,
+        _request: tonic::Request<proto::AttachConnectedFolderRequest>,
+    ) -> Result<Response<proto::SandboxResponse>, Status> {
+        Err(Status::unimplemented("not used in this test"))
+    }
+
+    async fn detach_connected_folder(
+        &self,
+        _request: tonic::Request<proto::DetachConnectedFolderRequest>,
+    ) -> Result<Response<proto::SandboxResponse>, Status> {
+        Err(Status::unimplemented("not used in this test"))
+    }
 }
 
 /// Spin up the mock gateway, return its endpoint URL.

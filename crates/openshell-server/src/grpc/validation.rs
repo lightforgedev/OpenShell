@@ -231,11 +231,85 @@ pub(super) fn validate_sandbox_spec(name: &str, spec: &SandboxSpec) -> Result<()
         validate_main_process_command(&spec.command)?;
     }
     validate_restart_policy(spec)?;
+    validate_connected_folders(spec)?;
 
     // --- spec.policy serialized size ---
     validate_sandbox_policy_size(spec)?;
 
     Ok(())
+}
+
+/// Maximum connected folders per sandbox.
+pub(super) const MAX_CONNECTED_FOLDERS: usize = 16;
+const MAX_CONNECTED_FOLDER_NAME_LEN: usize = 40;
+const MAX_CONNECTED_FOLDER_PATH_LEN: usize = 1024;
+
+/// Validate a connected folder name: `[a-z0-9-]{1,40}`.
+pub(super) fn validate_connected_folder_name(name: &str) -> Result<(), Status> {
+    if name.is_empty()
+        || name.len() > MAX_CONNECTED_FOLDER_NAME_LEN
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    {
+        return Err(invalid_argument(
+            "name",
+            format!(
+                "connected folder name must be 1-{MAX_CONNECTED_FOLDER_NAME_LEN} characters from [a-z0-9-]"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Shape check for a connected folder host path. The compute driver applies
+/// the canonical-path and operator policy checks.
+pub(super) fn validate_connected_folder_host_path(path: &str) -> Result<(), Status> {
+    if path.is_empty()
+        || path.len() > MAX_CONNECTED_FOLDER_PATH_LEN
+        || !path.starts_with('/')
+        || path.chars().any(char::is_control)
+    {
+        return Err(invalid_argument(
+            "host_path",
+            format!(
+                "host_path must be an absolute path of at most {MAX_CONNECTED_FOLDER_PATH_LEN} bytes without control characters"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_connected_folders(spec: &SandboxSpec) -> Result<(), Status> {
+    if spec.connected_folders.len() > MAX_CONNECTED_FOLDERS {
+        return Err(invalid_argument(
+            "spec.connected_folders",
+            format!("at most {MAX_CONNECTED_FOLDERS} connected folders are allowed"),
+        ));
+    }
+    let mut names = std::collections::HashSet::new();
+    for folder in &spec.connected_folders {
+        validate_connected_folder_name(&folder.name)?;
+        validate_connected_folder_host_path(&folder.host_path)?;
+        if !names.insert(folder.name.as_str()) {
+            return Err(invalid_argument(
+                "spec.connected_folders",
+                format!("duplicate connected folder name '{}'", folder.name),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Connected folders are gateway-owned: only `AttachConnectedFolder` adds them.
+pub(super) fn reject_client_connected_folders(spec: &SandboxSpec) -> Result<(), Status> {
+    if spec.connected_folders.is_empty() {
+        return Ok(());
+    }
+    Err(invalid_argument(
+        "spec.connected_folders",
+        "connected folders are gateway-owned; use AttachConnectedFolder after create",
+    ))
 }
 
 pub(super) fn validate_sandbox_governance_spec(

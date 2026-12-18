@@ -122,11 +122,11 @@ mod tests {
     // timestamps are stored in SandboxStatus. Legacy payloads decode with
     // Unspecified (treated as Never), zero count, and absent timestamps.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "4716013799b1d8a4dd04cbae2c1bf3ae4ee2ec2a396b3e7f4b6acd7e6aa95c7f";
+        "b8f81dc4265ee21eba565a7a69012d3bf31b438e275e18e7b39edca36a253c50";
     const DURABLE_SCHEMA_SHA256: &str =
-        "c5a549ecfc0f8f0f3d68c7a9939676fa8894452f8cc33391048e3ac2fdb28449";
+        "18330b3b7a8c061fadeae7ffecbdfe09e2ddc88d871ab980d0c2550fbe985b82";
     const PUBLIC_DURABLE_OVERLAP_SHA256: &str =
-        "d60c0a91163bcdd6c29e24c64e0f00555f914240465f94295d800e9063171bef";
+        "078d8ebc58451f392df97a4ae2df8965ae92a125f110df5f7d39bdb474646d9d";
     // A persisted Sandbox without endpoint status retains its lifecycle fields;
     // the absent repeated field decodes empty and needs no database rewrite.
     const SANDBOX_WITHOUT_ENDPOINT_STATUS: &str = "0a1e0a0a73616e64626f782d6964120773616e64626f783a0764656661756c741a2b0a0773616e64626f782a0d0a05526561647912045472756530023807420d73757065727669736f722d6964";
@@ -532,12 +532,12 @@ mod tests {
         }
         assert_eq!(
             compiled_method_count,
-            102 + PROVIDER_READINESS_RPC_SIGNATURES.len() + PEER_OWNER_RPC_SIGNATURES.len(),
+            106 + PROVIDER_READINESS_RPC_SIGNATURES.len() + PEER_OWNER_RPC_SIGNATURES.len(),
             "classify every compiled RPC"
         );
         assert_eq!(
             methods.len(),
-            77 + PROVIDER_READINESS_RPC_SIGNATURES.len() + PEER_OWNER_RPC_SIGNATURES.len(),
+            79 + PROVIDER_READINESS_RPC_SIGNATURES.len() + PEER_OWNER_RPC_SIGNATURES.len(),
             "inventory every public gateway RPC"
         );
         assert_eq!(
@@ -545,7 +545,7 @@ mod tests {
                 .iter()
                 .filter(|method| method.starts_with("openshell.v1.OpenShell/"))
                 .count(),
-            77 + PROVIDER_READINESS_RPC_SIGNATURES.len() + PEER_OWNER_RPC_SIGNATURES.len()
+            79 + PROVIDER_READINESS_RPC_SIGNATURES.len() + PEER_OWNER_RPC_SIGNATURES.len()
         );
         assert!(methods.iter().all(|method| !method.contains(".storage.")));
 
@@ -589,9 +589,9 @@ mod tests {
                 overlap_hash.as_str(),
             ),
             (
-                (304, 26),
-                (92, 20),
-                (80, 20),
+                (307, 26),
+                (93, 20),
+                (81, 20),
                 PUBLIC_RPC_SCHEMA_SHA256,
                 DURABLE_SCHEMA_SHA256,
                 PUBLIC_DURABLE_OVERLAP_SHA256
