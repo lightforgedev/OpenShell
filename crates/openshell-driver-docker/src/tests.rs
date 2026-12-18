@@ -4108,3 +4108,142 @@ fn admission_provisioning_failure_distinguishes_denials_from_lookup_failures() {
     assert_eq!(lookup.reason, "ResourceAdmissionLookupFailed");
     assert_eq!(lookup.message, "inspect docker volume failed");
 }
+
+/// Regression: a folder that fails policy on replay must be unmounted, not
+/// left visible from before a stop/start or gateway restart.
+#[tokio::test]
+#[ignore = "requires a local Docker daemon with privileged containers"]
+async fn connected_folder_replay_policy_refusal_detaches_existing_mount() {
+    fn docker_cli(args: &[&str]) -> (bool, String) {
+        let output = std::process::Command::new("docker")
+            .args(args)
+            .output()
+            .expect("docker CLI");
+        (
+            output.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        )
+    }
+    struct Cleanup(String);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("docker")
+                .args(["rm", "-f", &self.0])
+                .output();
+        }
+    }
+
+    let socket = detect_socket().expect("local Docker socket");
+    let docker =
+        Docker::connect_with_socket(socket.to_str().unwrap(), 120, bollard::API_DEFAULT_VERSION)
+            .unwrap();
+    let info = docker.info().await.unwrap();
+    let host_kind = connected_folders::DockerHostKind::detect(
+        info.operating_system.as_deref(),
+        info.os_type.as_deref(),
+    )
+    .expect("supported Docker platform");
+
+    let suffix: u32 = rand::random();
+    let sandbox_id = format!("cf-it-{suffix:08x}");
+    let namespace = format!("openshell-cf-it-{suffix:08x}");
+    let container = format!("openshell-cf-it-{suffix:08x}");
+    let _cleanup = Cleanup(container.clone());
+
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let host_dir = root.join("docs");
+    fs::create_dir(&host_dir).unwrap();
+    fs::write(host_dir.join("probe.txt"), "v1\n").unwrap();
+    let folder = DriverConnectedFolder {
+        name: "docs".into(),
+        host_path: host_dir.to_str().unwrap().into(),
+    };
+
+    let driver_with = |denied: Vec<PathBuf>| {
+        let mut config = runtime_config();
+        config.sandbox_namespace.clone_from(&namespace);
+        config.connected_folders = Some(Arc::new(ConnectedFoldersRuntime {
+            policy: ConnectedFoldersConfig {
+                allowed_roots: vec![root.clone()],
+                denied_paths: denied,
+                helper_image: None,
+            }
+            .policy()
+            .unwrap(),
+            host_kind,
+            helper_image: connected_folders::DEFAULT_HELPER_IMAGE.to_string(),
+        }));
+        let mut driver = test_driver_with_config(config);
+        driver.docker = Arc::new(docker.clone());
+        driver
+    };
+    let permissive = driver_with(Vec::new());
+    permissive
+        .ensure_connected_share(&sandbox_id)
+        .await
+        .unwrap();
+
+    let mount = format!(
+        "type=bind,source={},target=/sandbox/connected,readonly,bind-propagation=rslave",
+        connected_folders::share_dir(&sandbox_id)
+    );
+    let (ok, out) = docker_cli(&[
+        "run",
+        "-d",
+        "--name",
+        &container,
+        "--network",
+        "none",
+        "--cap-drop",
+        "ALL",
+        "--user",
+        "1000:1000",
+        "--label",
+        &format!("{LABEL_MANAGED_BY}={LABEL_MANAGED_BY_VALUE}"),
+        "--label",
+        &format!("{LABEL_SANDBOX_NAMESPACE}={namespace}"),
+        "--label",
+        &format!("{LABEL_ISOLATION_ROLE}={LABEL_ISOLATION_ROLE_SANDBOX}"),
+        "--label",
+        &format!("{LABEL_SANDBOX_ID}={sandbox_id}"),
+        "--label",
+        &format!("{LABEL_SANDBOX_NAME}={sandbox_id}"),
+        "--mount",
+        &mount,
+        "alpine:3.22",
+        "sleep",
+        "600",
+    ]);
+    assert!(ok, "{out}");
+
+    assert!(
+        permissive
+            .attach_connected_folder_inner(&sandbox_id, &sandbox_id, &folder)
+            .await
+            .expect("attach")
+    );
+    let (ok, out) = docker_cli(&[
+        "exec",
+        &container,
+        "cat",
+        "/sandbox/connected/docs/probe.txt",
+    ]);
+    assert!(ok && out.contains("v1"), "{out}");
+
+    // Operator tightens policy; replay must refuse and unmount.
+    let strict = driver_with(vec![host_dir.clone()]);
+    strict
+        .replay_connected_folders(&sandbox_id, &sandbox_id, std::slice::from_ref(&folder))
+        .await;
+    let (ok, out) = docker_cli(&["exec", &container, "test", "-e", "/sandbox/connected/docs"]);
+    assert!(!ok, "denied folder must be gone after replay: {out}");
+
+    let (ok, out) = docker_cli(&["rm", "-f", &container]);
+    assert!(ok, "{out}");
+    strict.remove_connected_share(&sandbox_id).await;
+}

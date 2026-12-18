@@ -89,9 +89,12 @@ impl ConnectedFoldersConfig {
                 .map_err(|error| format!("connected_folders.denied_paths: {error}"))?;
         }
         if let Some(image) = self.helper_image.as_deref()
-            && !image.contains("@sha256:")
+            && !is_digest_pinned(image)
         {
-            return Err("connected_folders.helper_image must be pinned by @sha256 digest".into());
+            return Err(
+                "connected_folders.helper_image must be pinned by a full @sha256:<64 hex> digest"
+                    .into(),
+            );
         }
         Ok(())
     }
@@ -115,6 +118,19 @@ impl ConnectedFoldersConfig {
                 .collect::<Result<_, _>>()?,
         })
     }
+}
+
+/// `true` when `image` ends in `@sha256:` followed by exactly 64 lowercase hex digits.
+#[must_use]
+pub fn is_digest_pinned(image: &str) -> bool {
+    let Some((name, digest)) = image.rsplit_once("@sha256:") else {
+        return false;
+    };
+    !name.is_empty()
+        && digest.len() == 64
+        && digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn path_str(path: &Path) -> Result<String, String> {
@@ -738,13 +754,21 @@ mod tests {
         assert!(config.validate().is_ok());
         config.helper_image = Some("alpine:3.22".into());
         assert!(config.validate().is_err());
+        config.helper_image = Some("alpine@sha256:abc".into());
+        assert!(config.validate().is_err(), "short digest");
+        config.helper_image = Some(format!("alpine@sha256:{}", "A".repeat(64)));
+        assert!(config.validate().is_err(), "uppercase digest");
+        config.helper_image = Some(format!("alpine@sha256:{}x", "a".repeat(64)));
+        assert!(config.validate().is_err(), "trailing garbage");
+        config.helper_image = Some(format!("@sha256:{}", "a".repeat(64)));
+        assert!(config.validate().is_err(), "no repository");
         config.helper_image = Some(DEFAULT_HELPER_IMAGE.into());
         assert!(config.validate().is_ok());
+        assert!(is_digest_pinned(DEFAULT_HELPER_IMAGE));
         config.allowed_roots = vec![PathBuf::from("/")];
         assert!(config.validate().is_err());
         config.allowed_roots = vec![PathBuf::from("relative")];
         assert!(config.validate().is_err());
-        assert!(DEFAULT_HELPER_IMAGE.contains("@sha256:"));
     }
 
     #[test]

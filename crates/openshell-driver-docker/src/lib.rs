@@ -1330,7 +1330,9 @@ impl DockerComputeDriver {
                             sandbox_id,
                             mount.source.as_deref(),
                             mount.destination.as_deref(),
-                        ) => {}
+                        )
+                        && mount.rw == Some(false)
+                        && mount.propagation.as_deref() == Some("rslave") => {}
                 _ => self
                     .config
                     .resource_admission
@@ -2812,8 +2814,22 @@ impl DockerComputeDriver {
                     sandbox_id,
                     folder = %folder.name,
                     error = %error.message(),
-                    "Connected folder not re-attached"
+                    "Connected folder not re-attached; detaching any existing mount"
                 );
+                // Mounts in the daemon survive a sandbox stop/start and a
+                // gateway restart. A folder that no longer passes policy or
+                // the no-symlink check must not stay visible.
+                if let Err(detach_error) = self
+                    .detach_connected_folder_inner(sandbox_id, sandbox_name, &folder.name)
+                    .await
+                {
+                    warn!(
+                        sandbox_id,
+                        folder = %folder.name,
+                        error = %detach_error.message(),
+                        "Failed to detach connected folder after replay refusal"
+                    );
+                }
             }
         }
     }
@@ -3688,11 +3704,24 @@ impl ComputeDriver for DockerComputeDriver {
         require_sandbox_identifier(&request.sandbox_id, &request.name)?;
 
         let event_sandbox_id = request.sandbox_id.clone();
+        // A name-only delete still removes the share: resolve the stable ID
+        // from the container before it is gone.
+        let share_sandbox_id =
+            if request.sandbox_id.is_empty() && self.config.connected_folders.is_some() {
+                self.find_managed_container_summary("", &request.name)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|container| container.labels?.get(LABEL_SANDBOX_ID).cloned())
+                    .unwrap_or_default()
+            } else {
+                request.sandbox_id.clone()
+            };
         let deleted = self
             .delete_sandbox_inner(&request.sandbox_id, &request.name)
             .await?;
-        if !request.sandbox_id.is_empty() {
-            self.remove_connected_share(&request.sandbox_id).await;
+        if !share_sandbox_id.is_empty() {
+            self.remove_connected_share(&share_sandbox_id).await;
         }
         self.lifecycle_event_fences
             .remove(&event_sandbox_id, &request.name);
