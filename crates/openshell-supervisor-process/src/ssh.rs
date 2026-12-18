@@ -316,9 +316,12 @@ async fn handle_connection(
     );
 
     let handler = SshHandler::new(port_forward, boundary_exec, main_session);
-    russh::server::run_stream(config, stream, handler)
+    let session = russh::server::run_stream(config, stream, handler)
         .await
         .map_err(|err| miette::miette!("ssh stream error: {err}"))?;
+    session
+        .await
+        .map_err(|err| miette::miette!("ssh session error: {err}"))?;
     Ok(())
 }
 
@@ -605,14 +608,13 @@ impl russh::server::Handler for SshHandler {
         channel: ChannelId,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        session.channel_success(channel)?;
         // Only allocate a PTY when the client explicitly requested one via
         // pty_request.  VS Code Remote-SSH sends shell_request *without* a
         // preceding pty_request and expects pipe-based I/O with clean LF line
         // endings.  Forcing a PTY here caused CRLF translation which made
         // VS Code misdetect the platform as Windows (and then try to run
         // `powershell`).
-        self.start_shell(channel, session.handle(), None).await?;
+        self.start_shell(channel, session, None).await?;
         Ok(())
     }
 
@@ -622,13 +624,12 @@ impl russh::server::Handler for SshHandler {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        session.channel_success(channel)?;
         let command = String::from_utf8_lossy(data).trim().to_string();
         if command.is_empty() {
+            session.channel_success(channel)?;
             return Ok(());
         }
-        self.start_shell(channel, session.handle(), Some(command))
-            .await?;
+        self.start_shell(channel, session, Some(command)).await?;
         Ok(())
     }
 
@@ -753,12 +754,11 @@ impl russh::server::Handler for SshHandler {
                 state.main_output_task = Some(output_task.abort_handle());
             }
         } else if name == "sftp" {
-            session.channel_success(channel)?;
             // The sandbox runtime implements SFTP over the boundary streams so
             // the workload image does not need an sftp-server executable.
             self.start_exec_spec(
                 channel,
-                session.handle(),
+                session,
                 openshell_isolation_interface::contract::ExecSpec {
                     program: String::new(),
                     args: Vec::new(),
@@ -926,7 +926,7 @@ impl SshHandler {
     async fn start_shell(
         &mut self,
         channel: ChannelId,
-        handle: Handle,
+        session: &mut Session,
         command: Option<String>,
     ) -> anyhow::Result<()> {
         let state = self
@@ -940,23 +940,27 @@ impl SshHandler {
             .as_ref()
             .map(|request| vec![("TERM".to_string(), request.term.clone())])
             .unwrap_or_default();
-        self.start_exec_spec(
-            channel,
-            handle,
-            openshell_isolation_interface::contract::ExecSpec {
-                program: String::new(),
-                args: Vec::new(),
-                shell: Some(openshell_isolation_interface::contract::ShellSpec {
-                    command,
-                    login: !no_login_shell,
-                }),
-                runtime_helper: None,
-                env,
-                workdir: None,
-                pty: pty_requested,
-            },
-        )
-        .await?;
+        let started = self
+            .start_exec_spec(
+                channel,
+                session,
+                openshell_isolation_interface::contract::ExecSpec {
+                    program: String::new(),
+                    args: Vec::new(),
+                    shell: Some(openshell_isolation_interface::contract::ShellSpec {
+                        command,
+                        login: !no_login_shell,
+                    }),
+                    runtime_helper: None,
+                    env,
+                    workdir: None,
+                    pty: pty_requested,
+                },
+            )
+            .await?;
+        if !started {
+            return Ok(());
+        }
         if let (Some(pty), Some(terminal)) = (
             pty,
             self.channels
@@ -974,16 +978,22 @@ impl SshHandler {
     async fn start_exec_spec(
         &mut self,
         channel: ChannelId,
-        handle: Handle,
+        session: &mut Session,
         spec: openshell_isolation_interface::contract::ExecSpec,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let mut exec = self
-            .boundary_exec
-            .exec(spec)
-            .await
-            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        let mut exec = match self.boundary_exec.exec(spec).await {
+            Ok(exec) => exec,
+            Err(error) => {
+                warn!(%error, "SSH boundary exec failed");
+                session.channel_failure(channel)?;
+                session.close(channel)?;
+                return Ok(false);
+            }
+        };
+        session.channel_success(channel)?;
+        let handle = session.handle();
         let state = self
             .channels
             .get_mut(&channel)
@@ -1064,7 +1074,7 @@ impl SshHandler {
             let _ = handle.exit_status_request(channel, code).await;
             let _ = handle.close(channel).await;
         });
-        Ok(())
+        Ok(true)
     }
 
     async fn close_main_attachment(
@@ -2006,5 +2016,54 @@ mod tests {
             .send(b"still-alive".to_vec())
             .unwrap();
         assert_eq!(rx_b.recv().unwrap(), b"still-alive");
+    }
+
+    #[tokio::test]
+    async fn exec_request_boundary_error_returns_channel_failure_without_dropping_transport() {
+        let client = authenticated_test_client().await;
+        let mut channel = client
+            .channel_open_session()
+            .await
+            .expect("open session channel");
+        channel
+            .exec(true, b"echo hi")
+            .await
+            .expect("send exec request");
+        let first_msg = tokio::time::timeout(Duration::from_secs(2), channel.wait())
+            .await
+            .expect("server must respond promptly to failed exec")
+            .expect("expected channel failure message");
+        assert!(
+            matches!(first_msg, russh::ChannelMsg::Failure),
+            "expected ChannelMsg::Failure from boundary exec error, got {first_msg:?}"
+        );
+        // The SSH transport must stay alive rather than abruptly dropping the
+        // Unix socket and causing a Broken pipe in the relay bridge.
+        let second = client
+            .channel_open_session()
+            .await
+            .expect("SSH transport must remain open after channel failure");
+        second.close().await.expect("close second channel");
+    }
+
+    #[tokio::test]
+    async fn shell_request_boundary_error_returns_channel_failure_without_dropping_transport() {
+        let client = authenticated_test_client().await;
+        let mut channel = client
+            .channel_open_session()
+            .await
+            .expect("open session channel");
+        channel
+            .request_shell(true)
+            .await
+            .expect("send shell request");
+        let first_msg = tokio::time::timeout(Duration::from_secs(2), channel.wait())
+            .await
+            .expect("server must respond promptly to failed shell")
+            .expect("expected channel failure message");
+        assert!(
+            matches!(first_msg, russh::ChannelMsg::Failure),
+            "expected ChannelMsg::Failure from boundary shell error, got {first_msg:?}"
+        );
     }
 }

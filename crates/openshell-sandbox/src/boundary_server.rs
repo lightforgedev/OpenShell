@@ -11,8 +11,75 @@
 
 use std::path::Path;
 
+#[cfg(any(target_os = "linux", test))]
+const MAX_REPLAY_LEDGER_ENTRIES: usize = 4096;
+/// How long an evicted `Request::Exec` ID remains tombstoned against duplicate
+/// replay. Exceeds `REQUEST_TIMEOUT` (30s) and `CONTROL_IO_TIMEOUT` (30s) by
+/// 4x while preventing long-lived / retained sandboxes from permanently
+/// exhausting their exec budget after 4,096 commands.
+#[cfg(any(target_os = "linux", test))]
+const EXEC_REQUEST_TOMBSTONE_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExecRequestReserveError {
+    ExpiredReplay,
+    CapacityReached,
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Default)]
+struct ExecRequestLedger {
+    entries: std::collections::HashSet<String>,
+    order: std::collections::VecDeque<(String, std::time::Instant)>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl ExecRequestLedger {
+    fn prune_expired(&mut self, now: std::time::Instant) {
+        while let Some((_, recorded_at)) = self.order.front() {
+            if now.saturating_duration_since(*recorded_at) >= EXEC_REQUEST_TOMBSTONE_TTL {
+                if let Some((expired, _)) = self.order.pop_front() {
+                    self.entries.remove(&expired);
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn reserve(
+        &mut self,
+        request_id: &str,
+        now: std::time::Instant,
+    ) -> Result<(), ExecRequestReserveError> {
+        self.prune_expired(now);
+        if self.entries.contains(request_id) {
+            return Err(ExecRequestReserveError::ExpiredReplay);
+        }
+        if self.entries.len() >= MAX_REPLAY_LEDGER_ENTRIES {
+            return Err(ExecRequestReserveError::CapacityReached);
+        }
+        let owned = request_id.to_owned();
+        self.entries.insert(owned.clone());
+        self.order.push_back((owned, now));
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn contains(&self, request_id: &str) -> bool {
+        self.entries.contains(request_id)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
+    use super::{ExecRequestLedger, ExecRequestReserveError, MAX_REPLAY_LEDGER_ENTRIES};
     use std::fs::File;
     use std::io::{self, Read, Write};
     use std::mem::size_of;
@@ -80,7 +147,6 @@ mod linux {
     const FORCE_KILL_REAP_TIMEOUT: Duration = Duration::from_secs(2);
     const MAX_PENDING_HANDSHAKES: usize = 32;
     const MAX_CONTROL_CONNECTIONS: usize = 128;
-    const MAX_REPLAY_LEDGER_ENTRIES: usize = 4096;
     const MAX_RETAINED_EXEC_PROCESSES: usize = 64;
 
     // NVML may traverse the persistenced socket directory during initialization;
@@ -1417,7 +1483,7 @@ mod linux {
         /// Never evicted within a boundary generation. Reclaiming process I/O
         /// must not make an old command executable again. At capacity, reject
         /// new commands instead of silently weakening at-most-once execution.
-        exec_requests: Mutex<std::collections::HashSet<String>>,
+        exec_requests: Mutex<ExecRequestLedger>,
         replay_ledger: Mutex<ReplayLedger>,
         network_broker: NetworkBroker,
         workload_launcher:
@@ -1438,23 +1504,21 @@ mod linux {
 
     #[allow(clippy::result_large_err)]
     fn reserve_exec_request(
-        requests: &mut std::collections::HashSet<String>,
+        requests: &mut ExecRequestLedger,
         request_id: &str,
     ) -> Result<(), Response> {
-        if requests.contains(request_id) {
-            return Err(guest_error(
-                BoundaryErrorKind::Denied,
-                "exec request has expired; it cannot be executed again",
-            ));
-        }
-        if requests.len() >= MAX_REPLAY_LEDGER_ENTRIES {
-            return Err(guest_error(
-                BoundaryErrorKind::Unavailable,
-                "boundary generation exec request limit reached",
-            ));
-        }
-        requests.insert(request_id.to_owned());
-        Ok(())
+        requests
+            .reserve(request_id, std::time::Instant::now())
+            .map_err(|error| match error {
+                ExecRequestReserveError::ExpiredReplay => guest_error(
+                    BoundaryErrorKind::Denied,
+                    "exec request has expired; it cannot be executed again",
+                ),
+                ExecRequestReserveError::CapacityReached => guest_error(
+                    BoundaryErrorKind::Unavailable,
+                    "boundary generation exec request limit reached",
+                ),
+            })
     }
 
     struct StartedExec {
@@ -1662,7 +1726,7 @@ mod linux {
                 mediation_active: tokio::sync::Mutex::new(()),
                 next_mediation_stream_id: AtomicU64::new(1),
                 exec_handles: Mutex::new(std::collections::HashMap::new()),
-                exec_requests: Mutex::new(std::collections::HashSet::new()),
+                exec_requests: Mutex::new(ExecRequestLedger::default()),
                 replay_ledger: Mutex::new(ReplayLedger::default()),
                 network_broker,
                 workload_launcher,
@@ -3807,7 +3871,7 @@ mod linux {
 
         #[test]
         fn exec_tombstones_outlive_retained_handles_and_fail_closed_at_capacity() {
-            let mut requests = std::collections::HashSet::new();
+            let mut requests = ExecRequestLedger::default();
             reserve_exec_request(&mut requests, "first").unwrap();
             // Process/I/O retention is deliberately not consulted by this
             // ledger: dropping all handles cannot make this ID executable.
@@ -5805,4 +5869,85 @@ pub fn run_boundary(
     _qualification: crate::RuntimeQualification,
 ) -> Result<(), String> {
     Err("boundary mode is supported only on Linux".to_string())
+}
+
+#[cfg(test)]
+mod exec_request_ledger_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn unexpired_exec_tombstones_reject_duplicates_and_fail_closed_at_capacity() {
+        let now = Instant::now();
+        let mut ledger = ExecRequestLedger::default();
+        ledger.reserve("first", now).unwrap();
+        assert_eq!(
+            ledger.reserve("first", now),
+            Err(ExecRequestReserveError::ExpiredReplay)
+        );
+        for index in 1..MAX_REPLAY_LEDGER_ENTRIES {
+            ledger.reserve(&format!("request-{index}"), now).unwrap();
+        }
+        assert_eq!(
+            ledger.reserve("overflow", now),
+            Err(ExecRequestReserveError::CapacityReached)
+        );
+        assert!(ledger.contains("first"));
+        assert_eq!(ledger.len(), MAX_REPLAY_LEDGER_ENTRIES);
+    }
+
+    #[test]
+    fn expired_exec_tombstones_prune_past_ttl_for_long_lived_retained_sandboxes() {
+        let start = Instant::now();
+        let mut ledger = ExecRequestLedger::default();
+        for index in 0..MAX_REPLAY_LEDGER_ENTRIES {
+            ledger.reserve(&format!("wave1-{index}"), start).unwrap();
+        }
+        // Still blocked just before TTL expiry.
+        let before_expiry = start + EXEC_REQUEST_TOMBSTONE_TTL - Duration::from_secs(1);
+        assert_eq!(
+            ledger.reserve("too-early", before_expiry),
+            Err(ExecRequestReserveError::CapacityReached)
+        );
+        // Once past TTL, expired tombstones are pruned and the sandbox can
+        // continue executing beyond 4,096 commands across gateway restarts.
+        let after_expiry = start + EXEC_REQUEST_TOMBSTONE_TTL;
+        for index in 0..MAX_REPLAY_LEDGER_ENTRIES {
+            ledger
+                .reserve(&format!("wave2-{index}"), after_expiry)
+                .unwrap();
+        }
+        assert!(!ledger.contains("wave1-0"));
+        assert!(ledger.contains("wave2-0"));
+        assert_eq!(ledger.len(), MAX_REPLAY_LEDGER_ENTRIES);
+        assert_eq!(
+            ledger.reserve("wave2-0", after_expiry),
+            Err(ExecRequestReserveError::ExpiredReplay)
+        );
+    }
+
+    #[test]
+    fn partial_expiry_reclaims_old_tombstones_while_preserving_recent_ones() {
+        let start = Instant::now();
+        let midpoint = start + Duration::from_secs(60);
+        let mut ledger = ExecRequestLedger::default();
+        for index in 0..(MAX_REPLAY_LEDGER_ENTRIES / 2) {
+            ledger.reserve(&format!("old-{index}"), start).unwrap();
+        }
+        for index in 0..(MAX_REPLAY_LEDGER_ENTRIES / 2) {
+            ledger
+                .reserve(&format!("recent-{index}"), midpoint)
+                .unwrap();
+        }
+        let after_old_expiry = start + EXEC_REQUEST_TOMBSTONE_TTL;
+        ledger
+            .reserve("new-after-old-expiry", after_old_expiry)
+            .unwrap();
+        assert!(!ledger.contains("old-0"));
+        assert!(ledger.contains("recent-0"));
+        assert_eq!(
+            ledger.reserve("recent-0", after_old_expiry),
+            Err(ExecRequestReserveError::ExpiredReplay)
+        );
+    }
 }

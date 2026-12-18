@@ -687,8 +687,21 @@ async fn handle_relay_open(
         }
         Err(e) => return Err(format!("relay_stream RPC failed: {e}").into()),
     };
-    let mut inbound = response.into_inner();
+    let inbound = response.into_inner();
+    bridge_relay_streams(target, inbound, out_tx, &channel_id, &terminating).await
+}
 
+async fn bridge_relay_streams<T, S>(
+    target: T,
+    mut inbound: S,
+    out_tx: mpsc::Sender<RelayFrame>,
+    channel_id: &str,
+    terminating: &Arc<AtomicBool>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    S: tokio_stream::Stream<Item = Result<RelayFrame, tonic::Status>> + Unpin,
+{
     // Connect to the local SSH daemon on its Unix socket.
     let (mut target_r, mut target_w) = tokio::io::split(target);
 
@@ -697,8 +710,9 @@ async fn handle_relay_open(
         "relay bridge: connected to local target"
     );
 
-    // Target → gRPC (out_tx): read local target, forward as `RelayFrame::data`.
-    let out_tx_writer = out_tx.clone();
+    // Target → gRPC (out_tx): move `out_tx` into the reader task so target EOF
+    // immediately closes the outbound gRPC stream rather than stalling until a
+    // gateway keepalive fails with EPIPE.
     let target_to_grpc = tokio::spawn(async move {
         let mut buf = vec![0u8; RELAY_CHUNK_SIZE];
         loop {
@@ -710,7 +724,7 @@ async fn handle_relay_open(
                             buf[..n].to_vec(),
                         )),
                     };
-                    if out_tx_writer.send(chunk).await.is_err() {
+                    if out_tx.send(chunk).await.is_err() {
                         break;
                     }
                 }
@@ -737,7 +751,7 @@ async fn handle_relay_open(
                 }
             }
             Err(e) => {
-                if expected_transport_close_during_shutdown(&e, &terminating) {
+                if expected_transport_close_during_shutdown(&e, terminating) {
                     debug!(
                         channel_id = %channel_id,
                         error = %e,
@@ -754,9 +768,6 @@ async fn handle_relay_open(
     // Half-close the target socket's write side so the service sees EOF.
     let _ = target_w.shutdown().await;
 
-    // Dropping out_tx closes the outbound gRPC stream, letting the gateway
-    // observe EOF on its side too.
-    drop(out_tx);
     let _ = target_to_grpc.await;
 
     if let Some(e) = inbound_err {
@@ -1201,5 +1212,41 @@ mod ocsf_event_tests {
         };
         assert!(err.to_string().contains("peer PID mismatch"));
         accept_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn relay_bridge_closes_outbound_immediately_when_target_closes() {
+        let (target_local, target_peer) = tokio::io::duplex(4096);
+        let (in_tx, in_rx) = mpsc::channel::<Result<RelayFrame, tonic::Status>>(4);
+        let (out_tx, mut out_rx) = mpsc::channel::<RelayFrame>(4);
+        let terminating = Arc::new(AtomicBool::new(false));
+
+        let bridge = tokio::spawn(async move {
+            bridge_relay_streams(
+                target_local,
+                tokio_stream::wrappers::ReceiverStream::new(in_rx),
+                out_tx,
+                "ch-eof",
+                &terminating,
+            )
+            .await
+        });
+
+        // Target closes immediately without gateway sending anything further.
+        drop(target_peer);
+
+        // The gateway must observe outbound EOF immediately rather than
+        // stalling until an SSH keepalive fails with EPIPE.
+        let outbound = tokio::time::timeout(Duration::from_secs(1), out_rx.recv())
+            .await
+            .expect("outbound relay stream must close promptly when local target closes");
+        assert!(outbound.is_none(), "expected outbound EOF");
+
+        // Gateway closes inbound after observing outbound EOF.
+        drop(in_tx);
+        bridge
+            .await
+            .expect("bridge task join")
+            .expect("bridge should exit cleanly without Broken pipe");
     }
 }
