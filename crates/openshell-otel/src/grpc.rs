@@ -134,6 +134,14 @@ pub mod rpc {
         "DeleteWorkspace",
         "openshell.compute.v1.ComputeDriver/DeleteWorkspace",
     );
+    pub const ATTACH_CONNECTED_FOLDER: ComputeDriverRpc = ComputeDriverRpc::new(
+        "AttachConnectedFolder",
+        "openshell.compute.v1.ComputeDriver/AttachConnectedFolder",
+    );
+    pub const DETACH_CONNECTED_FOLDER: ComputeDriverRpc = ComputeDriverRpc::new(
+        "DetachConnectedFolder",
+        "openshell.compute.v1.ComputeDriver/DetachConnectedFolder",
+    );
 }
 
 /// Trace every inbound compute-driver RPC at the tonic service boundary.
@@ -198,6 +206,8 @@ pub fn compute_driver_rpc_operation(path: &str) -> Option<ComputeDriverRpc> {
         Some("WatchSandboxes") => Some(rpc::WATCH_SANDBOXES),
         Some("EnsureWorkspace") => Some(rpc::ENSURE_WORKSPACE),
         Some("DeleteWorkspace") => Some(rpc::DELETE_WORKSPACE),
+        Some("AttachConnectedFolder") => Some(rpc::ATTACH_CONNECTED_FOLDER),
+        Some("DetachConnectedFolder") => Some(rpc::DETACH_CONNECTED_FOLDER),
         _ => None,
     }
 }
@@ -320,6 +330,8 @@ mod tests {
             rpc::WATCH_SANDBOXES,
             rpc::ENSURE_WORKSPACE,
             rpc::DELETE_WORKSPACE,
+            rpc::ATTACH_CONNECTED_FOLDER,
+            rpc::DETACH_CONNECTED_FOLDER,
         ] {
             assert_eq!(rpc.operation, format!("{}/{}", rpc.service, rpc.method));
             assert_eq!(

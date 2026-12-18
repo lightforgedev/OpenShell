@@ -601,6 +601,20 @@ impl OpenShell for RelayGateway {
     ) -> Result<Response<openshell_core::proto::ListWorkspaceMembersResponse>, Status> {
         Err(Status::unimplemented("unused"))
     }
+
+    async fn attach_connected_folder(
+        &self,
+        _request: tonic::Request<openshell_core::proto::AttachConnectedFolderRequest>,
+    ) -> Result<Response<openshell_core::proto::SandboxResponse>, Status> {
+        Err(Status::unimplemented("not used in this test"))
+    }
+
+    async fn detach_connected_folder(
+        &self,
+        _request: tonic::Request<openshell_core::proto::DetachConnectedFolderRequest>,
+    ) -> Result<Response<openshell_core::proto::SandboxResponse>, Status> {
+        Err(Status::unimplemented("not used in this test"))
+    }
 }
 
 // ---------------------------------------------------------------------------

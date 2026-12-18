@@ -4534,6 +4534,26 @@ impl ComputeDriver for VmDriver {
     ) -> Result<Response<DeleteWorkspaceResponse>, Status> {
         Ok(Response::new(DeleteWorkspaceResponse {}))
     }
+
+    async fn attach_connected_folder(
+        &self,
+        _request: Request<openshell_core::proto::compute::v1::AttachConnectedFolderRequest>,
+    ) -> Result<Response<openshell_core::proto::compute::v1::AttachConnectedFolderResponse>, Status>
+    {
+        Err(Status::unimplemented(
+            "connected folders are not supported by the VM compute driver",
+        ))
+    }
+
+    async fn detach_connected_folder(
+        &self,
+        _request: Request<openshell_core::proto::compute::v1::DetachConnectedFolderRequest>,
+    ) -> Result<Response<openshell_core::proto::compute::v1::DetachConnectedFolderResponse>, Status>
+    {
+        Err(Status::unimplemented(
+            "connected folders are not supported by the VM compute driver",
+        ))
+    }
 }
 
 #[cfg(target_os = "linux")]

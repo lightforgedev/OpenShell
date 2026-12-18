@@ -3720,6 +3720,74 @@ pub async fn sandbox_stop(
 }
 
 /// Start a stopped sandbox and wait until it is ready.
+/// Attach a read-only host folder to a sandbox at `<workspace>/connected/<name>`.
+pub async fn sandbox_folder_attach(
+    server: &str,
+    sandbox: &str,
+    folder_name: &str,
+    host_path: &str,
+    workspace: &str,
+    tls: &TlsOptions,
+) -> Result<()> {
+    let mut client = grpc_client(server, tls).await?;
+    client
+        .attach_connected_folder(openshell_core::proto::AttachConnectedFolderRequest {
+            request_id: String::new(),
+            sandbox: sandbox.to_string(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                workspace.to_string(),
+            )),
+            name: folder_name.to_string(),
+            host_path: host_path.to_string(),
+        })
+        .await
+        .map_err(|status| {
+            miette!(
+                "Failed to attach folder: {} ({:?})",
+                status.message(),
+                status.code()
+            )
+        })?;
+    println!(
+        "{} Attached {host_path} read-only to sandbox {sandbox} as connected/{folder_name}",
+        "✓".green().bold()
+    );
+    Ok(())
+}
+
+/// Detach a connected folder from a sandbox. Idempotent.
+pub async fn sandbox_folder_detach(
+    server: &str,
+    sandbox: &str,
+    folder_name: &str,
+    workspace: &str,
+    tls: &TlsOptions,
+) -> Result<()> {
+    let mut client = grpc_client(server, tls).await?;
+    client
+        .detach_connected_folder(openshell_core::proto::DetachConnectedFolderRequest {
+            request_id: String::new(),
+            sandbox: sandbox.to_string(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                workspace.to_string(),
+            )),
+            name: folder_name.to_string(),
+        })
+        .await
+        .map_err(|status| {
+            miette!(
+                "Failed to detach folder: {} ({:?})",
+                status.message(),
+                status.code()
+            )
+        })?;
+    println!(
+        "{} Detached connected/{folder_name} from sandbox {sandbox}",
+        "✓".green().bold()
+    );
+    Ok(())
+}
+
 pub async fn sandbox_start(
     server: &str,
     name: &str,

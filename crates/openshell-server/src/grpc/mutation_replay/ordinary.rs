@@ -12,21 +12,21 @@ use std::sync::{Arc, Mutex};
 
 use openshell_core::proto::{
     ApproveAllDraftChunksRequest, ApproveAllDraftChunksResponse, ApproveDraftChunkRequest,
-    ApproveDraftChunkResponse, AttachSandboxProviderRequest, AttachSandboxProviderResponse,
-    ClearDraftChunksRequest, ClearDraftChunksResponse, ConfigureProviderRefreshRequest,
-    ConfigureProviderRefreshResponse, CreateProviderRequest, CreateSandboxRequest,
-    DeleteProviderProfileRequest, DeleteProviderProfileResponse, DeleteProviderRefreshRequest,
-    DeleteProviderRefreshResponse, DeleteProviderRequest, DeleteProviderResponse,
-    DeleteSandboxRequest, DeleteSandboxResponse, DeleteServiceRequest, DeleteServiceResponse,
-    DetachSandboxProviderRequest, DetachSandboxProviderResponse, EditDraftChunkRequest,
-    EditDraftChunkResponse, ExposeServiceRequest, ImportProviderProfilesRequest,
-    ImportProviderProfilesResponse, Provider, ProviderMutationReceipt, ProviderProfile,
-    ProviderProfileDiagnostic, ProviderResponse, RejectDraftChunkRequest, RejectDraftChunkResponse,
-    RotateProviderCredentialRequest, RotateProviderCredentialResponse, Sandbox, SandboxResponse,
-    ServiceEndpointResponse, StartSandboxRequest, StopSandboxRequest, UndoDraftChunkRequest,
-    UndoDraftChunkResponse, UpdateConfigRequest, UpdateConfigResponse,
-    UpdateProviderProfilesRequest, UpdateProviderProfilesResponse, UpdateProviderRequest,
-    WorkspaceSelector,
+    ApproveDraftChunkResponse, AttachConnectedFolderRequest, AttachSandboxProviderRequest,
+    AttachSandboxProviderResponse, ClearDraftChunksRequest, ClearDraftChunksResponse,
+    ConfigureProviderRefreshRequest, ConfigureProviderRefreshResponse, CreateProviderRequest,
+    CreateSandboxRequest, DeleteProviderProfileRequest, DeleteProviderProfileResponse,
+    DeleteProviderRefreshRequest, DeleteProviderRefreshResponse, DeleteProviderRequest,
+    DeleteProviderResponse, DeleteSandboxRequest, DeleteSandboxResponse, DeleteServiceRequest,
+    DeleteServiceResponse, DetachConnectedFolderRequest, DetachSandboxProviderRequest,
+    DetachSandboxProviderResponse, EditDraftChunkRequest, EditDraftChunkResponse,
+    ExposeServiceRequest, ImportProviderProfilesRequest, ImportProviderProfilesResponse, Provider,
+    ProviderMutationReceipt, ProviderProfile, ProviderProfileDiagnostic, ProviderResponse,
+    RejectDraftChunkRequest, RejectDraftChunkResponse, RotateProviderCredentialRequest,
+    RotateProviderCredentialResponse, Sandbox, SandboxResponse, ServiceEndpointResponse,
+    StartSandboxRequest, StopSandboxRequest, UndoDraftChunkRequest, UndoDraftChunkResponse,
+    UpdateConfigRequest, UpdateConfigResponse, UpdateProviderProfilesRequest,
+    UpdateProviderProfilesResponse, UpdateProviderRequest, WorkspaceSelector,
 };
 use openshell_core::{GetResourceVersion, ObjectId};
 use prost::Message;
@@ -481,6 +481,16 @@ sandbox_mutation!(
     StopSandboxRequest,
     "StopSandbox",
     sandbox::handle_stop_sandbox
+);
+sandbox_mutation!(
+    AttachConnectedFolderRequest,
+    "AttachConnectedFolder",
+    sandbox::handle_attach_connected_folder
+);
+sandbox_mutation!(
+    DetachConnectedFolderRequest,
+    "DetachConnectedFolder",
+    sandbox::handle_detach_connected_folder
 );
 
 macro_rules! attachment_mutation {

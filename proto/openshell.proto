@@ -158,6 +158,29 @@ service OpenShell {
     };
   }
 
+  // Attach a read-only host folder to a running sandbox without restarting
+  // it. The folder appears at `<workspace>/connected/<name>`. Only compute
+  // drivers with connected folders enabled support this; the driver enforces
+  // its operator-configured host path policy at attach and on every replay.
+  rpc AttachConnectedFolder(AttachConnectedFolderRequest)
+      returns (SandboxResponse) {
+    option (openshell.options.v1.authorization) = {
+      auth_mode: "bearer"
+      scope: "sandbox:write"
+      workspace_role: "user"
+    };
+  }
+
+  // Detach a connected folder from a sandbox. Idempotent.
+  rpc DetachConnectedFolder(DetachConnectedFolderRequest)
+      returns (SandboxResponse) {
+    option (openshell.options.v1.authorization) = {
+      auth_mode: "bearer"
+      scope: "sandbox:write"
+      workspace_role: "user"
+    };
+  }
+
   // Inspect the installed authority for one sandbox provider mutation.
   rpc GetSandboxProviderStatus(GetSandboxProviderStatusRequest)
       returns (GetSandboxProviderStatusResponse) {
@@ -1048,6 +1071,19 @@ message SandboxSpec {
   // Gateway-owned policy for replacing the sandbox runtime after the canonical
   // main process exits. Unspecified is normalized to Never before persistence.
   SandboxRestartPolicy restart_policy = 15;
+  // Gateway-owned list of read-only host folders attached to the sandbox.
+  // Mutated only through AttachConnectedFolder / DetachConnectedFolder;
+  // create requests and workload templates must leave it empty.
+  repeated ConnectedFolder connected_folders = 16;
+}
+
+// A host folder attached read-only to a sandbox at
+// `<workspace>/connected/<name>`.
+message ConnectedFolder {
+  // Folder name: 1-40 characters from [a-z0-9-], unique per sandbox.
+  string name = 1;
+  // Absolute, canonical host path (no symlinks, no `.` or `..` segments).
+  string host_path = 2;
 }
 
 message ResourceRequirements {
@@ -1423,6 +1459,34 @@ message DetachSandboxProviderRequest {
   // Optional nonzero UUID for durable at-most-once admission. Successful results
   // can be replayed for 24 hours; see the API errors and retries reference.
   string request_id = 5;
+}
+
+// Attach connected folder request.
+message AttachConnectedFolderRequest {
+  // Workspace scope. Only a named workspace selection is accepted.
+  openshell.datamodel.v1.WorkspaceSelector workspace_scope = 1;
+  // Canonical sandbox name.
+  string sandbox = 2;
+  // Folder name: 1-40 characters from [a-z0-9-], unique per sandbox.
+  string name = 3;
+  // Absolute, canonical host path to attach read-only.
+  string host_path = 4;
+  // Optional nonzero UUID for durable at-most-once admission. Successful results
+  // can be replayed for 24 hours; see the API errors and retries reference.
+  string request_id = 5;
+}
+
+// Detach connected folder request.
+message DetachConnectedFolderRequest {
+  // Workspace scope. Only a named workspace selection is accepted.
+  openshell.datamodel.v1.WorkspaceSelector workspace_scope = 1;
+  // Canonical sandbox name.
+  string sandbox = 2;
+  // Folder name to detach.
+  string name = 3;
+  // Optional nonzero UUID for durable at-most-once admission. Successful results
+  // can be replayed for 24 hours; see the API errors and retries reference.
+  string request_id = 4;
 }
 
 // Delete sandbox request.

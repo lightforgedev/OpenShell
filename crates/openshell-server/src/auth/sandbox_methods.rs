@@ -52,4 +52,15 @@ mod tests {
             "/openshell.v1.OpenShell/ApproveDraftChunk"
         ));
     }
+
+    /// The in-sandbox supervisor credential must never mount host folders.
+    #[test]
+    fn connected_folder_mutations_are_not_sandbox_callable() {
+        assert!(!is_sandbox_callable(
+            "/openshell.v1.OpenShell/AttachConnectedFolder"
+        ));
+        assert!(!is_sandbox_callable(
+            "/openshell.v1.OpenShell/DetachConnectedFolder"
+        ));
+    }
 }

@@ -24,19 +24,20 @@ use futures::future;
 use openshell_core::net::set_tcp_nodelay_best_effort;
 use openshell_core::proto::datamodel::v1::ObjectMeta;
 use openshell_core::proto::{
-    AttachSandboxProviderRequest, AttachSandboxProviderResponse, CreateSandboxRequest,
-    CreateSandboxTemplateRequest, CreateSshSessionRequest, CreateSshSessionResponse,
-    DeleteSandboxRequest, DeleteSandboxResponse, DeleteSandboxTemplateRequest,
-    DeleteSandboxTemplateResponse, DetachSandboxProviderRequest, DetachSandboxProviderResponse,
-    ExecSandboxEvent, ExecSandboxExit, ExecSandboxInput, ExecSandboxRequest, ExecSandboxStderr,
-    ExecSandboxStdout, GetSandboxRequest, GetSandboxTemplateRequest, ListSandboxProvidersRequest,
-    ListSandboxProvidersResponse, ListSandboxTemplatesRequest, ListSandboxTemplatesResponse,
-    ListSandboxesRequest, ListSandboxesResponse, Provider, ProviderMutationKind,
-    ResourceRequirements, RevokeSshSessionRequest, RevokeSshSessionResponse, SandboxResources,
-    SandboxResponse, SandboxSpec, SandboxStreamEvent, SandboxTemplateResponse,
-    SandboxWorkloadTemplate, SandboxWorkloadTemplateProvenance, SshRelayTarget,
-    StartSandboxRequest, StopSandboxRequest, TcpForwardFrame, TcpForwardInit, TcpRelayTarget,
-    WatchSandboxRequest, relay_open, tcp_forward_init,
+    AttachConnectedFolderRequest, AttachSandboxProviderRequest, AttachSandboxProviderResponse,
+    ConnectedFolder, CreateSandboxRequest, CreateSandboxTemplateRequest, CreateSshSessionRequest,
+    CreateSshSessionResponse, DeleteSandboxRequest, DeleteSandboxResponse,
+    DeleteSandboxTemplateRequest, DeleteSandboxTemplateResponse, DetachConnectedFolderRequest,
+    DetachSandboxProviderRequest, DetachSandboxProviderResponse, ExecSandboxEvent, ExecSandboxExit,
+    ExecSandboxInput, ExecSandboxRequest, ExecSandboxStderr, ExecSandboxStdout, GetSandboxRequest,
+    GetSandboxTemplateRequest, ListSandboxProvidersRequest, ListSandboxProvidersResponse,
+    ListSandboxTemplatesRequest, ListSandboxTemplatesResponse, ListSandboxesRequest,
+    ListSandboxesResponse, Provider, ProviderMutationKind, ResourceRequirements,
+    RevokeSshSessionRequest, RevokeSshSessionResponse, SandboxResources, SandboxResponse,
+    SandboxSpec, SandboxStreamEvent, SandboxTemplateResponse, SandboxWorkloadTemplate,
+    SandboxWorkloadTemplateProvenance, SshRelayTarget, StartSandboxRequest, StopSandboxRequest,
+    TcpForwardFrame, TcpForwardInit, TcpRelayTarget, WatchSandboxRequest, relay_open,
+    tcp_forward_init,
 };
 use openshell_core::proto::{
     BeginRootfsTarStagingRequest, BeginRootfsTarStagingResponse, Sandbox, SandboxPhase,
@@ -67,10 +68,11 @@ use super::provider::{
     get_provider_record, is_valid_env_key, validate_provider_environment_keys_unique_with_catalog,
 };
 use super::validation::{
-    level_matches, source_matches, validate_and_canonicalize_policy, validate_dns1123_label,
-    validate_exec_request_fields, validate_no_reserved_provider_policy_keys,
-    validate_optional_org_id, validate_policy_safety, validate_sandbox_governance_spec,
-    validate_sandbox_spec,
+    MAX_CONNECTED_FOLDERS, level_matches, reject_client_connected_folders, source_matches,
+    validate_and_canonicalize_policy, validate_connected_folder_host_path,
+    validate_connected_folder_name, validate_dns1123_label, validate_exec_request_fields,
+    validate_no_reserved_provider_policy_keys, validate_optional_org_id, validate_policy_safety,
+    validate_sandbox_governance_spec, validate_sandbox_spec,
 };
 use super::{MAX_PROVIDERS, MAX_ROUTABLE_NAME_LEN};
 use crate::persistence::current_time_ms;
@@ -472,6 +474,8 @@ async fn handle_create_sandbox_inner(
         resolved.restart_policy = governance_spec.restart_policy;
         (resolved, Some(provenance))
     };
+
+    reject_client_connected_folders(&spec)?;
 
     // Attachment identity belongs to the gateway. Accepting an epoch from a
     // create request or workload template could revive stale installation proof.
@@ -1169,6 +1173,7 @@ fn validate_sandbox_workload_template(template: &SandboxWorkloadTemplate) -> Res
     validate_dns1123_label(&name, "template.metadata.name")?;
     validate_sandbox_workload_template_service_level(template)?;
     let spec = sandbox_spec_from_user_workload_template(template)?;
+    reject_client_connected_folders(&spec)?;
     validate_sandbox_spec(&name, &spec)?;
     Ok(())
 }
@@ -1458,6 +1463,190 @@ pub(super) async fn handle_attach_sandbox_provider(
         sandbox: Some(sandbox),
         attached,
         receipt: Some(receipt),
+    }))
+}
+
+pub(super) async fn handle_attach_connected_folder(
+    state: &Arc<ServerState>,
+    request: Request<AttachConnectedFolderRequest>,
+) -> Result<Response<SandboxResponse>, Status> {
+    let principal = super::extract_principal(&request)?;
+    let request = request.into_inner();
+    let sandbox = resolve_and_authorize_sandbox_name(
+        state,
+        &principal,
+        &request.sandbox,
+        crate::auth::workspace_authz::selected_workspace_name(request.workspace_scope.as_ref())?,
+        MinWorkspaceRole::User,
+    )
+    .await?;
+    validate_connected_folder_name(&request.name)?;
+    validate_connected_folder_host_path(&request.host_path)?;
+
+    let _sandbox_sync_guard =
+        state.compute.sandbox_sync_guard().await.map_err(|err| {
+            super::persistence_error_to_status(err, "acquire sandbox mutation lock")
+        })?;
+    // Re-read under the mutation lock so the duplicate checks see the latest spec.
+    let sandbox_id = sandbox.object_id().to_string();
+    let sandbox = state
+        .store
+        .get_message::<Sandbox>(&sandbox_id)
+        .await
+        .map_err(|err| super::persistence_error_to_status(err, "read sandbox"))?
+        .ok_or_else(|| Status::not_found("sandbox not found"))?;
+    let spec = sandbox
+        .spec
+        .as_ref()
+        .ok_or_else(|| Status::internal("sandbox spec is missing"))?;
+    let existing = spec
+        .connected_folders
+        .iter()
+        .find(|folder| folder.name == request.name);
+    if let Some(existing) = existing
+        && existing.host_path != request.host_path
+    {
+        return Err(Status::already_exists(format!(
+            "connected folder '{}' is already attached to a different path",
+            request.name
+        )));
+    }
+    if existing.is_none() && spec.connected_folders.len() >= MAX_CONNECTED_FOLDERS {
+        return Err(Status::invalid_argument(format!(
+            "at most {MAX_CONNECTED_FOLDERS} connected folders are allowed"
+        )));
+    }
+
+    // The driver enforces the operator host path policy and the no-symlink
+    // rule before anything is mounted; persist only after it succeeds.
+    let live = state
+        .compute
+        .attach_connected_folder(
+            &sandbox,
+            openshell_core::proto::compute::v1::DriverConnectedFolder {
+                name: request.name.clone(),
+                host_path: request.host_path.clone(),
+            },
+        )
+        .await?;
+    if existing.is_some() {
+        return Ok(Response::new(SandboxResponse {
+            sandbox: Some(sandbox),
+            service_urls: HashMap::new(),
+        }));
+    }
+
+    let folder = ConnectedFolder {
+        name: request.name.clone(),
+        host_path: request.host_path.clone(),
+    };
+    let updated = update_sandbox_cas(state, &sandbox_id, 0, |sandbox| {
+        let Some(ref mut spec) = sandbox.spec else {
+            return;
+        };
+        if !spec
+            .connected_folders
+            .iter()
+            .any(|existing| existing.name == folder.name)
+        {
+            spec.connected_folders.push(folder.clone());
+        }
+    })
+    .await;
+    let updated = match updated {
+        Ok(updated) => updated,
+        Err(err) => {
+            // Never leave a mount the spec does not record.
+            if let Err(detach_error) = state
+                .compute
+                .detach_connected_folder(&sandbox, &request.name)
+                .await
+            {
+                warn!(
+                    sandbox_id = %sandbox_id,
+                    folder = %request.name,
+                    error = %detach_error,
+                    "Failed to roll back connected folder after persistence error"
+                );
+            }
+            return Err(super::persistence_error_to_status(
+                err,
+                "attach connected folder",
+            ));
+        }
+    };
+    info!(
+        sandbox_name = %updated.object_name(),
+        folder = %request.name,
+        live,
+        "AttachConnectedFolder request completed successfully"
+    );
+    Ok(Response::new(SandboxResponse {
+        sandbox: Some(updated),
+        service_urls: HashMap::new(),
+    }))
+}
+
+pub(super) async fn handle_detach_connected_folder(
+    state: &Arc<ServerState>,
+    request: Request<DetachConnectedFolderRequest>,
+) -> Result<Response<SandboxResponse>, Status> {
+    let principal = super::extract_principal(&request)?;
+    let request = request.into_inner();
+    let sandbox = resolve_and_authorize_sandbox_name(
+        state,
+        &principal,
+        &request.sandbox,
+        crate::auth::workspace_authz::selected_workspace_name(request.workspace_scope.as_ref())?,
+        MinWorkspaceRole::User,
+    )
+    .await?;
+    validate_connected_folder_name(&request.name)?;
+
+    let _sandbox_sync_guard =
+        state.compute.sandbox_sync_guard().await.map_err(|err| {
+            super::persistence_error_to_status(err, "acquire sandbox mutation lock")
+        })?;
+    let sandbox_id = sandbox.object_id().to_string();
+    let sandbox = state
+        .store
+        .get_message::<Sandbox>(&sandbox_id)
+        .await
+        .map_err(|err| super::persistence_error_to_status(err, "read sandbox"))?
+        .ok_or_else(|| Status::not_found("sandbox not found"))?;
+    let attached = sandbox.spec.as_ref().is_some_and(|spec| {
+        spec.connected_folders
+            .iter()
+            .any(|folder| folder.name == request.name)
+    });
+    if !attached {
+        return Ok(Response::new(SandboxResponse {
+            sandbox: Some(sandbox),
+            service_urls: HashMap::new(),
+        }));
+    }
+
+    // Unmount first: a spec without the folder must never leave it visible.
+    state
+        .compute
+        .detach_connected_folder(&sandbox, &request.name)
+        .await?;
+    let name = request.name.clone();
+    let updated = update_sandbox_cas(state, &sandbox_id, 0, |sandbox| {
+        if let Some(ref mut spec) = sandbox.spec {
+            spec.connected_folders.retain(|folder| folder.name != name);
+        }
+    })
+    .await
+    .map_err(|err| super::persistence_error_to_status(err, "detach connected folder"))?;
+    info!(
+        sandbox_name = %updated.object_name(),
+        folder = %request.name,
+        "DetachConnectedFolder request completed successfully"
+    );
+    Ok(Response::new(SandboxResponse {
+        sandbox: Some(updated),
+        service_urls: HashMap::new(),
     }))
 }
 
@@ -5507,6 +5696,184 @@ mod tests {
         );
     }
 
+    fn attach_folder_request(name: &str, host_path: &str) -> Request<AttachConnectedFolderRequest> {
+        authed_request(AttachConnectedFolderRequest {
+            request_id: String::new(),
+            sandbox: "work".to_string(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                "default".to_string(),
+            )),
+            name: name.to_string(),
+            host_path: host_path.to_string(),
+        })
+    }
+
+    fn detach_folder_request(name: &str) -> Request<DetachConnectedFolderRequest> {
+        authed_request(DetachConnectedFolderRequest {
+            request_id: String::new(),
+            sandbox: "work".to_string(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                "default".to_string(),
+            )),
+            name: name.to_string(),
+        })
+    }
+
+    async fn stored_folders(state: &Arc<ServerState>) -> Vec<ConnectedFolder> {
+        state
+            .store
+            .get_message_by_name::<Sandbox>("default", "work")
+            .await
+            .unwrap()
+            .unwrap()
+            .spec
+            .unwrap()
+            .connected_folders
+    }
+
+    #[tokio::test]
+    async fn attach_connected_folder_persists_after_driver_success() {
+        let state = test_server_state().await;
+        state
+            .store
+            .put_message(&test_sandbox("work", Vec::new()))
+            .await
+            .unwrap();
+
+        let response = handle_attach_connected_folder(
+            &state,
+            attach_folder_request("docs", "/Users/dev/docs"),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        let folders = response.sandbox.unwrap().spec.unwrap().connected_folders;
+        assert_eq!(
+            folders,
+            vec![ConnectedFolder {
+                name: "docs".into(),
+                host_path: "/Users/dev/docs".into()
+            }]
+        );
+        assert_eq!(stored_folders(&state).await, folders);
+
+        // Same name and path is idempotent.
+        handle_attach_connected_folder(&state, attach_folder_request("docs", "/Users/dev/docs"))
+            .await
+            .unwrap();
+        assert_eq!(stored_folders(&state).await.len(), 1);
+
+        // Same name, different path is a conflict.
+        let error = handle_attach_connected_folder(
+            &state,
+            attach_folder_request("docs", "/Users/dev/other"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::AlreadyExists);
+    }
+
+    #[tokio::test]
+    async fn attach_connected_folder_does_not_persist_driver_refusal() {
+        let state = test_server_state().await;
+        state
+            .store
+            .put_message(&test_sandbox("work", Vec::new()))
+            .await
+            .unwrap();
+        let error =
+            handle_attach_connected_folder(&state, attach_folder_request("keys", "/denied/keys"))
+                .await
+                .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::PermissionDenied);
+        assert!(stored_folders(&state).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn attach_connected_folder_validates_name_and_path() {
+        let state = test_server_state().await;
+        state
+            .store
+            .put_message(&test_sandbox("work", Vec::new()))
+            .await
+            .unwrap();
+        for (name, path) in [
+            ("Docs", "/Users/dev/docs"),
+            ("", "/Users/dev/docs"),
+            ("a_b", "/Users/dev/docs"),
+            (&*"a".repeat(41), "/Users/dev/docs"),
+            ("docs", "relative"),
+            ("docs", ""),
+        ] {
+            let error = handle_attach_connected_folder(&state, attach_folder_request(name, path))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), tonic::Code::InvalidArgument, "{name} {path}");
+        }
+        assert!(stored_folders(&state).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn detach_connected_folder_removes_entry_and_is_idempotent() {
+        let state = test_server_state().await;
+        state
+            .store
+            .put_message(&test_sandbox("work", Vec::new()))
+            .await
+            .unwrap();
+        handle_attach_connected_folder(&state, attach_folder_request("docs", "/Users/dev/docs"))
+            .await
+            .unwrap();
+        handle_attach_connected_folder(&state, attach_folder_request("code", "/Users/dev/code"))
+            .await
+            .unwrap();
+
+        handle_detach_connected_folder(&state, detach_folder_request("docs"))
+            .await
+            .unwrap();
+        let folders = stored_folders(&state).await;
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0].name, "code");
+
+        handle_detach_connected_folder(&state, detach_folder_request("docs"))
+            .await
+            .unwrap();
+        assert_eq!(stored_folders(&state).await.len(), 1);
+    }
+
+    #[test]
+    fn connected_folders_are_gateway_owned_on_create() {
+        let mut spec = SandboxSpec::default();
+        assert!(reject_client_connected_folders(&spec).is_ok());
+        spec.connected_folders.push(ConnectedFolder {
+            name: "docs".into(),
+            host_path: "/Users/dev/docs".into(),
+        });
+        assert_eq!(
+            reject_client_connected_folders(&spec).unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn sandbox_spec_rejects_duplicate_or_excess_connected_folders() {
+        let folder = |name: &str| ConnectedFolder {
+            name: name.into(),
+            host_path: format!("/Users/dev/{name}"),
+        };
+        let mut spec = SandboxSpec {
+            connected_folders: vec![folder("a"), folder("a")],
+            ..Default::default()
+        };
+        assert!(validate_sandbox_spec("work", &spec).is_err());
+        spec.connected_folders = (0..=MAX_CONNECTED_FOLDERS)
+            .map(|index| folder(&format!("f{index}")))
+            .collect();
+        assert!(validate_sandbox_spec("work", &spec).is_err());
+        spec.connected_folders.truncate(MAX_CONNECTED_FOLDERS);
+        assert!(validate_sandbox_spec("work", &spec).is_ok());
+    }
+
     #[tokio::test]
     async fn attach_sandbox_provider_persists_current_provider_list() {
         let state = test_server_state().await;
@@ -7586,7 +7953,7 @@ mod tests {
                 "template",
                 "resource_requirements",
             ],
-            &["provider_attachment_epoch"],
+            &["provider_attachment_epoch", "connected_folders"],
         );
     }
 

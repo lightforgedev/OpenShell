@@ -1787,6 +1787,10 @@ enum SandboxCommands {
     #[command(subcommand)]
     Provider(SandboxProviderCommands),
 
+    /// Manage read-only host folders connected to a running sandbox.
+    #[command(subcommand)]
+    Folder(SandboxFolderCommands),
+
     /// Manage reusable sandbox workload templates.
     #[command(subcommand)]
     Template(SandboxTemplateCommands),
@@ -1816,6 +1820,37 @@ impl ProviderReadinessArgs {
             output: self.output.as_str(),
         }
     }
+}
+
+#[derive(Subcommand, Debug)]
+enum SandboxFolderCommands {
+    /// Attach a host folder read-only at `<workspace>/connected/<NAME>`.
+    #[command(help_template = LEAF_HELP_TEMPLATE, next_help_heading = "FLAGS")]
+    Attach {
+        /// Sandbox name.
+        #[arg(add = ArgValueCompleter::new(completers::complete_sandbox_names))]
+        sandbox: String,
+
+        /// Folder name inside the sandbox: 1-40 characters from [a-z0-9-].
+        #[arg(long)]
+        name: String,
+
+        /// Absolute, canonical host path (no symlinks).
+        #[arg(long)]
+        path: String,
+    },
+
+    /// Detach a connected folder.
+    #[command(help_template = LEAF_HELP_TEMPLATE, next_help_heading = "FLAGS")]
+    Detach {
+        /// Sandbox name.
+        #[arg(add = ArgValueCompleter::new(completers::complete_sandbox_names))]
+        sandbox: String,
+
+        /// Folder name to detach.
+        #[arg(long)]
+        name: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -3677,6 +3712,33 @@ async fn run_async() -> Result<()> {
                                 .await?;
                             }
                         },
+                        SandboxCommands::Folder(command) => match command {
+                            SandboxFolderCommands::Attach {
+                                sandbox,
+                                name,
+                                path,
+                            } => {
+                                run::sandbox_folder_attach(
+                                    endpoint,
+                                    &sandbox,
+                                    &name,
+                                    &path,
+                                    &cli.workspace,
+                                    &tls,
+                                )
+                                .await?;
+                            }
+                            SandboxFolderCommands::Detach { sandbox, name } => {
+                                run::sandbox_folder_detach(
+                                    endpoint,
+                                    &sandbox,
+                                    &name,
+                                    &cli.workspace,
+                                    &tls,
+                                )
+                                .await?;
+                            }
+                        },
                         SandboxCommands::Template(command) => match command {
                             SandboxTemplateCommands::Create {
                                 name,
@@ -4379,6 +4441,73 @@ mod tests {
         assert!(
             names.contains(&"completions".to_string()),
             "expected 'completions' in candidates, got: {names:?}"
+        );
+    }
+
+    #[test]
+    fn sandbox_folder_subcommands_parse() {
+        let cli = Cli::try_parse_from([
+            "openshell",
+            "sandbox",
+            "folder",
+            "attach",
+            "work-sandbox",
+            "--name",
+            "docs",
+            "--path",
+            "/Users/dev/docs",
+        ])
+        .expect("sandbox folder attach should parse");
+        let Some(Commands::Sandbox {
+            command:
+                Some(SandboxCommands::Folder(SandboxFolderCommands::Attach {
+                    sandbox,
+                    name,
+                    path,
+                })),
+            ..
+        }) = cli.command
+        else {
+            panic!("expected sandbox folder attach");
+        };
+        assert_eq!(sandbox, "work-sandbox");
+        assert_eq!(name, "docs");
+        assert_eq!(path, "/Users/dev/docs");
+
+        let cli = Cli::try_parse_from([
+            "openshell",
+            "sandbox",
+            "folder",
+            "detach",
+            "work-sandbox",
+            "--name",
+            "docs",
+        ])
+        .expect("sandbox folder detach should parse");
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Sandbox {
+                command: Some(SandboxCommands::Folder(
+                    SandboxFolderCommands::Detach { .. }
+                )),
+                ..
+            })
+        ));
+        assert!(
+            Cli::try_parse_from([
+                "openshell",
+                "sandbox",
+                "folder",
+                "attach",
+                "s",
+                "--name",
+                "docs",
+                "--path",
+                "/x",
+                "--read-write",
+            ])
+            .is_err(),
+            "v1 is read-only only"
         );
     }
 

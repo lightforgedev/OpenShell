@@ -28,11 +28,11 @@ use openshell_core::extension_protocol::{
 };
 use openshell_core::proto::compute::v1::{
     AuthenticateSandboxRequest, CreateSandboxRequest, DeleteSandboxRequest, DeleteWorkspaceRequest,
-    DeleteWorkspaceResponse, DriverCondition, DriverPlatformEvent, DriverResourceRequirements,
-    DriverSandbox, DriverSandboxSpec, DriverSandboxStatus, DriverSandboxTemplate,
-    EnsureWorkspaceRequest, EnsureWorkspaceResponse, GetCapabilitiesRequest, GetSandboxRequest,
-    GpuResourceRequirements as DriverGpuResourceRequirements, ListSandboxesRequest,
-    ResourceCapabilities as DriverResourceCapabilities,
+    DeleteWorkspaceResponse, DriverCondition, DriverConnectedFolder, DriverPlatformEvent,
+    DriverResourceRequirements, DriverSandbox, DriverSandboxSpec, DriverSandboxStatus,
+    DriverSandboxTemplate, EnsureWorkspaceRequest, EnsureWorkspaceResponse, GetCapabilitiesRequest,
+    GetSandboxRequest, GpuResourceRequirements as DriverGpuResourceRequirements,
+    ListSandboxesRequest, ResourceCapabilities as DriverResourceCapabilities,
     ResourceRequirements as DriverSandboxResourceRequirements, StartSandboxRequest,
     StopSandboxRequest, ValidateSandboxCreateRequest, WatchSandboxesEvent, WatchSandboxesRequest,
     WorkloadIdentityRequest, compute_driver_client::ComputeDriverClient,
@@ -632,6 +632,28 @@ impl ComputeDriver for RemoteComputeDriver {
         let mut client = self.client();
         client.delete_workspace(request).await
     }
+
+    async fn attach_connected_folder(
+        &self,
+        request: Request<openshell_core::proto::compute::v1::AttachConnectedFolderRequest>,
+    ) -> Result<
+        tonic::Response<openshell_core::proto::compute::v1::AttachConnectedFolderResponse>,
+        Status,
+    > {
+        let mut client = self.client();
+        client.attach_connected_folder(request).await
+    }
+
+    async fn detach_connected_folder(
+        &self,
+        request: Request<openshell_core::proto::compute::v1::DetachConnectedFolderRequest>,
+    ) -> Result<
+        tonic::Response<openshell_core::proto::compute::v1::DetachConnectedFolderResponse>,
+        Status,
+    > {
+        let mut client = self.client();
+        client.detach_connected_folder(request).await
+    }
 }
 
 #[derive(Clone)]
@@ -955,6 +977,78 @@ impl ComputeRuntime {
             Ok(_) => Ok(()),
             Err(status) if status.code() == Code::Unimplemented => Ok(()),
             Err(status) => Err(status),
+        }
+    }
+
+    /// Attach a connected folder through the compute driver. Returns whether
+    /// the folder is live in a running sandbox.
+    pub(crate) async fn attach_connected_folder(
+        &self,
+        sandbox: &Sandbox,
+        folder: DriverConnectedFolder,
+    ) -> Result<bool, Status> {
+        let sandbox_id = sandbox.object_id().to_string();
+        let sandbox_name = sandbox.object_name().to_string();
+        let response = self
+            .driver
+            .call(
+                openshell_otel::rpc::ATTACH_CONNECTED_FOLDER,
+                Some(sandbox.object_id()),
+                |driver| async move {
+                    driver
+                        .attach_connected_folder(Request::new(
+                            openshell_core::proto::compute::v1::AttachConnectedFolderRequest {
+                                sandbox_id,
+                                name: sandbox_name,
+                                folder: Some(folder),
+                            },
+                        ))
+                        .await
+                },
+            )
+            .await
+            .map_err(|status| self.connected_folders_status(status))?;
+        Ok(response.into_inner().live)
+    }
+
+    /// Detach a connected folder through the compute driver.
+    pub(crate) async fn detach_connected_folder(
+        &self,
+        sandbox: &Sandbox,
+        folder_name: &str,
+    ) -> Result<(), Status> {
+        let sandbox_id = sandbox.object_id().to_string();
+        let sandbox_name = sandbox.object_name().to_string();
+        let folder_name = folder_name.to_string();
+        self.driver
+            .call(
+                openshell_otel::rpc::DETACH_CONNECTED_FOLDER,
+                Some(sandbox.object_id()),
+                |driver| async move {
+                    driver
+                        .detach_connected_folder(Request::new(
+                            openshell_core::proto::compute::v1::DetachConnectedFolderRequest {
+                                sandbox_id,
+                                name: sandbox_name,
+                                folder_name,
+                            },
+                        ))
+                        .await
+                },
+            )
+            .await
+            .map_err(|status| self.connected_folders_status(status))?;
+        Ok(())
+    }
+
+    fn connected_folders_status(&self, status: Status) -> Status {
+        if status.code() == Code::Unimplemented {
+            Status::failed_precondition(format!(
+                "connected folders are not supported by the '{}' compute driver",
+                self.driver_info.name
+            ))
+        } else {
+            status
         }
     }
 
@@ -1733,6 +1827,7 @@ impl ComputeRuntime {
             .map_err(Status::failed_precondition)?
             .into_string();
         let expected_runtime_identity = sandbox_compute_runtime_identity(&previous);
+        let connected_folders = driver_connected_folders(&previous);
         let authentication_for_recreate = launch_authentication.clone();
         let mut result = self
             .await_provisioning_operation(
@@ -1751,6 +1846,7 @@ impl ComputeRuntime {
                                     launch_authentication,
                                     generation_id,
                                     expected_runtime_identity,
+                                    connected_folders,
                                 }))
                                 .await
                         }
@@ -3132,6 +3228,7 @@ impl ComputeRuntime {
                 }
             };
             let expected_runtime_identity = sandbox_compute_runtime_identity(&sandbox);
+            let connected_folders = driver_connected_folders(&sandbox);
             // Re-attaching a retained sandbox is bounded: a supervisor that
             // never becomes ready must surface as a typed failure rather
             // than leaving the sandbox Provisioning and the sweep blocked.
@@ -3155,6 +3252,7 @@ impl ComputeRuntime {
                                         launch_authentication,
                                         generation_id,
                                         expected_runtime_identity,
+                                        connected_folders,
                                     }))
                                     .await
                             }
@@ -3406,6 +3504,7 @@ impl ComputeRuntime {
                         }
                     };
                     let expected_runtime_identity = sandbox_compute_runtime_identity(&sandbox);
+                    let connected_folders = driver_connected_folders(&sandbox);
                     if let Err(err) = self
                         .driver
                         .call(
@@ -3419,6 +3518,7 @@ impl ComputeRuntime {
                                         launch_authentication: Vec::new(),
                                         generation_id,
                                         expected_runtime_identity,
+                                        connected_folders,
                                     }))
                                     .await
                             },
@@ -3872,6 +3972,7 @@ impl ComputeRuntime {
             .map_err(|status| status.to_string())?;
         let generation_id = sandbox_runtime_generation(&armed)?.into_string();
         let expected_runtime_identity = sandbox_compute_runtime_identity(&current);
+        let connected_folders = driver_connected_folders(&current);
 
         let start_result = self
             .driver
@@ -3889,6 +3990,7 @@ impl ComputeRuntime {
                                 launch_authentication,
                                 generation_id,
                                 expected_runtime_identity,
+                                connected_folders,
                             }))
                             .await
                     }
@@ -5723,7 +5825,27 @@ fn driver_sandbox_spec_from_public(
                 .map_or_else(String::new, |process| process.run_as_group.clone()),
         }),
         launch_authentication: Vec::new(),
+        connected_folders: driver_connected_folders_from_spec(spec),
     })
+}
+
+/// Gateway-persisted connected folders in driver-native form.
+fn driver_connected_folders(sandbox: &Sandbox) -> Vec<DriverConnectedFolder> {
+    sandbox
+        .spec
+        .as_ref()
+        .map(driver_connected_folders_from_spec)
+        .unwrap_or_default()
+}
+
+fn driver_connected_folders_from_spec(spec: &SandboxSpec) -> Vec<DriverConnectedFolder> {
+    spec.connected_folders
+        .iter()
+        .map(|folder| DriverConnectedFolder {
+            name: folder.name.clone(),
+            host_path: folder.host_path.clone(),
+        })
+        .collect()
 }
 
 fn driver_sandbox_template_from_public(
@@ -6946,6 +7068,38 @@ impl ComputeDriver for NoopTestDriver {
         }
         Ok(tonic::Response::new(DeleteWorkspaceResponse {}))
     }
+
+    /// Accepts any folder except host paths under `/denied`, which model a
+    /// driver policy refusal.
+    async fn attach_connected_folder(
+        &self,
+        request: Request<openshell_core::proto::compute::v1::AttachConnectedFolderRequest>,
+    ) -> Result<
+        tonic::Response<openshell_core::proto::compute::v1::AttachConnectedFolderResponse>,
+        Status,
+    > {
+        let folder = request.into_inner().folder.unwrap_or_default();
+        if folder.host_path.starts_with("/denied") {
+            return Err(Status::permission_denied(
+                "connected folder refused: test policy",
+            ));
+        }
+        Ok(tonic::Response::new(
+            openshell_core::proto::compute::v1::AttachConnectedFolderResponse { live: true },
+        ))
+    }
+
+    async fn detach_connected_folder(
+        &self,
+        _request: Request<openshell_core::proto::compute::v1::DetachConnectedFolderRequest>,
+    ) -> Result<
+        tonic::Response<openshell_core::proto::compute::v1::DetachConnectedFolderResponse>,
+        Status,
+    > {
+        Ok(tonic::Response::new(
+            openshell_core::proto::compute::v1::DetachConnectedFolderResponse {},
+        ))
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -7153,6 +7307,29 @@ mod tests {
             .and_then(|requirements| requirements.gpu.as_ref())
             .expect("driver GPU requirement should be set");
         assert_eq!(gpu.count, Some(2));
+    }
+
+    #[test]
+    fn driver_spec_and_start_replay_carry_persisted_connected_folders() {
+        let public = SandboxSpec {
+            connected_folders: vec![openshell_core::proto::ConnectedFolder {
+                name: "docs".to_string(),
+                host_path: "/Users/dev/docs".to_string(),
+            }],
+            ..Default::default()
+        };
+        let expected = vec![DriverConnectedFolder {
+            name: "docs".to_string(),
+            host_path: "/Users/dev/docs".to_string(),
+        }];
+        let driver = driver_sandbox_spec_from_public(&public, "test-driver").unwrap();
+        assert_eq!(driver.connected_folders, expected);
+        let sandbox = Sandbox {
+            spec: Some(public),
+            ..Default::default()
+        };
+        assert_eq!(driver_connected_folders(&sandbox), expected);
+        assert!(driver_connected_folders(&Sandbox::default()).is_empty());
     }
 
     #[test]
@@ -7536,6 +7713,30 @@ mod tests {
                 return Err(Status::unimplemented("workspace lifecycle is unsupported"));
             }
             Ok(tonic::Response::new(DeleteWorkspaceResponse {}))
+        }
+
+        async fn attach_connected_folder(
+            &self,
+            _request: Request<openshell_core::proto::compute::v1::AttachConnectedFolderRequest>,
+        ) -> Result<
+            tonic::Response<openshell_core::proto::compute::v1::AttachConnectedFolderResponse>,
+            Status,
+        > {
+            Err(Status::unimplemented(
+                "connected folders are not supported by this test driver",
+            ))
+        }
+
+        async fn detach_connected_folder(
+            &self,
+            _request: Request<openshell_core::proto::compute::v1::DetachConnectedFolderRequest>,
+        ) -> Result<
+            tonic::Response<openshell_core::proto::compute::v1::DetachConnectedFolderResponse>,
+            Status,
+        > {
+            Err(Status::unimplemented(
+                "connected folders are not supported by this test driver",
+            ))
         }
     }
 
@@ -8020,6 +8221,30 @@ mod tests {
             _request: Request<DeleteWorkspaceRequest>,
         ) -> Result<tonic::Response<DeleteWorkspaceResponse>, Status> {
             Ok(tonic::Response::new(DeleteWorkspaceResponse {}))
+        }
+
+        async fn attach_connected_folder(
+            &self,
+            _request: Request<openshell_core::proto::compute::v1::AttachConnectedFolderRequest>,
+        ) -> Result<
+            tonic::Response<openshell_core::proto::compute::v1::AttachConnectedFolderResponse>,
+            Status,
+        > {
+            Err(Status::unimplemented(
+                "connected folders are not supported by this test driver",
+            ))
+        }
+
+        async fn detach_connected_folder(
+            &self,
+            _request: Request<openshell_core::proto::compute::v1::DetachConnectedFolderRequest>,
+        ) -> Result<
+            tonic::Response<openshell_core::proto::compute::v1::DetachConnectedFolderResponse>,
+            Status,
+        > {
+            Err(Status::unimplemented(
+                "connected folders are not supported by this test driver",
+            ))
         }
     }
 
@@ -10450,6 +10675,30 @@ mod tests {
                 request: Request<DeleteWorkspaceRequest>,
             ) -> Result<tonic::Response<DeleteWorkspaceResponse>, Status> {
                 self.0.delete_workspace(request).await
+            }
+
+            async fn attach_connected_folder(
+                &self,
+                _request: Request<openshell_core::proto::compute::v1::AttachConnectedFolderRequest>,
+            ) -> Result<
+                tonic::Response<openshell_core::proto::compute::v1::AttachConnectedFolderResponse>,
+                Status,
+            > {
+                Err(Status::unimplemented(
+                    "connected folders are not supported by this test driver",
+                ))
+            }
+
+            async fn detach_connected_folder(
+                &self,
+                _request: Request<openshell_core::proto::compute::v1::DetachConnectedFolderRequest>,
+            ) -> Result<
+                tonic::Response<openshell_core::proto::compute::v1::DetachConnectedFolderResponse>,
+                Status,
+            > {
+                Err(Status::unimplemented(
+                    "connected folders are not supported by this test driver",
+                ))
             }
         }
 

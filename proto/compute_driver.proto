@@ -63,6 +63,15 @@ service ComputeDriver {
 
   // Tear down platform resources for a workspace.
   rpc DeleteWorkspace(DeleteWorkspaceRequest) returns (DeleteWorkspaceResponse);
+
+  // Attach a read-only host folder into a sandbox's connected folder share.
+  // Drivers without connected folder support return UNIMPLEMENTED.
+  rpc AttachConnectedFolder(AttachConnectedFolderRequest)
+      returns (AttachConnectedFolderResponse);
+
+  // Detach a connected folder. Idempotent.
+  rpc DetachConnectedFolder(DetachConnectedFolderRequest)
+      returns (DetachConnectedFolderResponse);
 }
 
 message GetCapabilitiesRequest {
@@ -208,6 +217,17 @@ message DriverSandboxSpec {
   // material between the host supervisor and workload-side sandbox runtime;
   // it must never expose the supervisor bearer tokens to the workload.
   bytes launch_authentication = 16 [(openshell.options.v1.secret) = true];
+  // Gateway-persisted connected folders to re-attach after the runtime
+  // starts. Set only when the gateway recreates a missing runtime.
+  repeated DriverConnectedFolder connected_folders = 17;
+}
+
+// A read-only host folder attached at `<workspace>/connected/<name>`.
+message DriverConnectedFolder {
+  // Folder name: 1-40 characters from [a-z0-9-].
+  string name = 1;
+  // Absolute, canonical host path.
+  string host_path = 2;
 }
 
 // Identity inputs admitted by the gateway before workload provisioning.
@@ -424,6 +444,8 @@ message StartSandboxRequest {
   // stable resource represented by this identity while replacing only the
   // generation-specific runtime component.
   string expected_runtime_identity = 5;
+  // Gateway-persisted connected folders the driver re-attaches after start.
+  repeated DriverConnectedFolder connected_folders = 6;
 }
 
 message StartSandboxResponse {
@@ -443,6 +465,32 @@ message DeleteSandboxResponse {
   // True when a platform resource was deleted by this request.
   bool deleted = 1;
 }
+
+message AttachConnectedFolderRequest {
+  // Stable sandbox ID stored by the gateway.
+  string sandbox_id = 1;
+  // Compute-runtime name used by the driver.
+  string name = 2;
+  // Folder to attach.
+  DriverConnectedFolder folder = 3;
+}
+
+message AttachConnectedFolderResponse {
+  // True when the folder is visible in the running sandbox. False when the
+  // sandbox is not running; the driver attaches it on the next start.
+  bool live = 1;
+}
+
+message DetachConnectedFolderRequest {
+  // Stable sandbox ID stored by the gateway.
+  string sandbox_id = 1;
+  // Compute-runtime name used by the driver.
+  string name = 2;
+  // Folder name to detach.
+  string folder_name = 3;
+}
+
+message DetachConnectedFolderResponse {}
 
 message WatchSandboxesRequest {}
 

@@ -152,6 +152,47 @@ openshell sandbox create \
   -- claude
 ```
 
+## Connected Folders
+
+Connected folders attach read-only host folders to a running sandbox without a
+restart. They are off by default and independent of `enable_bind_mounts`:
+
+```toml
+[openshell.drivers.docker]
+enable_connected_folders = true
+
+[openshell.drivers.docker.connected_folders]
+allowed_roots = ["/Users/dev"]
+# denied_paths = ["/Users/dev/work/secrets"]
+# helper_image = "alpine:3.22@sha256:..."   # must be digest-pinned
+```
+
+With the feature enabled, every new sandbox gets a driver-owned bind of
+`/var/lib/openshell-connected/<sandbox_id>` (inside the Docker daemon's mount
+namespace) at `<workspace>/connected`, read-only with `rslave` propagation.
+`AttachConnectedFolder` runs a short-lived privileged helper container
+(`--privileged --pid=host --network none`, fixed script, values passed as argv)
+that binds the host folder into a private stage, remounts it read-only, and
+moves it into the share; the sandbox sees `<workspace>/connected/<name>`
+immediately. Detach lazily unmounts it.
+
+Policy, enforced by the driver at attach and on every replay:
+
+- the path must be absolute and canonical, strictly under an allowed root;
+- denied: each root itself, `<root>/Library`, every top-level dot-directory
+  under a root, configured `denied_paths`, and any ancestor of a denied path
+  (case-insensitive);
+- inside the daemon, `realpath` of the source must equal the requested path,
+  so symlinked paths are refused. On Docker Desktop the daemon path is
+  `/host_mnt/<path>`, so only Docker Desktop shared paths work.
+
+The gateway persists folders in `SandboxSpec.connected_folders` and passes them
+to the driver on every start, which re-attaches them after the container
+starts. Sandboxes created before the feature was enabled lack the share and
+return `recreate_required`. Delete removes the share directory; startup removes
+share directories of sandboxes that no longer exist. If the startup self-test
+fails, the feature is disabled for that driver process and attach fails closed.
+
 ## Runtime Image
 
 `sandbox_runtime_image` contains the statically linked musl
