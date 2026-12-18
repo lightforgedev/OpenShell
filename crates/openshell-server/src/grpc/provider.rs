@@ -1427,11 +1427,13 @@ fn static_credential_binding(
     // External lease renewal preserves the provider object. Derive the handle
     // from that identity so a fresh supervisor can resolve the current lease.
     // Gateway-managed refresh epochs are UUIDs and take precedence.
-    let handle_epoch = authorization_epoch.or(record
-        .provider
-        .credential_expiration_times
-        .contains_key(key)
-        .then_some("external-lease-v1"));
+    let handle_epoch = authorization_epoch.or_else(|| {
+        record
+            .provider
+            .credential_expiration_times
+            .contains_key(key)
+            .then_some("external-lease-v1")
+    });
     let workload_credential_handle = sandbox_id
         .zip(handle_epoch)
         .map(|(sandbox_id, epoch)| {
@@ -11006,7 +11008,7 @@ mod tests {
                 .insert(key.to_string(), renewed.clone());
             record.provider.credential_expiration_times.insert(
                 key.to_string(),
-                ts(initial_deadline_ms + revision as i64 * 20_000),
+                ts(initial_deadline_ms + i64::try_from(revision).unwrap() * 20_000),
             );
             let env = environment(&record).await.unwrap();
             state
