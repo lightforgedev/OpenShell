@@ -11,8 +11,78 @@
 
 use std::path::Path;
 
+#[cfg(any(target_os = "linux", test))]
+const MAX_REPLAY_LEDGER_ENTRIES: usize = 4096;
+#[cfg(any(target_os = "linux", test))]
+const EXEC_REQUEST_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(120);
+#[cfg(any(target_os = "linux", test))]
+const EXEC_REQUEST_MAX_CLOCK_SKEW: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExecRequestReserveError {
+    InvalidId,
+    ExpiredReplay,
+    FutureId,
+    CapacityReached,
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Default)]
+struct ExecRequestLedger {
+    // Expiry is an immutable function of the ID. It is also the eviction order.
+    entries: std::collections::BTreeSet<(std::time::Duration, uuid::Uuid)>,
+    latest_time: std::time::Duration,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl ExecRequestLedger {
+    fn reserve(
+        &mut self,
+        request_id: &str,
+        now: std::time::Duration,
+    ) -> Result<(), ExecRequestReserveError> {
+        let id =
+            uuid::Uuid::parse_str(request_id).map_err(|_| ExecRequestReserveError::InvalidId)?;
+        if id.get_version_num() != 7 || id.as_hyphenated().to_string() != request_id {
+            return Err(ExecRequestReserveError::InvalidId);
+        }
+        let (secs, nanos) = id
+            .get_timestamp()
+            .ok_or(ExecRequestReserveError::InvalidId)?
+            .to_unix();
+        let issued_at = std::time::Duration::new(secs, nanos);
+        let expiry = issued_at + EXEC_REQUEST_MAX_AGE;
+
+        // Once the boundary has expired an ID, a wall-clock correction must
+        // not make the same ID eligible again within this generation.
+        let now = self.latest_time.max(now);
+        self.latest_time = now;
+        while self
+            .entries
+            .first()
+            .is_some_and(|(expiry, _)| *expiry <= now)
+        {
+            self.entries.pop_first();
+        }
+
+        if expiry <= now || self.entries.contains(&(expiry, id)) {
+            return Err(ExecRequestReserveError::ExpiredReplay);
+        }
+        if issued_at > now + EXEC_REQUEST_MAX_CLOCK_SKEW {
+            return Err(ExecRequestReserveError::FutureId);
+        }
+        if self.entries.len() >= MAX_REPLAY_LEDGER_ENTRIES {
+            return Err(ExecRequestReserveError::CapacityReached);
+        }
+        self.entries.insert((expiry, id));
+        Ok(())
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
+    use super::{ExecRequestLedger, ExecRequestReserveError, MAX_REPLAY_LEDGER_ENTRIES};
     use std::fs::File;
     use std::io::{self, Read, Write};
     use std::mem::size_of;
@@ -80,7 +150,6 @@ mod linux {
     const FORCE_KILL_REAP_TIMEOUT: Duration = Duration::from_secs(2);
     const MAX_PENDING_HANDSHAKES: usize = 32;
     const MAX_CONTROL_CONNECTIONS: usize = 128;
-    const MAX_REPLAY_LEDGER_ENTRIES: usize = 4096;
     const MAX_RETAINED_EXEC_PROCESSES: usize = 64;
 
     // NVML may traverse the persistenced socket directory during initialization;
@@ -1414,10 +1483,9 @@ mod linux {
         mediation_active: tokio::sync::Mutex<()>,
         next_mediation_stream_id: AtomicU64,
         exec_handles: Mutex<std::collections::HashMap<String, ExecHandle>>,
-        /// Never evicted within a boundary generation. Reclaiming process I/O
-        /// must not make an old command executable again. At capacity, reject
-        /// new commands instead of silently weakening at-most-once execution.
-        exec_requests: Mutex<std::collections::HashSet<String>>,
+        /// Retain an exec ID until its immutable freshness window ends.
+        /// Reclaiming process I/O never makes an old ID executable again.
+        exec_requests: Mutex<ExecRequestLedger>,
         replay_ledger: Mutex<ReplayLedger>,
         network_broker: NetworkBroker,
         workload_launcher:
@@ -1438,23 +1506,33 @@ mod linux {
 
     #[allow(clippy::result_large_err)]
     fn reserve_exec_request(
-        requests: &mut std::collections::HashSet<String>,
+        requests: &mut ExecRequestLedger,
         request_id: &str,
     ) -> Result<(), Response> {
-        if requests.contains(request_id) {
-            return Err(guest_error(
-                BoundaryErrorKind::Denied,
-                "exec request has expired; it cannot be executed again",
-            ));
-        }
-        if requests.len() >= MAX_REPLAY_LEDGER_ENTRIES {
-            return Err(guest_error(
-                BoundaryErrorKind::Unavailable,
-                "boundary generation exec request limit reached",
-            ));
-        }
-        requests.insert(request_id.to_owned());
-        Ok(())
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| {
+                guest_error(BoundaryErrorKind::Unavailable, "boundary clock unavailable")
+            })?;
+        requests
+            .reserve(request_id, now)
+            .map_err(|error| match error {
+                ExecRequestReserveError::InvalidId => guest_error(
+                    BoundaryErrorKind::Invalid,
+                    "exec request requires a canonical UUIDv7 id",
+                ),
+                ExecRequestReserveError::FutureId => {
+                    guest_error(BoundaryErrorKind::Denied, "exec request is not yet valid")
+                }
+                ExecRequestReserveError::ExpiredReplay => guest_error(
+                    BoundaryErrorKind::Denied,
+                    "exec request has expired; it cannot be executed again",
+                ),
+                ExecRequestReserveError::CapacityReached => guest_error(
+                    BoundaryErrorKind::Unavailable,
+                    "boundary exec replay window is at capacity",
+                ),
+            })
     }
 
     struct StartedExec {
@@ -1662,7 +1740,7 @@ mod linux {
                 mediation_active: tokio::sync::Mutex::new(()),
                 next_mediation_stream_id: AtomicU64::new(1),
                 exec_handles: Mutex::new(std::collections::HashMap::new()),
-                exec_requests: Mutex::new(std::collections::HashSet::new()),
+                exec_requests: Mutex::new(ExecRequestLedger::default()),
                 replay_ledger: Mutex::new(ReplayLedger::default()),
                 network_broker,
                 workload_launcher,
@@ -3806,21 +3884,6 @@ mod linux {
         use rcgen::{KeyPair, PKCS_ED25519};
 
         #[test]
-        fn exec_tombstones_outlive_retained_handles_and_fail_closed_at_capacity() {
-            let mut requests = std::collections::HashSet::new();
-            reserve_exec_request(&mut requests, "first").unwrap();
-            // Process/I/O retention is deliberately not consulted by this
-            // ledger: dropping all handles cannot make this ID executable.
-            assert!(reserve_exec_request(&mut requests, "first").is_err());
-            for index in 1..MAX_REPLAY_LEDGER_ENTRIES {
-                reserve_exec_request(&mut requests, &format!("request-{index}")).unwrap();
-            }
-            assert!(reserve_exec_request(&mut requests, "overflow").is_err());
-            assert!(requests.contains("first"));
-            assert_eq!(requests.len(), MAX_REPLAY_LEDGER_ENTRIES);
-        }
-
-        #[test]
         fn replay_ledger_evicts_oldest_records_without_disabling_control() {
             let mut ledger = ReplayLedger::default();
             for index in 0..=MAX_REPLAY_LEDGER_ENTRIES {
@@ -5705,7 +5768,7 @@ mod linux {
                     .start_exec(
                         &sleep_request.request_id,
                         &sleep_request.payload_digest,
-                        sleep_spec,
+                        sleep_spec.clone(),
                     )
                     .is_err(),
                 "an evicted exec request must never start a second process"
@@ -5787,6 +5850,35 @@ mod linux {
                 process_runtime.block_on(session.process.wait()),
                 Ok(openshell_isolation_interface::contract::BoundaryExitStatus::Exited(0))
             ));
+
+            // Advance this retained generation past the original request's freshness window.
+            // The handle and tombstone are gone, so the launch path must reject the stale ID.
+            let (secs, nanos) = uuid::Uuid::parse_str(&sleep_request.request_id)
+                .unwrap()
+                .get_timestamp()
+                .unwrap()
+                .to_unix();
+            let expiry = Duration::new(secs, nanos) + super::super::EXEC_REQUEST_MAX_AGE;
+            let fresh_id = uuid::Uuid::new_v7(uuid::Timestamp::from_unix(
+                uuid::NoContext,
+                expiry.as_secs(),
+                expiry.subsec_nanos(),
+            ))
+            .to_string();
+            lock(&boundary.exec_requests)
+                .reserve(&fresh_id, expiry)
+                .unwrap();
+            assert!(matches!(
+                boundary.start_exec(
+                    &sleep_request.request_id,
+                    &sleep_request.payload_digest,
+                    sleep_spec
+                ),
+                Err(Response::Error {
+                    kind: BoundaryErrorKind::Denied,
+                    ..
+                })
+            ));
         }
     }
 }
@@ -5805,4 +5897,82 @@ pub fn run_boundary(
     _qualification: crate::RuntimeQualification,
 ) -> Result<(), String> {
     Err("boundary mode is supported only on Linux".to_string())
+}
+
+#[cfg(test)]
+mod exec_request_ledger_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn request_id(issued_at: Duration) -> String {
+        uuid::Uuid::new_v7(uuid::Timestamp::from_unix(
+            uuid::NoContext,
+            issued_at.as_secs(),
+            issued_at.subsec_nanos(),
+        ))
+        .to_string()
+    }
+
+    #[test]
+    fn exec_capacity_recovers_without_reauthorizing_old_ids() {
+        let start = Duration::from_secs(1_000);
+        let old = request_id(start);
+        let mut ledger = ExecRequestLedger::default();
+        ledger.reserve(&old, start).unwrap();
+        assert_eq!(
+            ledger.reserve(&old, start),
+            Err(ExecRequestReserveError::ExpiredReplay)
+        );
+        for _ in 1..MAX_REPLAY_LEDGER_ENTRIES {
+            ledger.reserve(&request_id(start), start).unwrap();
+        }
+        let before_expiry = start + EXEC_REQUEST_MAX_AGE - Duration::from_millis(1);
+        assert_eq!(
+            ledger.reserve(&request_id(before_expiry), before_expiry),
+            Err(ExecRequestReserveError::CapacityReached)
+        );
+
+        let expiry = start + EXEC_REQUEST_MAX_AGE;
+        ledger.reserve(&request_id(expiry), expiry).unwrap();
+        assert_eq!(ledger.entries.len(), 1);
+        assert_eq!(
+            ledger.reserve(&old, expiry),
+            Err(ExecRequestReserveError::ExpiredReplay)
+        );
+        assert_eq!(
+            ledger.reserve(&old, start),
+            Err(ExecRequestReserveError::ExpiredReplay)
+        );
+    }
+
+    #[test]
+    fn exec_rejects_legacy_ids_and_retains_future_skewed_ids_until_their_expiry() {
+        let start = Duration::from_secs(1_000);
+        let mut ledger = ExecRequestLedger::default();
+        let legacy = uuid::Uuid::new_v4().to_string();
+        assert_eq!(
+            ledger.reserve(&legacy, start),
+            Err(ExecRequestReserveError::InvalidId)
+        );
+
+        let issued_at = start + EXEC_REQUEST_MAX_CLOCK_SKEW;
+        let id = request_id(issued_at);
+        let future = request_id(issued_at + Duration::from_millis(1));
+        assert_eq!(
+            ledger.reserve(&future, start),
+            Err(ExecRequestReserveError::FutureId)
+        );
+        ledger.reserve(&id, start).unwrap();
+        let initial_window_end = start + EXEC_REQUEST_MAX_AGE;
+        assert_eq!(
+            ledger.reserve(&id, initial_window_end),
+            Err(ExecRequestReserveError::ExpiredReplay)
+        );
+        assert_eq!(ledger.entries.len(), 1);
+        assert_eq!(
+            ledger.reserve(&id, issued_at + EXEC_REQUEST_MAX_AGE),
+            Err(ExecRequestReserveError::ExpiredReplay)
+        );
+        assert!(ledger.entries.is_empty());
+    }
 }

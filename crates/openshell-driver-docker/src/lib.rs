@@ -2077,6 +2077,17 @@ impl DockerComputeDriver {
                     .cloned()
             })
             .collect::<HashSet<_>>();
+        let running_sandbox_ids = sandboxes
+            .iter()
+            .filter(|container| container.state == Some(ContainerSummaryStateEnum::RUNNING))
+            .filter_map(|container| {
+                container
+                    .labels
+                    .as_ref()
+                    .and_then(|labels| labels.get(LABEL_SANDBOX_ID))
+                    .cloned()
+            })
+            .collect::<HashSet<_>>();
 
         let filters = managed_resource_label_filters(&self.config.sandbox_namespace, []);
         let auxiliary = self
@@ -2090,20 +2101,7 @@ impl DockerComputeDriver {
             .await
             .map_err(|error| internal_status("list Docker startup resources", error))?;
         for container in auxiliary {
-            let role = container
-                .labels
-                .as_ref()
-                .and_then(|labels| labels.get(LABEL_ISOLATION_ROLE))
-                .map(String::as_str);
-            if !matches!(
-                role,
-                Some(
-                    LABEL_ISOLATION_ROLE_SUPERVISOR
-                        | LABEL_ISOLATION_ROLE_STAGING
-                        | LABEL_ISOLATION_ROLE_IDENTITY
-                        | connected_folders::LABEL_ISOLATION_ROLE_CONNECTED_FOLDERS
-                )
-            ) {
+            if !startup_reconcile_should_remove_auxiliary(&container, &running_sandbox_ids) {
                 continue;
             }
             let Some(target) = summary_container_target(&container) else {
@@ -5541,6 +5539,43 @@ async fn stage_docker_supervisor_bundle(
         });
     result?;
     cleanup
+}
+
+/// Decide whether a Docker auxiliary container should be force-removed during
+/// driver startup reconciliation.
+///
+/// One-shot helper containers (`staging`, `identity`, `connected-folders`) are
+/// always reaped. A running `supervisor` sidecar paired with a still-running
+/// sandbox container is retained until `spawn_docker_control_process` replaces
+/// it for that sandbox, avoiding premature workload freeze and concurrent 30s
+/// `AUTHENTICATED_RECONNECT_TIMEOUT` races across multiple retained sandboxes.
+/// Orphaned, label-less, or stopped supervisor sidecars are still removed.
+fn startup_reconcile_should_remove_auxiliary(
+    container: &ContainerSummary,
+    running_sandbox_ids: &HashSet<String>,
+) -> bool {
+    let role = container
+        .labels
+        .as_ref()
+        .and_then(|labels| labels.get(LABEL_ISOLATION_ROLE))
+        .map(String::as_str);
+    match role {
+        Some(
+            LABEL_ISOLATION_ROLE_STAGING
+            | LABEL_ISOLATION_ROLE_IDENTITY
+            | connected_folders::LABEL_ISOLATION_ROLE_CONNECTED_FOLDERS,
+        ) => true,
+        Some(LABEL_ISOLATION_ROLE_SUPERVISOR) => {
+            let supervisor_running = container.state == Some(ContainerSummaryStateEnum::RUNNING);
+            let paired_sandbox_running = container
+                .labels
+                .as_ref()
+                .and_then(|labels| labels.get(LABEL_SANDBOX_ID))
+                .is_some_and(|id| running_sandbox_ids.contains(id));
+            !(supervisor_running && paired_sandbox_running)
+        }
+        _ => false,
+    }
 }
 
 fn docker_auxiliary_container_labels(
