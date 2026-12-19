@@ -1424,8 +1424,18 @@ fn static_credential_binding(
     endpoints: &[StaticCredentialEndpointBinding],
     authorization_epoch: Option<&str>,
 ) -> StaticCredentialBinding {
+    // External lease renewal preserves the provider object. Derive the handle
+    // from that identity so a fresh supervisor can resolve the current lease.
+    // Gateway-managed refresh epochs are UUIDs and take precedence.
+    let handle_epoch = authorization_epoch.or_else(|| {
+        record
+            .provider
+            .credential_expiration_times
+            .contains_key(key)
+            .then_some("external-lease-v1")
+    });
     let workload_credential_handle = sandbox_id
-        .zip(authorization_epoch)
+        .zip(handle_epoch)
         .map(|(sandbox_id, epoch)| {
             derive_workload_credential_handle(sandbox_id, &record.object_id, key, epoch, endpoints)
         })
@@ -10921,6 +10931,129 @@ mod tests {
                 .get("CLAUDE_API_KEY")
                 .is_some_and(|binding| !binding.endpoints.is_empty())
         );
+    }
+
+    #[tokio::test]
+    async fn github_lease_placeholder_survives_renewal_and_supervisor_restart() {
+        use openshell_core::provider_credentials::ProviderCredentialState;
+
+        let server = test_server_state().await;
+        let store = server.store.as_ref();
+        let catalog = server
+            .provider_profile_sources
+            .snapshot_catalog(store, "default")
+            .await
+            .unwrap();
+        let key = "GITHUB_TOKEN";
+        let name = "leased-github";
+        let mut provider = provider_with_values(name, "github");
+        provider.config.clear();
+        let initial_deadline_ms = crate::persistence::current_time_ms() + 60_000;
+        let mut record = ProviderEnvironmentRecord {
+            name: name.to_string(),
+            object_id: "provider-1".to_string(),
+            resource_version: 1,
+            provider,
+            refresh_states: Vec::new(),
+        };
+        let policy_bindings = HashMap::new();
+        let environment = async |record: &ProviderEnvironmentRecord| {
+            resolve_provider_environment_from_records_with_policy_bindings_and_credentials(
+                store,
+                &catalog,
+                std::slice::from_ref(record),
+                &policy_bindings,
+                &server.credentials,
+                Some("sandbox-1"),
+            )
+            .await
+        };
+        let reconstruct = |revision, env: ProviderEnvironment| {
+            ProviderCredentialState::from_bound_environment(
+                revision,
+                env.environment,
+                env.credential_expiration_times,
+                env.dynamic_credentials,
+                env.static_credential_bindings,
+                Vec::new(),
+            )
+            .unwrap()
+        };
+        record.provider.credentials =
+            HashMap::from([(key.to_string(), "fixture-initial".to_string())]);
+        record.provider.credential_expiration_times =
+            HashMap::from([(key.to_string(), ts(initial_deadline_ms))]);
+        let state = reconstruct(1, environment(&record).await.unwrap());
+        let placeholder = state.snapshot().child_env[key].clone();
+        let resolves = |state: &ProviderCredentialState, host: &str, expected: Option<&str>| {
+            state
+                .resolver_for_endpoint(host, 443, "/user")
+                .and_then(|resolver| {
+                    resolver
+                        .resolve_placeholder(&placeholder)
+                        .map(str::to_owned)
+                })
+                .as_deref()
+                == expected
+        };
+        assert!(resolves(&state, "api.github.com", Some("fixture-initial")));
+
+        let mut stale_revisions = Vec::new();
+        for revision in 2..=16 {
+            let renewed = format!("fixture-renewal-{revision}");
+            record.resource_version = revision;
+            record
+                .provider
+                .credentials
+                .insert(key.to_string(), renewed.clone());
+            record.provider.credential_expiration_times.insert(
+                key.to_string(),
+                ts(initial_deadline_ms + i64::try_from(revision).unwrap() * 20_000),
+            );
+            let env = environment(&record).await.unwrap();
+            state
+                .install_bound_environment(
+                    revision,
+                    env.environment,
+                    env.credential_expiration_times,
+                    env.dynamic_credentials,
+                    env.static_credential_bindings,
+                    Vec::new(),
+                )
+                .unwrap();
+            if !resolves(&state, "api.github.com", Some(renewed.as_str())) {
+                stale_revisions.push(revision);
+            }
+        }
+
+        let restarted = reconstruct(16, environment(&record).await.unwrap());
+        assert_eq!(
+            (
+                stale_revisions,
+                resolves(&restarted, "api.github.com", Some("fixture-renewal-16"))
+            ),
+            (Vec::new(), true),
+            "the original placeholder must select every renewed lease and survive restart"
+        );
+        assert!(resolves(&restarted, "example.com", None));
+        assert!(
+            restarted
+                .resolver_for_endpoint("api.github.com", 443, "/user")
+                .unwrap()
+                .resolve_placeholder("openshell:resolve:env:v1_GITHUB_TOKEN")
+                .is_none(),
+            "an unbound pre-upgrade revision must fail closed"
+        );
+
+        let mut expired = environment(&record).await.unwrap();
+        expired
+            .credential_expiration_times
+            .insert(key.to_string(), crate::persistence::current_time_ms() - 1);
+        assert!(resolves(&reconstruct(16, expired), "api.github.com", None));
+
+        record.object_id = "provider-2".to_string();
+        let replacement = reconstruct(17, environment(&record).await.unwrap());
+        assert!(resolves(&replacement, "api.github.com", None));
     }
 
     #[test]

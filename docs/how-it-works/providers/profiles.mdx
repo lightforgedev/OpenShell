@@ -732,6 +732,11 @@ so running workloads keep the same opaque credential handle while the short-live
 token changes. Configuring refresh again is a revocation boundary and causes
 running workloads that still hold the previous handle to fail closed.
 
+Endpoint-bound credentials with an explicit expiry also keep a stable handle
+when an external issuer renews a lease on the same provider. Create a new
+provider object when changing the credential's underlying authorization.
+After upgrading, start a new workload session to receive the stable handle.
+
 While gateway-managed refresh is configured, `provider update --credential`
 cannot replace or delete its primary credential or any co-minted output. Use
 `provider refresh rotate` to mint a new short-lived value. Re-run
