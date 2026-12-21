@@ -2789,6 +2789,21 @@ fn sandbox_to_json(sandbox: &Sandbox) -> serde_json::Value {
             "cleanup_error": record.cleanup_error,
             "cleanup_retry_time": record.cleanup_retry_time.as_ref().map(ToString::to_string),
         }));
+    // Gateway-owned connected folders. Always present (empty when none) so a
+    // client can tell this CLI apart from one that predates the field. Every
+    // connected folder is read-only: the API has no read-write mode.
+    let connected_folders = sandbox.spec.as_ref().map_or_else(Vec::new, |spec| {
+        spec.connected_folders
+            .iter()
+            .map(|folder| {
+                serde_json::json!({
+                    "name": folder.name,
+                    "host_path": folder.host_path,
+                    "read_only": true,
+                })
+            })
+            .collect::<Vec<_>>()
+    });
     serde_json::json!({
         "id": sandbox.object_id(),
         "name": sandbox.object_name(),
@@ -2805,6 +2820,7 @@ fn sandbox_to_json(sandbox: &Sandbox) -> serde_json::Value {
         "configuration_admission": admission,
         "provisioning": provisioning,
         "created_from_workload_template": created_from_workload_template,
+        "connected_folders": connected_folders,
     })
 }
 
@@ -7910,6 +7926,68 @@ mod tests {
             json["created_from_workload_template"]["resource_version"],
             "7"
         );
+    }
+
+    #[test]
+    fn sandbox_detail_to_json_lists_connected_folders_read_only() {
+        let sandbox = Sandbox {
+            metadata: Some(ObjectMeta {
+                id: "sb-cf".to_string(),
+                name: "cf-sb".to_string(),
+                ..Default::default()
+            }),
+            spec: Some(SandboxSpec {
+                connected_folders: vec![
+                    openshell_core::proto::ConnectedFolder {
+                        name: "docs".to_string(),
+                        host_path: "/Users/dev/docs".to_string(),
+                    },
+                    openshell_core::proto::ConnectedFolder {
+                        name: "notes".to_string(),
+                        host_path: "/Users/dev/work/notes".to_string(),
+                    },
+                ],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let config = GetSandboxConfigResponse {
+            policy_source: PolicySource::Sandbox as i32,
+            ..Default::default()
+        };
+
+        let json = super::sandbox_detail_to_json(&sandbox, &config).unwrap();
+
+        assert_eq!(
+            json["connected_folders"],
+            serde_json::json!([
+                {"name": "docs", "host_path": "/Users/dev/docs", "read_only": true},
+                {"name": "notes", "host_path": "/Users/dev/work/notes", "read_only": true},
+            ])
+        );
+        // The YAML output carries the same list.
+        let yaml = serde_yml::to_string(&json).unwrap();
+        let from_yaml: serde_json::Value = serde_yml::from_str(&yaml).unwrap();
+        assert_eq!(from_yaml["connected_folders"], json["connected_folders"]);
+    }
+
+    #[test]
+    fn sandbox_json_always_has_connected_folders_key() {
+        // No spec at all, and a spec without folders: the key is an empty list,
+        // never absent, so clients can tell "none" from "unsupported CLI".
+        let without_spec = Sandbox::default();
+        let with_empty_spec = Sandbox {
+            spec: Some(SandboxSpec::default()),
+            ..Default::default()
+        };
+        for sandbox in [without_spec, with_empty_spec] {
+            let summary = super::sandbox_to_json(&sandbox);
+            assert_eq!(summary["connected_folders"], serde_json::json!([]));
+            let detail =
+                super::sandbox_detail_to_json(&sandbox, &GetSandboxConfigResponse::default())
+                    .unwrap();
+            assert_eq!(detail["connected_folders"], serde_json::json!([]));
+        }
     }
 
     #[test]
