@@ -2684,9 +2684,12 @@ impl DockerComputeDriver {
         connected_folders::validate_folder_name(&folder.name).map_err(Status::invalid_argument)?;
         let host_path = connected_folders::normalize_host_path(&folder.host_path)
             .map_err(Status::invalid_argument)?;
-        runtime.policy.check(&host_path).map_err(|error| {
-            Status::permission_denied(format!("connected folder refused: {error}"))
-        })?;
+        let daemon_source = connected_folders::checked_daemon_source(
+            &runtime.policy,
+            runtime.host_kind,
+            &host_path,
+        )
+        .map_err(|error| Status::permission_denied(format!("connected folder refused: {error}")))?;
         require_sandbox_identifier(sandbox_id, sandbox_name)?;
         let Some(container) = self
             .find_managed_container_summary(sandbox_id, sandbox_name)
@@ -2741,9 +2744,10 @@ impl DockerComputeDriver {
             &connected_folders::HelperOp::Attach {
                 sandbox_id: resolved_sandbox_id.clone(),
                 name: folder.name.clone(),
-                daemon_source: runtime.host_kind.daemon_path(&host_path),
+                daemon_source,
                 container_pid,
                 container_target,
+                virtiofs: runtime.host_kind.uses_virtiofs(),
             },
         )
         .await?;
@@ -7060,6 +7064,24 @@ async fn init_connected_folders(
             return None;
         }
     };
+    // On Docker Desktop every allowed root must lie in a virtiofs share;
+    // the helper's self-test checks that the share is mounted.
+    let virtiofs_sources = if host_kind.uses_virtiofs() {
+        match policy
+            .roots()
+            .iter()
+            .map(|root| host_kind.daemon_path(root))
+            .collect::<Result<Vec<_>, _>>()
+        {
+            Ok(sources) => sources,
+            Err(error) => {
+                warn!(%error, "connected folders disabled: invalid allowed root");
+                return None;
+            }
+        }
+    } else {
+        Vec::new()
+    };
     let helper_image = config.helper_image().to_string();
     if let Err(error) =
         ensure_runtime_image(docker, &helper_image, "connected folders helper").await
@@ -7097,7 +7119,10 @@ async fn init_connected_folders(
         docker,
         &helper_image,
         labels,
-        &connected_folders::HelperOp::Init { keep },
+        &connected_folders::HelperOp::Init {
+            keep,
+            virtiofs_sources,
+        },
     )
     .await
     {
