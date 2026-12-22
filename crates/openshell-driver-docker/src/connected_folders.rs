@@ -460,6 +460,12 @@ mount_matches() {
   case "$m_fs" in virtiofs*) ;; *) return 1 ;; esac
   [ "$m_dev" = "$share_dev" ] && [ "$m_root" = "$want_root" ]
 }
+
+# Print $1 escaped the way mountinfo escapes paths (space, backslash; host
+# paths carry no control characters).
+mountinfo_escape() {
+  printf '%s' "$1" | sed -e 's/\\/\\134/g' -e 's/ /\\040/g'
+}
 # END share functions
 
 ensure_root() {
@@ -534,7 +540,7 @@ case "$op" in
       fi
       want_root=${src#"$share"}
       [ -n "$want_root" ] || want_root=/
-      want_root=$(printf '%s' "$want_root" | sed -e 's/\\/\\134/g' -e 's/ /\\040/g')
+      want_root=$(mountinfo_escape "$want_root")
     fi
     if [ ! -d "$src" ]; then
       unmount_dir "$dst"
@@ -1103,6 +1109,13 @@ mod tests {
             )
             .0
         );
+    }
+
+    #[test]
+    fn helper_escapes_roots_like_mountinfo() {
+        let (ok, out) = run_share_functions("", r"mountinfo_escape '/dev/My Docs/a\b'");
+        assert!(ok);
+        assert_eq!(out, r"/dev/My\040Docs/a\134b");
     }
 
     #[test]

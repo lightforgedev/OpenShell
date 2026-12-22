@@ -427,7 +427,8 @@ async fn connected_folder_is_readable_under_sandbox_landlock() {
     let temp = tempfile::TempDir::new().unwrap();
     let mut cases = Vec::new();
     for (place, root) in [("home", home_temp.path()), ("temp", temp.path())] {
-        let host_dir = root.canonicalize().unwrap().join("docs");
+        // A space in the host path exercises the mountinfo escaping.
+        let host_dir = root.canonicalize().unwrap().join("my docs");
         std::fs::create_dir(&host_dir).unwrap();
         std::fs::write(host_dir.join("probe.txt"), "v1\n").unwrap();
         cases.push((format!("{place}-before"), false, host_dir.clone()));
