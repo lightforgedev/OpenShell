@@ -198,6 +198,12 @@ pub struct FolderPolicy {
 }
 
 impl FolderPolicy {
+    /// Allowed roots, as configured.
+    #[must_use]
+    pub fn roots(&self) -> &[String] {
+        &self.roots
+    }
+
     /// Check a normalized host path against the policy.
     ///
     /// Denied: anything outside every allowed root; an allowed root itself;
@@ -258,10 +264,25 @@ fn is_strict_descendant(path: &str, ancestor: &str) -> bool {
         && path.as_bytes()[ancestor.len()] == b'/'
 }
 
+/// Root of Docker Desktop's raw virtiofs file shares in the daemon's VM.
+///
+/// Each Docker Desktop file share (`/Users`, `/Volumes`, `/private`, `/tmp`,
+/// `/var/folders` by default) is its own `virtiofs` mount below this root,
+/// at the share's host path. `/host_mnt` is a `fakeowner` layer over the same
+/// shares; Landlock denies every open through `fakeowner`, so connected
+/// folders bind from the raw share instead.
+pub const DESKTOP_VIRTIOFS_ROOT: &str = "/run/host_virtiofs";
+
+/// macOS top-level symlinks: `/tmp`, `/var` and `/etc` point into
+/// `/private`. Docker Desktop shares some of them separately, so an aliased
+/// path would reach the same folder through a share the policy never checked.
+const MACOS_ROOT_ALIASES: &[&str] = &["/tmp", "/var", "/etc"];
+
 /// How host paths map into the Docker daemon's mount namespace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DockerHostKind {
-    /// Docker Desktop shares host paths under `/host_mnt`.
+    /// Docker Desktop shares host paths as virtiofs mounts under
+    /// [`DESKTOP_VIRTIOFS_ROOT`].
     DockerDesktop,
     /// Native Linux daemon: host paths are used as-is.
     Native,
@@ -281,14 +302,49 @@ impl DockerHostKind {
         }
     }
 
-    /// Path of `host_path` inside the daemon's mount namespace.
-    #[must_use]
-    pub fn daemon_path(self, host_path: &str) -> String {
+    /// Path of a normalized `host_path` inside the daemon's mount namespace.
+    ///
+    /// On Docker Desktop the path must be the canonical macOS path (what
+    /// `realpath` returns on the Mac): a path under `/tmp`, `/var` or `/etc`
+    /// is refused, because those are symlinks into `/private` and the
+    /// policy must see the same path that is mounted.
+    pub fn daemon_path(self, host_path: &str) -> Result<String, String> {
         match self {
-            Self::DockerDesktop => format!("/host_mnt{host_path}"),
-            Self::Native => host_path.to_string(),
+            Self::DockerDesktop => {
+                let lower = host_path.to_ascii_lowercase();
+                if let Some(alias) = MACOS_ROOT_ALIASES
+                    .iter()
+                    .find(|alias| lower == **alias || is_strict_descendant(&lower, alias))
+                {
+                    return Err(format!(
+                        "host path must be the canonical macOS path ({alias} is a symlink into /private{alias})"
+                    ));
+                }
+                Ok(format!("{DESKTOP_VIRTIOFS_ROOT}{host_path}"))
+            }
+            Self::Native => Ok(host_path.to_string()),
         }
     }
+
+    /// `true` when the helper must find, bind from and verify a virtiofs share.
+    #[must_use]
+    pub fn uses_virtiofs(self) -> bool {
+        self == Self::DockerDesktop
+    }
+}
+
+/// Check `host_path` against the policy and map it into the daemon's mount
+/// namespace. The policy checks exactly the path that is mapped; aliases
+/// that would make them differ are refused first.
+pub fn checked_daemon_source(
+    policy: &FolderPolicy,
+    host_kind: DockerHostKind,
+    host_path: &str,
+) -> Result<String, String> {
+    let host_path = normalize_host_path(host_path)?;
+    let source = host_kind.daemon_path(&host_path)?;
+    policy.check(&host_path)?;
+    Ok(source)
 }
 
 /// Validate a sandbox ID before using it as a path segment.
@@ -370,6 +426,41 @@ exec nsenter -t "$pid" -m -- /bin/sh -c "$inner" openshell-connected-folders "$@
 const INNER_SCRIPT: &str = r#"set -eu
 ROOT=/var/lib/openshell-connected
 STAGE=$ROOT/.stage
+VFS=/run/host_virtiofs
+
+# BEGIN share functions
+# Find the virtiofs share holding $1 in mountinfo file $2: the longest
+# virtiofs mount point under $VFS, mounted at its file system root, that is
+# $1 or an ancestor of it. Matched by mount point, not first segment
+# (var/folders is two deep). Sets share and share_dev.
+find_share() {
+  share=; share_dev=
+  while read -r _ _ dev root mp rest; do
+    fs=${rest#* - }; fs=${fs%% *}
+    case "$fs" in virtiofs*) ;; *) continue ;; esac
+    [ "$root" = / ] || continue
+    case "$mp" in "$VFS"/*) ;; *) continue ;; esac
+    case "$1" in
+      "$mp"|"$mp"/*)
+        if [ ${#mp} -gt ${#share} ]; then share=$mp; share_dev=$dev; fi ;;
+    esac
+  done < "$2"
+  [ -n "$share" ]
+}
+
+# True when the top mount at $2 in mountinfo file $1 is a virtiofs mount of
+# $share_dev whose root is $want_root.
+mount_matches() {
+  m_dev=; m_root=; m_fs=
+  while read -r _ _ dev root mp rest; do
+    [ "$mp" = "$2" ] || continue
+    fs=${rest#* - }
+    m_dev=$dev; m_root=$root; m_fs=${fs%% *}
+  done < "$1"
+  case "$m_fs" in virtiofs*) ;; *) return 1 ;; esac
+  [ "$m_dev" = "$share_dev" ] && [ "$m_root" = "$want_root" ]
+}
+# END share functions
 
 ensure_root() {
   mkdir -p "$ROOT" "$STAGE"
@@ -403,6 +494,16 @@ op=$1
 shift
 case "$op" in
   init)
+    n=$1
+    shift
+    while [ "$n" -gt 0 ]; do
+      if ! find_share "$1" /proc/self/mountinfo; then
+        echo "Docker Desktop virtiofs file share not found under $VFS" >&2
+        exit 16
+      fi
+      shift
+      n=$((n - 1))
+    done
     ensure_root
     for dir in "$STAGE"/*; do
       [ -d "$dir" ] || continue
@@ -423,8 +524,18 @@ case "$op" in
     ensure_share "$1"
     ;;
   attach)
-    id=$1; name=$2; src=$3; pid=$4; target=$5
+    id=$1; name=$2; src=$3; pid=$4; target=$5; kind=$6
     dst=$ROOT/$id/$name
+    if [ "$kind" = virtiofs ]; then
+      if ! find_share "$src" /proc/self/mountinfo; then
+        unmount_dir "$dst"
+        echo "Docker Desktop virtiofs file share not found for the host folder" >&2
+        exit 16
+      fi
+      want_root=${src#"$share"}
+      [ -n "$want_root" ] || want_root=/
+      want_root=$(printf '%s' "$want_root" | sed -e 's/\\/\\134/g' -e 's/ /\\040/g')
+    fi
     if [ ! -d "$src" ]; then
       unmount_dir "$dst"
       echo "host folder is not a directory visible to the Docker daemon" >&2
@@ -438,6 +549,11 @@ case "$op" in
     fi
     ensure_root
     ensure_share "$id"
+    # A mount left by an earlier source layout (/host_mnt) is replaced.
+    if [ "$kind" = virtiofs ] && mountpoint -q "$dst" \
+      && ! mount_matches /proc/self/mountinfo "$dst"; then
+      umount -l "$dst"
+    fi
     if ! mountpoint -q "$dst"; then
       stage=$STAGE/$id.$name
       unmount_dir "$stage"
@@ -458,11 +574,22 @@ case "$op" in
       fi
       rmdir "$stage" 2>/dev/null || true
     fi
+    if [ "$kind" = virtiofs ] && ! mount_matches /proc/self/mountinfo "$dst"; then
+      unmount_dir "$dst"
+      echo "connected folder mount did not match the expected virtiofs share" >&2
+      exit 17
+    fi
     if [ "$pid" != 0 ]; then
       if ! grep -q " $target/$name ro[, ]" "/proc/$pid/mountinfo"; then
         unmount_dir "$dst"
         echo "connected folder did not propagate read-only into the sandbox" >&2
         exit 13
+      fi
+      if [ "$kind" = virtiofs ] \
+        && ! mount_matches "/proc/$pid/mountinfo" "$target/$name"; then
+        unmount_dir "$dst"
+        echo "connected folder mount in the sandbox did not match the expected virtiofs share" >&2
+        exit 17
       fi
     fi
     ;;
@@ -482,18 +609,26 @@ esac
 /// One helper invocation. Values are validated before construction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HelperOp {
-    /// Create the root and stage, clear stale stages, and remove share
-    /// directories whose sandbox is not in `keep`.
-    Init { keep: Vec<String> },
+    /// Require a virtiofs share for each of `virtiofs_sources` (Docker
+    /// Desktop only; empty on native Linux), create the root and stage, clear
+    /// stale stages, and remove share directories whose sandbox is not in
+    /// `keep`.
+    Init {
+        keep: Vec<String>,
+        virtiofs_sources: Vec<String>,
+    },
     /// Create a sandbox's share directory and make it `rshared`.
     Ensure { sandbox_id: String },
     /// Attach one folder. `container_pid` 0 skips the in-sandbox check.
+    /// With `virtiofs`, the source must lie in a virtiofs share and the
+    /// mount is verified against that share after binding.
     Attach {
         sandbox_id: String,
         name: String,
         daemon_source: String,
         container_pid: i64,
         container_target: String,
+        virtiofs: bool,
     },
     /// Detach one folder.
     Detach { sandbox_id: String, name: String },
@@ -513,8 +648,13 @@ impl HelperOp {
             INNER_SCRIPT.to_string(),
         ];
         match self {
-            Self::Init { keep } => {
+            Self::Init {
+                keep,
+                virtiofs_sources,
+            } => {
                 command.push("init".into());
+                command.push(virtiofs_sources.len().to_string());
+                command.extend(virtiofs_sources.iter().cloned());
                 command.extend(keep.iter().cloned());
             }
             Self::Ensure { sandbox_id } => {
@@ -526,6 +666,7 @@ impl HelperOp {
                 daemon_source,
                 container_pid,
                 container_target,
+                virtiofs,
             } => command.extend([
                 "attach".into(),
                 sandbox_id.clone(),
@@ -533,6 +674,7 @@ impl HelperOp {
                 daemon_source.clone(),
                 container_pid.to_string(),
                 container_target.clone(),
+                if *virtiofs { "virtiofs" } else { "native" }.into(),
             ]),
             Self::Detach { sandbox_id, name } => {
                 command.extend(["detach".into(), sandbox_id.clone(), name.clone()]);
@@ -578,6 +720,12 @@ pub fn helper_exit_status(code: i64, log_tail: &str) -> Status {
         ),
         13 => Status::failed_precondition(
             "recreate_required: sandbox was created without a working connected folder share",
+        ),
+        16 => Status::failed_precondition(
+            "connected folders: no Docker Desktop virtiofs file share holds this host path (check Docker Desktop file sharing)",
+        ),
+        17 => Status::failed_precondition(
+            "connected folder refused: the mounted source did not match the expected Docker Desktop file share",
         ),
         20 => Status::unavailable("connected folders: Docker daemon process not found"),
         _ => Status::internal(format!(
@@ -787,12 +935,208 @@ mod tests {
         );
         assert_eq!(
             DockerHostKind::DockerDesktop.daemon_path("/Users/dev/code"),
-            "/host_mnt/Users/dev/code"
+            Ok("/run/host_virtiofs/Users/dev/code".to_string())
+        );
+        assert_eq!(
+            DockerHostKind::DockerDesktop.daemon_path("/private/var/folders/ab/T/x"),
+            Ok("/run/host_virtiofs/private/var/folders/ab/T/x".to_string())
+        );
+        assert_eq!(
+            DockerHostKind::DockerDesktop.daemon_path("/Volumes/ext/code"),
+            Ok("/run/host_virtiofs/Volumes/ext/code".to_string())
+        );
+        // macOS aliases into /private are refused, never mapped.
+        for alias in [
+            "/tmp",
+            "/tmp/x",
+            "/TMP/x",
+            "/var/folders/ab/T/x",
+            "/Var/folders/x",
+            "/etc/ssh",
+        ] {
+            assert!(
+                DockerHostKind::DockerDesktop.daemon_path(alias).is_err(),
+                "{alias}"
+            );
+        }
+        assert_eq!(
+            DockerHostKind::DockerDesktop.daemon_path("/tmpfoo/x"),
+            Ok("/run/host_virtiofs/tmpfoo/x".to_string()),
+            "a sibling of an alias is not an alias"
         );
         assert_eq!(
             DockerHostKind::Native.daemon_path("/home/dev/code"),
-            "/home/dev/code"
+            Ok("/home/dev/code".to_string())
         );
+        assert_eq!(
+            DockerHostKind::Native.daemon_path("/tmp/x"),
+            Ok("/tmp/x".to_string()),
+            "native Linux paths are unchanged"
+        );
+        assert!(DockerHostKind::DockerDesktop.uses_virtiofs());
+        assert!(!DockerHostKind::Native.uses_virtiofs());
+    }
+
+    #[test]
+    fn denylisted_path_through_alias_is_refused() {
+        let aliased = ConnectedFoldersConfig {
+            allowed_roots: vec![PathBuf::from("/private/tmp"), PathBuf::from("/tmp")],
+            denied_paths: vec![PathBuf::from("/private/tmp/secret")],
+            helper_image: None,
+        }
+        .policy()
+        .unwrap();
+        let desktop = DockerHostKind::DockerDesktop;
+        assert!(checked_daemon_source(&aliased, desktop, "/private/tmp/secret").is_err());
+        assert!(checked_daemon_source(&aliased, desktop, "/private/tmp/secret/a").is_err());
+        // The same folder through the /tmp alias: the lexical policy would
+        // allow it (no /tmp/secret denial), so the alias must be refused.
+        assert!(aliased.check("/tmp/secret").is_ok());
+        let error = checked_daemon_source(&aliased, desktop, "/tmp/secret").unwrap_err();
+        assert!(error.contains("canonical macOS path"), "{error}");
+        assert_eq!(
+            checked_daemon_source(&aliased, desktop, "/private/tmp/ok"),
+            Ok("/run/host_virtiofs/private/tmp/ok".to_string())
+        );
+        // Policy refusals still apply to canonical paths.
+        assert!(checked_daemon_source(&policy(), desktop, "/Users/dev/.ssh").is_err());
+        assert_eq!(
+            checked_daemon_source(&policy(), desktop, "/Users/dev/code"),
+            Ok("/run/host_virtiofs/Users/dev/code".to_string())
+        );
+        assert!(checked_daemon_source(&policy(), desktop, "/Users/dev/code/").is_err());
+    }
+
+    /// Run the helper's share functions under `sh` against a fake mountinfo.
+    fn run_share_functions(mountinfo: &str, script: &str) -> (bool, String) {
+        let start = INNER_SCRIPT.find("# BEGIN share functions").unwrap();
+        let end = INNER_SCRIPT.find("# END share functions").unwrap();
+        let functions = &INNER_SCRIPT[start..end];
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("mountinfo");
+        std::fs::write(&file, mountinfo).unwrap();
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!(
+                "set -eu\nVFS=/run/host_virtiofs\n{functions}\n{script}"
+            ))
+            .arg("sh")
+            .arg(&file)
+            .output()
+            .unwrap();
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stdout).trim().to_string(),
+        )
+    }
+
+    /// Docker Desktop 4.67 VM mountinfo shape (trimmed): one virtiofs device
+    /// per share, a fakeowner `host_mark` and `host_mnt` layer over each.
+    const DESKTOP_MOUNTINFO: &str = "\
+51 32 0:43 / /run/host_virtiofs/Users rw,nosuid,nodev,relatime shared:20 - virtiofs.virtiofs0 virtiofs0 rw
+52 32 0:44 / /run/host_mark/Users rw,nosuid,nodev,relatime shared:21 - fakeowner /run/host_virtiofs/Users rw,mark,fakeowner
+53 34 0:45 / /host_mnt/Users rw,nosuid,nodev,relatime shared:22 - fakeowner /run/host_mark/Users rw,fakeowner
+54 32 0:46 / /run/host_virtiofs/Volumes rw,nosuid,nodev,relatime shared:23 - virtiofs.virtiofs1 virtiofs1 rw
+57 32 0:49 / /run/host_virtiofs/private rw,nosuid,nodev,relatime shared:26 - virtiofs.virtiofs2 virtiofs2 rw
+60 32 0:52 / /run/host_virtiofs/tmp rw,nosuid,nodev,relatime shared:29 - virtiofs.virtiofs3 virtiofs3 rw
+63 32 0:55 / /run/host_virtiofs/var/folders rw,nosuid,nodev,relatime shared:32 - virtiofs.virtiofs4 virtiofs4 rw
+70 32 254:1 /fake /run/host_virtiofs/Users/dev/notashare rw,relatime - ext4 /dev/vda1 rw
+71 32 0:43 /dev /run/host_virtiofs/Users/dev/rebind rw,relatime - virtiofs.virtiofs0 virtiofs0 rw
+200 199 0:43 /dev/my\\040docs /var/lib/openshell-connected/s1/docs ro,nosuid,nodev,relatime master:40 - virtiofs.virtiofs0 virtiofs0 rw
+201 199 0:45 /dev/code /var/lib/openshell-connected/s1/old ro,nosuid,nodev,relatime master:41 - fakeowner /run/host_mark/Users rw,fakeowner
+202 199 0:43 /dev/code /var/lib/openshell-connected/s1/stacked ro,relatime master:42 - virtiofs.virtiofs0 virtiofs0 rw
+203 199 254:1 /x /var/lib/openshell-connected/s1/stacked ro,relatime master:43 - ext4 /dev/vda1 rw
+";
+
+    #[test]
+    fn helper_finds_share_by_mount_point() {
+        let find = |path: &str| {
+            run_share_functions(
+                DESKTOP_MOUNTINFO,
+                &format!("find_share '{path}' \"$1\" && echo \"$share $share_dev\""),
+            )
+        };
+        assert_eq!(
+            find("/run/host_virtiofs/Users/dev/code"),
+            (true, "/run/host_virtiofs/Users 0:43".into())
+        );
+        assert_eq!(
+            find("/run/host_virtiofs/Volumes/ext/code"),
+            (true, "/run/host_virtiofs/Volumes 0:46".into())
+        );
+        assert_eq!(
+            find("/run/host_virtiofs/private/var/folders/ab/T/x"),
+            (true, "/run/host_virtiofs/private 0:49".into())
+        );
+        // var/folders is two levels deep: matched by its mount point.
+        assert_eq!(
+            find("/run/host_virtiofs/var/folders/ab/T/x"),
+            (true, "/run/host_virtiofs/var/folders 0:55".into())
+        );
+        // Not a share: /var itself, a sibling prefix, an unshared top, or
+        // anything only reachable through fakeowner or a non-virtiofs mount.
+        for path in [
+            "/run/host_virtiofs/var/other",
+            "/run/host_virtiofs/Usersx/dev",
+            "/run/host_virtiofs/Applications/X.app",
+            "/run/host_virtiofs",
+            "/host_mnt/Users/dev/code",
+            "/run/host_mark/Users/dev/code",
+        ] {
+            assert!(!find(path).0, "{path}");
+        }
+        // A non-virtiofs mount or a sub-bind inside a share never becomes
+        // the share: the longest root-of-filesystem virtiofs mount wins.
+        assert_eq!(
+            find("/run/host_virtiofs/Users/dev/notashare/x"),
+            (true, "/run/host_virtiofs/Users 0:43".into())
+        );
+        assert_eq!(
+            find("/run/host_virtiofs/Users/dev/rebind/x"),
+            (true, "/run/host_virtiofs/Users 0:43".into())
+        );
+        // No share layout at all fails closed.
+        assert!(
+            !run_share_functions(
+                "1 0 254:1 / / rw - ext4 /dev/vda1 rw\n",
+                "find_share /run/host_virtiofs/Users/dev \"$1\""
+            )
+            .0
+        );
+    }
+
+    #[test]
+    fn helper_verifies_mount_source_and_root() {
+        let check = |mount_point: &str, want_root: &str| {
+            run_share_functions(
+                DESKTOP_MOUNTINFO,
+                &format!(
+                    "share_dev=0:43; want_root='{want_root}'; mount_matches \"$1\" '{mount_point}'"
+                ),
+            )
+            .0
+        };
+        let docs = "/var/lib/openshell-connected/s1/docs";
+        assert!(check(docs, "/dev/my\\040docs"));
+        assert!(!check(docs, "/dev/other"), "wrong subpath");
+        assert!(!check(docs, "/"), "share root");
+        assert!(
+            !check("/var/lib/openshell-connected/s1/old", "/dev/code"),
+            "fakeowner source"
+        );
+        assert!(
+            !check("/var/lib/openshell-connected/s1/stacked", "/dev/code"),
+            "the top mount of a stack is checked"
+        );
+        assert!(
+            !check("/var/lib/openshell-connected/s1/missing", "/dev/code"),
+            "no mount"
+        );
+        let (ok, _) = run_share_functions(
+            DESKTOP_MOUNTINFO,
+            "share_dev=0:46; want_root=/dev/my\\\\040docs; mount_matches \"$1\" /var/lib/openshell-connected/s1/docs",
+        );
+        assert!(!ok, "wrong device");
     }
 
     #[test]
@@ -833,6 +1177,7 @@ mod tests {
             daemon_source: "/host_mnt/Users/dev/my docs; rm -rf /".into(),
             container_pid: 42,
             container_target: "/sandbox/connected".into(),
+            virtiofs: true,
         };
         let command = op.command();
         assert_eq!(&command[..2], &["/bin/sh", "-c"]);
@@ -846,9 +1191,25 @@ mod tests {
                 "docs",
                 "/host_mnt/Users/dev/my docs; rm -rf /",
                 "42",
-                "/sandbox/connected"
+                "/sandbox/connected",
+                "virtiofs"
             ]
         );
+        let init = HelperOp::Init {
+            keep: vec!["a".into(), "b".into()],
+            virtiofs_sources: vec!["/run/host_virtiofs/Users/dev".into()],
+        }
+        .command();
+        assert_eq!(
+            &init[5..],
+            &["init", "1", "/run/host_virtiofs/Users/dev", "a", "b"]
+        );
+        let init = HelperOp::Init {
+            keep: vec!["a".into()],
+            virtiofs_sources: Vec::new(),
+        }
+        .command();
+        assert_eq!(&init[5..], &["init", "0", "a"]);
         // Neither script interpolates input into another shell string.
         assert!(!OUTER_SCRIPT.contains("eval"));
         assert!(!INNER_SCRIPT.contains("eval"));
@@ -866,6 +1227,19 @@ mod tests {
                 .starts_with("recreate_required")
         );
         assert_eq!(helper_exit_status(20, "").code(), tonic::Code::Unavailable);
+        let status = helper_exit_status(16, "");
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            status.message().contains("virtiofs file share"),
+            "{status:?}"
+        );
+        let status = helper_exit_status(17, "");
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert!(status.message().contains("did not match"), "{status:?}");
+        assert!(
+            !helper_exit_status(11, "").message().contains("virtiofs"),
+            "exit 11 is only a missing folder"
+        );
         assert_eq!(helper_exit_status(1, "boom").code(), tonic::Code::Internal);
     }
 }
