@@ -183,8 +183,19 @@ Policy, enforced by the driver at attach and on every replay:
   under a root, configured `denied_paths`, and any ancestor of a denied path
   (case-insensitive);
 - inside the daemon, `realpath` of the source must equal the requested path,
-  so symlinked paths are refused. On Docker Desktop the daemon path is
-  `/host_mnt/<path>`, so only Docker Desktop shared paths work.
+  so symlinked paths are refused.
+
+On Docker Desktop the daemon path is `/run/host_virtiofs/<path>`, the raw
+virtiofs file share, not the `/host_mnt` `fakeowner` layer: Landlock denies
+every open through `fakeowner`, so a sandboxed agent could not list or read a
+folder bound from it. Only Docker Desktop shared paths work, and they must be
+canonical macOS paths (`/private/tmp/...`, not `/tmp/...`; `/tmp`, `/var` and
+`/etc` are refused). The helper requires a virtiofs share for every allowed
+root at startup and for the folder at attach (otherwise `failed_precondition`,
+with no fallback to `/host_mnt`), and after binding checks the mount's device,
+root and file system type in the daemon's and the sandbox's mountinfo. A
+mismatch unmounts the folder and fails the attach. Native Linux daemons bind
+host paths as they are.
 
 The gateway persists folders in `SandboxSpec.connected_folders` and passes them
 to the driver on every start, which re-attaches them after the container
