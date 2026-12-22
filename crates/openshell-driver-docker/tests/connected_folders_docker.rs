@@ -417,13 +417,25 @@ async fn connected_folder_is_readable_under_sandbox_landlock() {
     );
 
     let suffix: u32 = rand::random();
+    // One folder under the home directory (the /Users share, as in
+    // production) and one under the temp directory (another share).
+    let home = std::env::var("HOME").expect("HOME");
+    let home_temp = tempfile::Builder::new()
+        .prefix("openshell-cf-it-")
+        .tempdir_in(&home)
+        .unwrap();
     let temp = tempfile::TempDir::new().unwrap();
-    let host_dir = temp.path().canonicalize().unwrap().join("docs");
-    std::fs::create_dir(&host_dir).unwrap();
-    std::fs::write(host_dir.join("probe.txt"), "v1\n").unwrap();
-    let host_path = host_dir.to_str().unwrap().to_string();
+    let mut cases = Vec::new();
+    for (place, root) in [("home", home_temp.path()), ("temp", temp.path())] {
+        let host_dir = root.canonicalize().unwrap().join("docs");
+        std::fs::create_dir(&host_dir).unwrap();
+        std::fs::write(host_dir.join("probe.txt"), "v1\n").unwrap();
+        cases.push((format!("{place}-before"), false, host_dir.clone()));
+        cases.push((format!("{place}-after"), true, host_dir));
+    }
 
-    for (case, attach_after_start) in [("before", false), ("after", true)] {
+    for (case, attach_after_start, host_dir) in cases {
+        let host_path = host_dir.to_str().unwrap().to_string();
         let sandbox_id = format!("cf-it-ll-{case}-{suffix:08x}");
         let container = format!("openshell-cf-it-ll-{case}-{suffix:08x}");
         let _cleanup = Cleanup {
@@ -479,6 +491,7 @@ async fn connected_folder_is_readable_under_sandbox_landlock() {
             assert!(ok, "{out}");
         }
         let logs = probe_output(&container);
+        eprintln!("attach {case} start:\n{logs}");
         assert_landlocked_read_only(&logs);
         assert!(!host_dir.join("new-from-sandbox").exists(), "{case}");
     }
