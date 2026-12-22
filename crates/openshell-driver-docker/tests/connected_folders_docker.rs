@@ -531,3 +531,127 @@ async fn connected_folder_is_readable_under_sandbox_landlock() {
     // Init is not run here: it removes the shares of every sandbox it is not
     // told to keep, including live ones on this daemon.
 }
+
+/// A symlink as the folder itself, or as any component of its path, is
+/// refused at attach and at replay (stop, ensure, start, attach).
+///
+/// Not covered: a folder swapped for a symlink on the Mac after the VM looked
+/// it up. Docker Desktop's virtiofs caches entries (`entry_timeout=3600`),
+/// so `realpath` in the VM can miss the swap; the same holds for `/host_mnt`
+/// on 394b93d7. Tracked separately.
+#[tokio::test]
+#[ignore = "requires a local Docker daemon with privileged containers"]
+async fn connected_folder_symlinks_are_refused_at_attach_and_replay() {
+    let docker = docker();
+    let info = docker.info().await.expect("docker info");
+    let host_kind =
+        DockerHostKind::detect(info.operating_system.as_deref(), info.os_type.as_deref())
+            .expect("supported Docker platform");
+
+    let suffix: u32 = rand::random();
+    let sandbox_id = format!("cf-it-link-{suffix:08x}");
+    let container = format!("openshell-cf-it-link-{suffix:08x}");
+    let _cleanup = Cleanup {
+        container: container.clone(),
+        sandbox_id: sandbox_id.clone(),
+    };
+
+    let temp = tempfile::TempDir::new().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let real = root.join("real");
+    std::fs::create_dir_all(real.join("docs")).unwrap();
+    std::fs::write(real.join("docs/probe.txt"), "v1\n").unwrap();
+    // The folder itself is a symlink.
+    let link_folder = root.join("link-folder");
+    std::os::unix::fs::symlink(real.join("docs"), &link_folder).unwrap();
+    // A parent component is a symlink.
+    let link_parent = root.join("link-parent");
+    std::os::unix::fs::symlink(&real, &link_parent).unwrap();
+    let via_parent = link_parent.join("docs");
+
+    run_helper(
+        &docker,
+        DEFAULT_HELPER_IMAGE,
+        labels(),
+        &HelperOp::Ensure {
+            sandbox_id: sandbox_id.clone(),
+        },
+    )
+    .await
+    .expect("ensure share");
+    let mount = format!(
+        "type=bind,source={},target=/sandbox/connected,readonly,bind-propagation=rslave",
+        share_dir(&sandbox_id)
+    );
+    let (ok, out) = docker_cli(&[
+        "run",
+        "-d",
+        "--name",
+        &container,
+        "--network",
+        "none",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "--user",
+        "1000:1000",
+        "--mount",
+        &mount,
+        "alpine:3.22",
+        "sleep",
+        "600",
+    ]);
+    assert!(ok, "create target: {out}");
+
+    let links = [
+        ("link-folder", link_folder.to_str().unwrap().to_string()),
+        ("link-parent", via_parent.to_str().unwrap().to_string()),
+    ];
+    let assert_refused = |error: tonic::Status, what: &str| {
+        assert_eq!(
+            error.code(),
+            tonic::Code::FailedPrecondition,
+            "{what}: {error:?}"
+        );
+        assert!(error.message().contains("canonical"), "{what}: {error:?}");
+    };
+
+    // Attach while running.
+    for (name, path) in &links {
+        let error = attach(&docker, host_kind, &sandbox_id, name, path, &container)
+            .await
+            .expect_err("symlink must be refused at attach");
+        assert_refused(error, name);
+        let (present, _) = sh(&container, &format!("test -e /sandbox/connected/{name}"));
+        assert!(!present, "{name} must not appear");
+    }
+
+    // Replay after a restart.
+    let (ok, out) = docker_cli(&["stop", "-t", "1", &container]);
+    assert!(ok, "{out}");
+    run_helper(
+        &docker,
+        DEFAULT_HELPER_IMAGE,
+        labels(),
+        &HelperOp::Ensure {
+            sandbox_id: sandbox_id.clone(),
+        },
+    )
+    .await
+    .expect("ensure before start");
+    let (ok, out) = docker_cli(&["start", &container]);
+    assert!(ok, "{out}");
+    for (name, path) in &links {
+        let error = attach(&docker, host_kind, &sandbox_id, name, path, &container)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{name}: symlink must be refused at replay"));
+        assert_refused(error, name);
+        let (present, _) = sh(
+            &container,
+            &format!("test -e /sandbox/connected/{name}/probe.txt"),
+        );
+        assert!(!present, "{name} must not be mounted after replay refusal");
+    }
+}

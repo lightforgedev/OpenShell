@@ -900,6 +900,51 @@ mod tests {
         }
     }
 
+    /// Owner-only Mac modes do not protect anything from the agent, so the
+    /// policy is the only bound on secrets: with `$HOME` as the root, `$HOME`
+    /// itself, every secret location, its children and every directory
+    /// containing one are refused, with no configured `denied_paths`.
+    #[test]
+    fn policy_refuses_home_and_secret_locations() {
+        let policy = ConnectedFoldersConfig {
+            allowed_roots: vec![PathBuf::from("/Users/dev")],
+            denied_paths: Vec::new(),
+            helper_image: None,
+        }
+        .policy()
+        .unwrap();
+        let desktop = DockerHostKind::DockerDesktop;
+        for refused in [
+            "/Users/dev",
+            "/Users",
+            "/",
+            "/Users/dev/.ssh",
+            "/Users/dev/.ssh/keys",
+            "/Users/dev/.aws",
+            "/Users/dev/.aws/sso",
+            "/Users/dev/.gnupg",
+            "/Users/dev/.gnupg/private-keys-v1.d",
+            "/Users/dev/Library",
+            "/Users/dev/Library/Keychains",
+            "/Users/dev/Library/Keychains/x",
+            "/Users/dev/.config",
+            "/Users/dev/.config/gh",
+            "/Users/dev/.config/gh/hosts",
+            "/Users/dev/.netrc",
+            "/Users/dev/.SSH",
+            "/Users/dev/library/keychains",
+        ] {
+            assert!(policy.check(refused).is_err(), "{refused}");
+            assert!(
+                checked_daemon_source(&policy, desktop, refused).is_err(),
+                "{refused}"
+            );
+        }
+        // Ordinary folders beside them stay attachable.
+        assert!(policy.check("/Users/dev/code").is_ok());
+        assert!(policy.check("/Users/dev/code/.netrc-docs").is_ok());
+    }
+
     #[test]
     fn config_requires_roots_and_pinned_helper() {
         let mut config = ConnectedFoldersConfig::default();
