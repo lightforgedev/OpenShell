@@ -1383,10 +1383,13 @@ pub(crate) async fn run_server(
     {
         Ok(0) => {}
         Ok(released) => info!(
+            openshell_lifecycle = true,
             code = "CK_supervisor_owner_released_at_startup",
-            released, "Released supervisor session owners of the previous gateway process"
+            released,
+            "Released supervisor session owners of the previous gateway process"
         ),
         Err(error) => warn!(
+            openshell_lifecycle = true,
             code = "CK_supervisor_owner_release_failed",
             %error,
             "Failed to release supervisor session owners of the previous gateway process"
@@ -1587,6 +1590,7 @@ pub(crate) async fn run_server(
     let disposition = shutdown_disposition.resolve();
     if let Some(fallback) = disposition.fallback {
         warn!(
+            openshell_lifecycle = true,
             code = "CK_gateway_shutdown_disposition_fallback",
             source = disposition.source.as_str(),
             reason = fallback.as_str(),

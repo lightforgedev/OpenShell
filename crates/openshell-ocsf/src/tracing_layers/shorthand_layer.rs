@@ -104,6 +104,7 @@ where
             event.record(&mut MessageVisitor {
                 message: &mut message,
                 fields: &mut fields,
+                include_fields: meta.fields().field("openshell_lifecycle").is_some(),
             });
             if let Ok(mut w) = self.writer.lock() {
                 let _ = write_record(
@@ -130,7 +131,8 @@ pub fn severity_rank(severity: SeverityId) -> u8 {
     }
 }
 
-/// Structured fields the non-OCSF fallback may render. These are the
+/// Structured fields the non-OCSF fallback may render when a callsite opts in
+/// with `openshell_lifecycle`. These are the
 /// supervisor-lifecycle diagnostics (codes, phases, identities, generations
 /// and a cause that call sites redact before logging). Any other field is
 /// dropped: fields are opt-in, never opt-out.
@@ -159,12 +161,13 @@ const MAX_FALLBACK_FIELD_BYTES: usize = 512;
 struct MessageVisitor<'a> {
     message: &'a mut String,
     fields: &'a mut String,
+    include_fields: bool,
 }
 
 impl MessageVisitor<'_> {
     fn push_field(&mut self, name: &str, value: &dyn std::fmt::Display) {
         use std::fmt::Write as _;
-        if !FALLBACK_FIELD_ALLOW_LIST.contains(&name) {
+        if !self.include_fields || !FALLBACK_FIELD_ALLOW_LIST.contains(&name) {
             return;
         }
         let mut rendered = value
@@ -304,6 +307,7 @@ mod tests {
     fn test_non_ocsf_fallback_includes_allow_listed_lifecycle_fields() {
         let line = render_fallback(|| {
             tracing::warn!(
+                openshell_lifecycle = true,
                 code = "CK_supervisor_attach_rejected",
                 phase = "attach",
                 sandbox_id = "sb-1",
@@ -332,6 +336,7 @@ mod tests {
         ];
         let line = render_fallback(|| {
             tracing::info!(
+                openshell_lifecycle = true,
                 command = ?command,
                 token = "tok-test-secret-value",
                 error = "upstream said password=hunter2",
@@ -360,7 +365,7 @@ mod tests {
         let injected = "first line\n2026-01-01T00:00:00Z INFO forged: line\r";
         let long = "x".repeat(4096);
         let line = render_fallback(|| {
-            tracing::warn!(cause = %injected, reason = %long, "Lifecycle failure");
+            tracing::warn!(openshell_lifecycle = true, cause = %injected, reason = %long, "Lifecycle failure");
         });
         assert_eq!(
             line.matches('\n').count(),

@@ -295,7 +295,8 @@ impl OcsfEvent {
                 // A failed dial's message carries the bounded OS/network cause.
                 // Without it, a structured destination turns the event into
                 // only `NET:FAIL <endpoint>`, which is not actionable.
-                let show_failure_message = e.base.status == Some(StatusId::Failure);
+                let show_failure_message =
+                    activity == "FAIL" && e.base.status == Some(StatusId::Failure);
                 let message_ctx = if show_correlation_message
                     || show_failure_message
                     || (detail.is_empty() && rule_ctx.is_empty() && reason_ctx.is_empty())

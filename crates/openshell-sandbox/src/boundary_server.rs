@@ -3249,6 +3249,7 @@ mod linux {
             message: &'static str,
         ) {
             tracing::warn!(
+                openshell_lifecycle = true,
                 code,
                 phase,
                 sandbox_id = %principal.session().sandbox_id.as_str(),
@@ -4172,6 +4173,7 @@ mod linux {
                     .map(|accepted| accepted.replay_mismatches(&requested));
                 if let Some(mismatches) = mismatches.as_ref().filter(|m| !m.is_empty()) {
                     tracing::warn!(
+                        openshell_lifecycle = true,
                         code = "CK_start_agent_replay_rejected",
                         phase = "start_agent",
                         sandbox_id = %requested.sandbox_id,

@@ -432,6 +432,7 @@ impl PolicyRevalidator {
                     host = %self.input.host,
                     port = self.input.port,
                     captured_generation = captured,
+                    openshell_lifecycle = true,
                     cause = ?self.invalidated.get(),
                     "Published configuration no longer authorizes established connection; closing"
                 );

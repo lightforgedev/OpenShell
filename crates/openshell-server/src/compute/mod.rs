@@ -4807,6 +4807,7 @@ impl ComputeRuntime {
             ShutdownDisposition::StopRunningSandboxes => {
                 let result = self.stop_persisted_sandboxes_on_shutdown().await;
                 info!(
+                    openshell_lifecycle = true,
                     code = "CK_gateway_shutdown_disposition",
                     mode = disposition.mode.as_str(),
                     source = disposition.source.as_str(),
@@ -4820,6 +4821,7 @@ impl ComputeRuntime {
                 match self.count_running_intent_sandboxes().await {
                     Ok(retained) => {
                         info!(
+                            openshell_lifecycle = true,
                             code = "CK_gateway_shutdown_disposition",
                             mode = disposition.mode.as_str(),
                             source = disposition.source.as_str(),
@@ -4832,6 +4834,7 @@ impl ComputeRuntime {
                     // sandbox, so a store error does not fail shutdown.
                     Err(err) => {
                         warn!(
+                            openshell_lifecycle = true,
                             code = "CK_gateway_shutdown_disposition",
                             mode = disposition.mode.as_str(),
                             source = disposition.source.as_str(),
@@ -5315,6 +5318,7 @@ impl ComputeRuntime {
                         "StartFailed"
                     };
                     warn!(
+                        openshell_lifecycle = true,
                         code = "CK_sandbox_startup_reattach_failed",
                         phase = "gateway_startup",
                         sandbox_id = %sandbox.object_id(),
