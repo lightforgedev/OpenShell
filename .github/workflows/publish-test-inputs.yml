@@ -7,7 +7,7 @@ name: Publish Test Inputs
 # source revision, so downstream repositories can reuse them after Actions
 # artifacts expire and without knowing which run produced them:
 #
-#   oras pull ghcr.io/<owner>/<repository>/test-inputs:<full-sha>
+#   oras pull ghcr.io/ai-openshell/openshell/test-inputs:<full-sha>
 #
 # The caller must have uploaded openshell-tmachine-inputs and
 # openshell-conformance-<triple> (see build-conformance.yml) in this run. Only
@@ -73,8 +73,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p bundle/conformance bundle/runtime bundle/drivers
-          [[ "${SOURCE_SHA}" =~ ^[0-9a-f]{40}$ ]]
-          ref="ghcr.io/${GITHUB_REPOSITORY,,}/test-inputs:${SOURCE_SHA}"
+          ref="ghcr.io/ai-openshell/openshell/test-inputs:${SOURCE_SHA}"
 
           # Tags are immutable by convention: a re-run, or a second workflow
           # building the same revision, keeps the first publication.

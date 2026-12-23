@@ -3,12 +3,7 @@ name: Branch E2E Checks
 # Jobs load the images this run builds from workflow artifacts instead of a
 # registry, so fork PRs run E2E with their read-only token.
 on:
-  workflow_dispatch:
-    inputs:
-      test-inputs-only:
-        description: Build and publish test inputs without running runtime suites
-        type: boolean
-        default: false
+  workflow_dispatch: {}
 
 permissions: {}
 
@@ -18,7 +13,7 @@ concurrency:
   group: >-
     ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{
     github.event.action == 'labeled' && !startsWith(github.event.label.name, 'test:e2e')
-    && format('-{0}', github.run_id) || '' }}${{ inputs['test-inputs-only'] && '-inputs' || '' }}
+    && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 
 jobs:
@@ -168,7 +163,7 @@ jobs:
   build-e2e-bundles:
     name: E2E suite bundles (x86_64-unknown-linux-musl)
     needs: [pr_metadata]
-    if: needs.pr_metadata.outputs.run_integration == 'true' && !inputs['test-inputs-only']
+    if: needs.pr_metadata.outputs.run_integration == 'true'
     permissions:
       contents: read
     runs-on: ubuntu-24.04
@@ -303,7 +298,7 @@ jobs:
   tmachine-boot-smoke:
     name: tmachine boot (${{ matrix.environment }})
     needs: [pr_metadata, build-tmachine]
-    if: needs.pr_metadata.outputs.run_integration == 'true' && !inputs['test-inputs-only']
+    if: needs.pr_metadata.outputs.run_integration == 'true'
     permissions:
       contents: read
     strategy:
@@ -395,10 +390,7 @@ jobs:
   # PR cannot write packages, so those runs keep the Actions artifacts only.
   publish-test-inputs:
     needs: [pr_metadata, prepare-integration, build-conformance, build-external-drivers]
-    if: >-
-      needs.pr_metadata.outputs.run_integration == 'true' &&
-      (github.event_name == 'workflow_dispatch' ||
-       github.event.pull_request.head.repo.full_name == github.repository)
+    if: needs.pr_metadata.outputs.run_integration == 'true' && github.event.pull_request.head.repo.fork != true
     permissions:
       actions: read
       contents: read
@@ -410,7 +402,6 @@ jobs:
   # Run driver-independent conformance tests.
   conformance-integration:
     needs: [prepare-integration, build-conformance]
-    if: ${{ !inputs['test-inputs-only'] }}
     permissions:
       actions: read
       contents: read
@@ -482,7 +473,7 @@ jobs:
   # seeded before a disruption, such as a gateway restart, must survive it.
   continuity-integration:
     needs: [pr_metadata, prepare-integration]
-    if: needs.pr_metadata.outputs.run_integration == 'true' && !inputs['test-inputs-only']
+    if: needs.pr_metadata.outputs.run_integration == 'true'
     permissions:
       actions: read
       contents: read
@@ -505,9 +496,7 @@ jobs:
       - driver-specific-integration
       - destructive-integration
       - tmachine-boot-smoke
-    if: >-
-      always() && !inputs['test-inputs-only'] &&
-      needs.pr_metadata.outputs.should_run == 'true' && needs.pr_metadata.outputs.run_core_e2e == 'true'
+    if: always() && needs.pr_metadata.outputs.should_run == 'true' && needs.pr_metadata.outputs.run_core_e2e == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
