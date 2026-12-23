@@ -1,0 +1,9 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Keep gateway TLS on over the Skaffold values, for topologies that require
+# it, such as the shared supervisor. Reach the gateway through a port-forward
+# with the chart-generated client certificate; the server certificate names
+# 127.0.0.1.
+server:
+  disableTls: false

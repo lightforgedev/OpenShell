@@ -20,8 +20,9 @@
 
 use axum::{
     Router,
-    extract::{State, WebSocketUpgrade, ws::Message},
-    response::IntoResponse,
+    extract::{Request, State, WebSocketUpgrade, ws::Message},
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
     routing::get,
 };
 use futures::{SinkExt, StreamExt};
@@ -30,6 +31,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tracing::{debug, warn};
 
 use crate::ServerState;
+use crate::auth::audit::ConnectionSource;
 
 /// Create the WebSocket tunnel router.
 pub fn router(state: Arc<ServerState>) -> Router {
@@ -42,8 +44,15 @@ pub fn router(state: Arc<ServerState>) -> Router {
 async fn ws_tunnel_handler(
     State(state): State<Arc<ServerState>>,
     ws: WebSocketUpgrade,
-) -> impl IntoResponse {
+    request: Request,
+) -> Response {
+    // The native tunnel clients omit Origin. Browsers always send it.
+    if request.headers().contains_key(header::ORIGIN) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let connection = state.gateway_connections.track();
     ws.on_upgrade(move |socket| async move {
+        let _connection = connection;
         if let Err(e) = handle_ws_tunnel(socket, state).await {
             warn!(error = %e, "WebSocket tunnel connection failed");
         }
@@ -63,7 +72,10 @@ async fn handle_ws_tunnel(
     let (tunnel_read, tunnel_write) = tokio::io::split(tunnel_stream);
 
     let service_task = tokio::spawn(async move {
-        if let Err(e) = service.serve(service_stream).await {
+        if let Err(e) = service
+            .serve(service_stream, ConnectionSource::EdgeTunnel)
+            .await
+        {
             debug!(error = %e, "WS tunnel: multiplex service error");
         }
     });

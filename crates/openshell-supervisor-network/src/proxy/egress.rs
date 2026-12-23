@@ -12,7 +12,9 @@
 //! drifting as more adapters are added.
 
 use super::destination::DestinationValidationPlan;
-use crate::opa::NetworkAction;
+use crate::policy_types::NetworkAction;
+use openshell_isolation_interface::contract::ProcessInstance;
+use openshell_ocsf::{FirewallRule, Process};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone)]
@@ -37,13 +39,15 @@ pub(super) struct EndpointDecision {
     pub(super) l7_route: Option<L7RouteSnapshot>,
     /// Destination authorization selected from the captured endpoint metadata.
     pub(super) destination: Option<DestinationValidationPlan>,
-    /// Raw endpoint configs returned with the authoritative egress decision.
-    pub(super) policy_configs: Vec<regorus::Value>,
+    /// Endpoint configs returned with the authoritative egress decision.
+    pub(super) policy_configs: Vec<crate::policy_types::EndpointConfig>,
     /// Full endpoint identities and metadata captured in the same generation.
     #[allow(dead_code, reason = "consumed when the policy DNS adapter lands")]
-    pub(super) matched_endpoints: Vec<crate::opa::MatchedEndpoint>,
+    pub(super) matched_endpoints: Vec<crate::policy_types::MatchedEndpoint>,
     /// Whether policy matched the requested hostname exactly (not by glob).
     pub(super) exact_declared_host: bool,
+    /// For a Cedar sandbox, how resolved addresses are checked.
+    pub(super) destination_policy: Option<openshell_policy_runtime_interface::DestinationPolicy>,
 }
 
 impl Default for EndpointDecision {
@@ -55,16 +59,20 @@ impl Default for EndpointDecision {
             policy_configs: Vec::new(),
             matched_endpoints: Vec::new(),
             exact_declared_host: false,
+            destination_policy: None,
         }
     }
 }
 
 impl EndpointDecision {
-    pub(super) fn from_authorization(authorization: &crate::opa::EgressAuthorization) -> Self {
+    pub(super) fn from_authorization(
+        authorization: &crate::policy_types::EgressAuthorization,
+    ) -> Self {
         Self {
             policy_configs: authorization.endpoint_configs.clone(),
             matched_endpoints: authorization.matched_endpoints.clone(),
             exact_declared_host: authorization.exact_declared_endpoint_host,
+            destination_policy: authorization.destination_policy.clone(),
             ..Self::default()
         }
     }
@@ -78,6 +86,16 @@ pub(super) enum EgressTransport {
     /// Transparent TCP adapter fed by the policy DNS registry.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     TransparentTcp,
+}
+
+impl EgressTransport {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Connect => "connect",
+            Self::ForwardHttp => "forward_http",
+            Self::TransparentTcp => "transparent_tcp",
+        }
+    }
 }
 
 /// Destination requested by an explicit proxy adapter.
@@ -146,6 +164,8 @@ pub(super) struct EgressDecision {
     pub(super) action: NetworkAction,
     /// Policy generation used for the complete authorization snapshot.
     pub(super) policy_generation: u64,
+    /// Engine that made the decision (`opa` or `cedar`), for OCSF events.
+    pub(super) engine: &'static str,
     /// Whether process identity evidence was available to policy evaluation.
     pub(super) identity: ProcessIdentityEvidence,
     /// Endpoint behavior hydrated for destination validation and relays.
@@ -154,10 +174,173 @@ pub(super) struct EgressDecision {
     pub(super) binary: Option<PathBuf>,
     /// PID owning the socket.
     pub(super) binary_pid: Option<u32>,
+    /// Owning process with its parent and start time, when the backend
+    /// reports them.
+    pub(super) process: Option<ProcessInstance>,
     /// Ancestor binary paths from process tree walk.
     pub(super) ancestors: Vec<PathBuf>,
     /// Cmdline-derived absolute paths (for script detection).
     pub(super) cmdline_paths: Vec<PathBuf>,
+}
+
+/// The engine and policy generation behind a decision, recorded on its OCSF
+/// events as `firewall_rule.type` and `firewall_rule.version`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DecisionProvenance {
+    pub(super) engine: &'static str,
+    pub(super) generation: u64,
+}
+
+impl DecisionProvenance {
+    pub(super) const fn new(engine: &'static str, generation: u64) -> Self {
+        Self { engine, generation }
+    }
+
+    /// The firewall rule naming `policy`, decided under this provenance.
+    pub(super) fn rule(self, policy: &str) -> FirewallRule {
+        FirewallRule::new(policy, self.engine).with_policy_generation(self.generation)
+    }
+}
+
+impl EgressDecision {
+    /// The engine and generation that made this decision.
+    pub(super) fn provenance(&self) -> DecisionProvenance {
+        DecisionProvenance::new(self.engine, self.policy_generation)
+    }
+
+    /// The policy input this decision was evaluated with.
+    ///
+    /// Every adapter builds its OPA input from the intent destination and the
+    /// identity fields stored here (an absent binary is the empty path used by
+    /// endpoint-only mode). The binary digest is omitted because Rego never
+    /// reads it; integrity is enforced in Rust before authorization.
+    pub(super) fn policy_input(&self) -> crate::opa::NetworkInput {
+        crate::opa::NetworkInput {
+            host: self.intent.destination.host.clone(),
+            port: self.intent.destination.port,
+            binary_path: self.binary.clone().unwrap_or_default(),
+            binary_sha256: String::new(),
+            ancestors: self.ancestors.clone(),
+            cmdline_paths: self.cmdline_paths.clone(),
+        }
+    }
+
+    pub(super) fn binary_display(&self) -> String {
+        self.binary
+            .as_ref()
+            .map_or_else(|| "-".to_string(), |path| path.display().to_string())
+    }
+
+    pub(super) fn pid_display(&self) -> String {
+        self.binary_pid
+            .map_or_else(|| "-".to_string(), |pid| pid.to_string())
+    }
+
+    pub(super) fn ancestors_display(&self) -> String {
+        join_paths(&self.ancestors, " -> ")
+    }
+
+    pub(super) fn cmdline_display(&self) -> String {
+        join_paths(&self.cmdline_paths, ", ")
+    }
+
+    /// OCSF actor for the process that owns the connection.
+    pub(super) fn actor_process(&self) -> Process {
+        actor_process(
+            &self.binary_display(),
+            &self.pid_display(),
+            &self.ancestors_display(),
+            &self.cmdline_display(),
+            self.process,
+        )
+    }
+}
+
+pub(super) fn actor_process(
+    binary: &str,
+    pid: &str,
+    ancestors: &str,
+    cmdline: &str,
+    process: Option<ProcessInstance>,
+) -> Process {
+    let mut actor = Process::from_bypass(binary, pid, ancestors).with_cmd_line(cmdline);
+    let Some(process) = process else {
+        return actor;
+    };
+    // `from_bypass` drops a sole ancestor named like the binary, such as bash
+    // started by bash, but the process instance identifies that parent.
+    if actor.parent_process.is_none()
+        && let Some(parent) = ancestors
+            .split(" -> ")
+            .next()
+            .filter(|name| !name.is_empty() && *name != "-")
+    {
+        actor = actor.with_parent(Process::new(parent, 0));
+    }
+    actor.with_instance(process.parent_pid, process.start_time_ms)
+}
+
+fn join_paths(paths: &[PathBuf], separator: &str) -> String {
+    if paths.is_empty() {
+        return "-".to_string();
+    }
+    paths
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join(separator)
+}
+
+pub(super) fn connect_span(intent: &EgressIntent) -> tracing::Span {
+    tracing::debug_span!(
+        "supervisor.egress.connect",
+        server.address = intent.destination.host.as_str(),
+        server.port = intent.destination.port,
+        openshell.egress.transport = intent.transport.as_str(),
+    )
+}
+
+pub(super) fn resolve_span(parent: &tracing::Span) -> tracing::Span {
+    tracing::debug_span!(parent: parent, "supervisor.egress.resolve")
+}
+
+pub(super) fn dial_span(parent: &tracing::Span) -> tracing::Span {
+    tracing::debug_span!(
+        parent: parent,
+        "supervisor.egress.dial",
+        otel.status_code = tracing::field::Empty,
+    )
+}
+
+pub(super) fn mark_error(span: &tracing::Span) {
+    span.record("otel.status_code", "ERROR");
+}
+
+/// Run one egress authorization inside a `supervisor.egress.authorize` span
+/// that records the policy outcome.
+pub(super) fn traced_authorization<T>(
+    intent: EgressIntent,
+    authorize: impl FnOnce(EgressIntent) -> T,
+    decision: impl FnOnce(&T) -> &EgressDecision,
+) -> T {
+    let span = tracing::debug_span!(
+        "supervisor.egress.authorize",
+        openshell.policy.decision = tracing::field::Empty,
+        openshell.policy.name = tracing::field::Empty,
+    );
+    let result = span.in_scope(|| authorize(intent));
+    match &decision(&result).action {
+        NetworkAction::Allow { matched_policy } => {
+            span.record("openshell.policy.decision", "allow");
+            if let Some(name) = matched_policy {
+                span.record("openshell.policy.name", name.as_str());
+            }
+        }
+        NetworkAction::Deny { .. } => {
+            span.record("openshell.policy.decision", "deny");
+        }
+    }
+    result
 }
 
 #[cfg(test)]
@@ -179,5 +362,118 @@ mod tests {
         assert_eq!(transparent.transport, EgressTransport::TransparentTcp);
         assert_eq!(transparent.destination.host, "db.example.com");
         assert_eq!(transparent.destination.port, 5432);
+    }
+
+    fn decision(intent: EgressIntent, action: NetworkAction) -> EgressDecision {
+        EgressDecision {
+            intent,
+            action,
+            policy_generation: 1,
+            engine: "opa",
+            identity: ProcessIdentityEvidence::Available,
+            endpoint: EndpointDecision::default(),
+            binary: None,
+            binary_pid: None,
+            process: None,
+            ancestors: vec![],
+            cmdline_paths: vec![],
+        }
+    }
+
+    #[test]
+    fn egress_spans_are_debug_level() {
+        let subscriber = tracing_subscriber::registry();
+        tracing::subscriber::with_default(subscriber, || {
+            let intent = EgressIntent::connect("api.example.com".to_string(), 443);
+            let connect = connect_span(&intent);
+            let level = |span: &tracing::Span| *span.metadata().expect("span enabled").level();
+            assert_eq!(level(&connect), tracing::Level::DEBUG);
+            assert_eq!(level(&resolve_span(&connect)), tracing::Level::DEBUG);
+            assert_eq!(level(&dial_span(&connect)), tracing::Level::DEBUG);
+            let authorize = traced_authorization(
+                intent,
+                |intent| {
+                    let level = level(&tracing::Span::current());
+                    let deny = NetworkAction::Deny {
+                        reason: String::new(),
+                    };
+                    (decision(intent, deny), level)
+                },
+                |(d, _)| d,
+            );
+            assert_eq!(authorize.1, tracing::Level::DEBUG);
+        });
+    }
+
+    #[test]
+    fn authorization_is_a_child_of_the_connect_span() {
+        let capture = openshell_otel_test_support::TracingCapture::default();
+
+        let authorize = |intent: EgressIntent, action: NetworkAction| {
+            let connect = connect_span(&intent);
+            connect.in_scope(|| {
+                traced_authorization(intent, |intent| decision(intent, action), |d| d);
+            });
+            resolve_span(&connect).in_scope(|| {});
+            dial_span(&connect).in_scope(|| {});
+        };
+        tracing::subscriber::with_default(capture.subscriber(), || {
+            authorize(
+                EgressIntent::connect("api.example.com".to_string(), 443),
+                NetworkAction::Allow {
+                    matched_policy: Some("github".to_string()),
+                },
+            );
+            authorize(
+                EgressIntent::forward_http("blocked.example.com".to_string(), 80),
+                NetworkAction::Deny {
+                    reason: "not allowed".to_string(),
+                },
+            );
+        });
+
+        let spans = capture.spans();
+        let attributes = |span: &opentelemetry_sdk::trace::SpanData| {
+            span.attributes
+                .iter()
+                .map(|kv| (kv.key.as_str().to_string(), kv.value.to_string()))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let child = |parent: &opentelemetry_sdk::trace::SpanData, name: &str| {
+            spans
+                .iter()
+                .find(|span| {
+                    span.name == name && span.parent_span_id == parent.span_context.span_id()
+                })
+                .unwrap_or_else(|| panic!("{name} is a child of the connect span"))
+                .clone()
+        };
+        let connect = |host: &str| {
+            spans
+                .iter()
+                .find(|span| {
+                    span.name == "supervisor.egress.connect"
+                        && attributes(span)["server.address"] == host
+                })
+                .unwrap()
+                .clone()
+        };
+
+        let allowed = connect("api.example.com");
+        assert_eq!(attributes(&allowed)["server.port"], "443");
+        assert_eq!(
+            attributes(&allowed)["openshell.egress.transport"],
+            "connect"
+        );
+        let authorized = attributes(&child(&allowed, "supervisor.egress.authorize"));
+        assert_eq!(authorized["openshell.policy.decision"], "allow");
+        assert_eq!(authorized["openshell.policy.name"], "github");
+        child(&allowed, "supervisor.egress.resolve");
+        child(&allowed, "supervisor.egress.dial");
+
+        let denied = connect("blocked.example.com");
+        let authorized = attributes(&child(&denied, "supervisor.egress.authorize"));
+        assert_eq!(authorized["openshell.policy.decision"], "deny");
+        assert!(!authorized.contains_key("openshell.policy.name"));
     }
 }

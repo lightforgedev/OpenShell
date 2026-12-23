@@ -4,7 +4,7 @@
 use crate::jwt::{JwtKeyMaterial, generate_jwt_key};
 use miette::{IntoDiagnostic, Result, WrapErr};
 use rcgen::{
-    BasicConstraints, CertificateParams, DnType, Ia5String, IsCa, KeyPair, KeyUsagePurpose, SanType,
+    BasicConstraints, CertificateParams, DnType, IsCa, KeyUsagePurpose, SanType, string::Ia5String,
 };
 use std::net::IpAddr;
 
@@ -30,7 +30,9 @@ pub struct PkiBundle {
 ///
 /// Covers the host aliases used by every supported runtime: Kubernetes service DNS,
 /// `host.docker.internal` for Docker Desktop and rootless Docker on Linux,
-/// and `host.containers.internal` for Podman containers reaching their host.
+/// `host.containers.internal` for Podman containers reaching their host, and
+/// `host.openshell.internal`, the name the Docker and VM drivers give a sandbox for the machine the
+/// gateway runs on.
 pub const DEFAULT_SERVER_SANS: &[&str] = &[
     "openshell",
     "openshell.openshell.svc",
@@ -40,6 +42,7 @@ pub const DEFAULT_SERVER_SANS: &[&str] = &[
     "*.openshell.localhost",
     "host.docker.internal",
     "host.containers.internal",
+    "host.openshell.internal",
     "127.0.0.1",
     "::1",
 ];
@@ -54,7 +57,7 @@ pub const DEFAULT_SERVER_SANS: &[&str] = &[
 /// are ephemeral to the cluster's lifetime.
 pub fn generate_pki(extra_sans: &[String]) -> Result<PkiBundle> {
     // --- CA ---
-    let ca_key = KeyPair::generate()
+    let ca_key = openshell_crypto::pki::generate_keypair()
         .into_diagnostic()
         .wrap_err("failed to generate CA key")?;
     let mut ca_params = CertificateParams::new(Vec::<String>::new())
@@ -69,13 +72,12 @@ pub fn generate_pki(extra_sans: &[String]) -> Result<PkiBundle> {
         .distinguished_name
         .push(DnType::CommonName, "openshell-ca");
 
-    let ca_cert = ca_params
-        .self_signed(&ca_key)
+    let ca_cert = openshell_crypto::pki::self_signed(ca_params, &ca_key)
         .into_diagnostic()
         .wrap_err("failed to self-sign CA certificate")?;
 
     // --- Server cert ---
-    let server_key = KeyPair::generate()
+    let server_key = openshell_crypto::pki::generate_keypair()
         .into_diagnostic()
         .wrap_err("failed to generate server key")?;
     let server_sans = build_server_sans(extra_sans);
@@ -88,13 +90,13 @@ pub fn generate_pki(extra_sans: &[String]) -> Result<PkiBundle> {
         .distinguished_name
         .push(DnType::CommonName, "openshell-server");
 
-    let server_cert = server_params
-        .signed_by(&server_key, &ca_cert, &ca_key)
-        .into_diagnostic()
-        .wrap_err("failed to sign server certificate")?;
+    let server_cert =
+        openshell_crypto::pki::signed_by(server_params, &server_key, &ca_cert, &ca_key)
+            .into_diagnostic()
+            .wrap_err("failed to sign server certificate")?;
 
-    // --- Client cert (shared by CLI and sandbox pods) ---
-    let client_key = KeyPair::generate()
+    // --- User client cert (CLI only; sandboxes use bearer identity) ---
+    let client_key = openshell_crypto::pki::generate_keypair()
         .into_diagnostic()
         .wrap_err("failed to generate client key")?;
     let mut client_params = CertificateParams::new(Vec::<String>::new())
@@ -108,10 +110,10 @@ pub fn generate_pki(extra_sans: &[String]) -> Result<PkiBundle> {
         .distinguished_name
         .push(DnType::OrganizationalUnitName, "openshell-user");
 
-    let client_cert = client_params
-        .signed_by(&client_key, &ca_cert, &ca_key)
-        .into_diagnostic()
-        .wrap_err("failed to sign client certificate")?;
+    let client_cert =
+        openshell_crypto::pki::signed_by(client_params, &client_key, &ca_cert, &ca_key)
+            .into_diagnostic()
+            .wrap_err("failed to sign client certificate")?;
 
     // --- JWT signing key (Ed25519, used to mint per-sandbox identity tokens) ---
     let JwtKeyMaterial {
@@ -122,11 +124,11 @@ pub fn generate_pki(extra_sans: &[String]) -> Result<PkiBundle> {
 
     Ok(PkiBundle {
         ca_cert_pem: ca_cert.pem(),
-        ca_key_pem: ca_key.serialize_pem(),
+        ca_key_pem: ca_key.serialize_pem().into_diagnostic()?,
         server_cert_pem: server_cert.pem(),
-        server_key_pem: server_key.serialize_pem(),
+        server_key_pem: server_key.serialize_pem().into_diagnostic()?,
         client_cert_pem: client_cert.pem(),
-        client_key_pem: client_key.serialize_pem(),
+        client_key_pem: client_key.serialize_pem().into_diagnostic()?,
         jwt_signing_key_pem,
         jwt_public_key_pem,
         jwt_key_id,
@@ -248,7 +250,39 @@ mod tests {
     fn default_server_sans_include_local_container_hostnames() {
         assert!(DEFAULT_SERVER_SANS.contains(&"host.docker.internal"));
         assert!(DEFAULT_SERVER_SANS.contains(&"host.containers.internal"));
+        assert!(DEFAULT_SERVER_SANS.contains(&"host.openshell.internal"));
         assert!(DEFAULT_SERVER_SANS.contains(&"127.0.0.1"));
         assert!(DEFAULT_SERVER_SANS.contains(&"::1"));
+    }
+
+    #[test]
+    fn generated_server_certificate_covers_the_host_aliases() {
+        use x509_parser::extensions::GeneralName;
+        use x509_parser::pem::parse_x509_pem;
+
+        let bundle = generate_pki(&[]).expect("generate_pki failed");
+        let (_, pem) = parse_x509_pem(bundle.server_cert_pem.as_bytes()).expect("valid PEM");
+        let certificate = pem.parse_x509().expect("valid certificate");
+        let san = certificate
+            .subject_alternative_name()
+            .expect("readable extension")
+            .expect("a subject alternative name extension");
+        let dns_names: Vec<&str> = san
+            .value
+            .general_names
+            .iter()
+            .filter_map(|name| match name {
+                GeneralName::DNSName(dns) => Some(*dns),
+                _ => None,
+            })
+            .collect();
+
+        for name in [
+            "host.docker.internal",
+            "host.containers.internal",
+            "host.openshell.internal",
+        ] {
+            assert!(dns_names.contains(&name), "missing {name} in {dns_names:?}");
+        }
     }
 }

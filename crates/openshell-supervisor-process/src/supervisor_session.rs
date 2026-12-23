@@ -10,18 +10,26 @@
 //! and bridges bytes. The supervisor is a dumb byte bridge after target
 //! selection — it has no protocol awareness of the bytes flowing through.
 
+#[cfg(test)]
+use openshell_sandbox_backend::test_support as rpc_test;
+
+use openshell_sandbox_backend::BoundaryLoopbackConnector;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use openshell_core::grpc_client::SettingsPollResult;
 use openshell_core::proto::open_shell_client::OpenShellClient;
 use openshell_core::proto::{
-    FinalizeMainProcessExitRequest, GatewayMessage, RelayFrame, RelayInit, RelayOpen,
-    RelayOpenResult, ReportMainProcessExitRequest, SupervisorHeartbeat, SupervisorHello,
-    SupervisorMessage, TcpRelayTarget, gateway_message, relay_open, supervisor_message,
+    ConfigApplyFailure, ConfigApplyOutcome, ConfigSnapshotRevision, ConfigUpdate,
+    ConfigUpdateResult, ConfigurationAdmissionState, FinalizeMainProcessExitRequest,
+    GatewayMessage, RelayFrame, RelayInit, RelayOpen, RelayOpenResult,
+    ReportMainProcessExitRequest, SandboxConfigRevision, SandboxConfigurationAdmission,
+    SupervisorHeartbeat, SupervisorHello, SupervisorMessage, TcpRelayTarget,
+    config_snapshot_revision, gateway_message, relay_open, supervisor_message,
 };
-use openshell_isolation_interface::contract::{BoundaryLoopbackConnector, LoopbackTarget};
+use openshell_isolation_interface::contract::LoopbackTarget;
 use openshell_ocsf::{
     ActivityId, BaseEventBuilder, ConnectionInfo, Endpoint, EventContext, NetworkActivityBuilder,
     OcsfEvent, SeverityId, StatusId, ocsf_emit,
@@ -29,20 +37,112 @@ use openshell_ocsf::{
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
 use tokio_stream::StreamExt;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
+use openshell_core::app_listener::InstallationSnapshot;
 use openshell_core::grpc_client;
 use openshell_core::transport_errors::is_expected_transport_close_status;
 
+use crate::installation_metrics::{ReportAttempt, ReportOutcome};
+
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// How long a shared host's session waits for the host to attach to a
+/// gateway replica before dialing another address.
+const GATEWAY_HOME_WAIT: Duration = Duration::from_secs(5);
+const CONFIG_APPLY_TIMEOUT: Duration = Duration::from_mins(1);
+const INSTALLATION_RETRY_INITIAL: Duration = Duration::from_secs(2);
+const INSTALLATION_RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// A stream-delivered configuration update awaiting application by the
+/// supervisor runtime, including a session's bootstrap. The response travels
+/// back over `ConnectSupervisor`.
+pub struct ConfigApplyRequest {
+    pub update: ConfigUpdate,
+    pub response: tokio::sync::oneshot::Sender<ConfigUpdateResult>,
+}
+
+/// Revision token the gateway correlates with a sandbox configuration result.
+pub fn sandbox_config_revision(snapshot: &SettingsPollResult) -> ConfigSnapshotRevision {
+    ConfigSnapshotRevision {
+        component: Some(config_snapshot_revision::Component::SandboxConfig(
+            SandboxConfigRevision {
+                config_revision: snapshot.config_revision,
+                policy_version: snapshot.version,
+                policy_source: snapshot.policy_source.into(),
+                global_policy_version: snapshot.global_policy_version,
+                settings_revision: snapshot.settings_revision,
+            },
+        )),
+    }
+}
+
+/// Sanitized failure for a configuration update result. The message is
+/// bounded for the wire.
+pub fn config_apply_failure(code: &str, message: &str, retryable: bool) -> ConfigApplyFailure {
+    ConfigApplyFailure {
+        code: code.to_string(),
+        message: message.chars().take(1024).collect(),
+        retryable,
+    }
+}
+
+/// Admission for a sandbox configuration snapshot. Only a gateway-admitted
+/// snapshot that the runtime activated is accepted.
+pub fn config_admission(
+    snapshot: &SettingsPollResult,
+    activated: bool,
+) -> SandboxConfigurationAdmission {
+    let accepted = snapshot.configuration_admitted && activated;
+    SandboxConfigurationAdmission {
+        instance_id: snapshot.configuration_instance_id.clone(),
+        state: if accepted {
+            ConfigurationAdmissionState::Accepted.into()
+        } else {
+            ConfigurationAdmissionState::Rejected.into()
+        },
+        policy_version: snapshot.version,
+        policy_hash: snapshot.policy_hash.clone(),
+        config_revision: snapshot.config_revision,
+        provider_env_revision: snapshot.provider_env_revision,
+        error: if accepted {
+            String::new()
+        } else if snapshot.configuration_error.is_empty() {
+            "effective configuration could not be activated".to_string()
+        } else {
+            snapshot.configuration_error.clone()
+        },
+    }
+}
+
+/// Result for an update the runtime did not apply.
+fn unapplied_update(update_id: String, code: &str, message: &str) -> ConfigUpdateResult {
+    ConfigUpdateResult {
+        update_id,
+        outcome: ConfigApplyOutcome::Unsupported.into(),
+        failure: Some(config_apply_failure(code, message, false)),
+        admission: None,
+        policy_load: None,
+    }
+}
 
 /// Runtime identity and status channel shared with a supervisor session task.
 pub struct SessionRuntimeContext {
+    pub app_installations: Option<openshell_core::app_listener::InstallationSource>,
     /// Identifies the local supervisor process across gateway reconnects.
     pub instance_id: String,
     /// Publishes the currently accepted gateway session to sibling reporters.
     pub session_id_updates: Option<watch::Sender<Option<String>>>,
+    /// Applies streamed configuration updates to the running supervisor.
+    pub config_apply_tx: mpsc::Sender<ConfigApplyRequest>,
+    /// Publishes whether the current session pushes configuration, so the
+    /// runtime stops polling while it does.
+    pub config_push_updates: watch::Sender<bool>,
+    /// Peer endpoint of the gateway replica serving this supervisor's shared
+    /// host. When set, sessions dial it instead of the configured address.
+    pub gateway_home: Option<watch::Receiver<Option<String>>>,
+    /// Versioned policy capabilities advertised by the supervisor.
+    pub supported_capabilities: Vec<String>,
 }
 
 /// Parse a gRPC endpoint URI into an OCSF `Endpoint` (host + port). Falls back
@@ -295,16 +395,16 @@ fn map_session_stream_message<T>(
 /// The task runs for the lifetime of the sandbox process, reconnecting with
 /// exponential backoff on failures.
 pub fn spawn(
-    endpoint: String,
+    gateway: grpc_client::GatewayEndpoint,
     sandbox_id: String,
     ssh_socket_path: std::path::PathBuf,
-    port_forward: Arc<dyn BoundaryLoopbackConnector>,
+    port_forward: Arc<BoundaryLoopbackConnector>,
     expected_ssh_peer_pid: Option<u32>,
     terminating: Arc<AtomicBool>,
     runtime: SessionRuntimeContext,
 ) -> tokio::task::JoinHandle<()> {
     spawn_with_readiness(
-        endpoint,
+        gateway,
         sandbox_id,
         ssh_socket_path,
         port_forward,
@@ -317,17 +417,18 @@ pub fn spawn(
 
 /// Spawn the supervisor session and expose when the gateway has accepted it.
 pub fn spawn_with_readiness(
-    endpoint: String,
+    gateway: grpc_client::GatewayEndpoint,
     sandbox_id: String,
     ssh_socket_path: std::path::PathBuf,
-    port_forward: Arc<dyn BoundaryLoopbackConnector>,
+    port_forward: Arc<BoundaryLoopbackConnector>,
     expected_ssh_peer_pid: Option<u32>,
     terminating: Arc<AtomicBool>,
     runtime: SessionRuntimeContext,
 ) -> (tokio::task::JoinHandle<()>, watch::Receiver<bool>) {
     let (ready_tx, ready_rx) = watch::channel(false);
     let config = SessionConfig {
-        endpoint,
+        app_installations: runtime.app_installations,
+        gateway,
         sandbox_id,
         ssh_socket_path,
         port_forward,
@@ -335,74 +436,375 @@ pub fn spawn_with_readiness(
         terminating,
         instance_id: runtime.instance_id,
         session_id_updates: runtime.session_id_updates,
+        config_apply_tx: runtime.config_apply_tx,
+        config_push_updates: runtime.config_push_updates,
+        gateway_home: runtime.gateway_home,
+        supported_capabilities: runtime.supported_capabilities,
         ready_tx,
     };
     (tokio::spawn(run_session_loop(config)), ready_rx)
 }
 
 struct SessionConfig {
-    endpoint: String,
+    app_installations: Option<openshell_core::app_listener::InstallationSource>,
+    gateway: grpc_client::GatewayEndpoint,
     sandbox_id: String,
     ssh_socket_path: std::path::PathBuf,
-    port_forward: Arc<dyn BoundaryLoopbackConnector>,
+    port_forward: Arc<BoundaryLoopbackConnector>,
     expected_ssh_peer_pid: Option<u32>,
     terminating: Arc<AtomicBool>,
     instance_id: String,
     /// Publishes the currently accepted session to sibling control-plane reporters.
     session_id_updates: Option<watch::Sender<Option<String>>>,
+    config_apply_tx: mpsc::Sender<ConfigApplyRequest>,
+    /// Publishes whether the current session pushes configuration. A
+    /// reconnect to a gateway that does not push resumes polling.
+    config_push_updates: watch::Sender<bool>,
+    gateway_home: Option<watch::Receiver<Option<String>>>,
+    supported_capabilities: Vec<String>,
     ready_tx: watch::Sender<bool>,
 }
 
+/// Only unacknowledged installation snapshots are retried. An acknowledged
+/// snapshot remains valid until attachment or configuration changes.
+struct InstallationReports {
+    source: openshell_core::app_listener::InstallationSource,
+    last_snapshot: Option<InstallationSnapshot>,
+    pending: Option<InstallationSnapshot>,
+    attempt: Option<ReportAttempt>,
+    sequence: u64,
+    retry_at: tokio::time::Instant,
+    retry_delay: Duration,
+}
+
+impl InstallationReports {
+    fn new(source: openshell_core::app_listener::InstallationSource) -> Self {
+        Self {
+            source,
+            last_snapshot: None,
+            pending: None,
+            attempt: None,
+            sequence: 0,
+            retry_at: tokio::time::Instant::now(),
+            retry_delay: INSTALLATION_RETRY_INITIAL,
+        }
+    }
+
+    fn refresh(&mut self) -> Result<(), &'static str> {
+        let snapshot = self.source.snapshot();
+        if self.last_snapshot.as_ref() != Some(&snapshot) {
+            self.sequence = self
+                .sequence
+                .checked_add(1)
+                .ok_or("installation sequence exhausted")?;
+            let mut pending = snapshot.clone();
+            pending.report.lease_sequence = self.sequence;
+            self.finish_attempt(ReportOutcome::Superseded);
+            self.pending = Some(pending);
+            self.last_snapshot = Some(snapshot);
+            self.retry_at = tokio::time::Instant::now();
+            self.retry_delay = INSTALLATION_RETRY_INITIAL;
+        }
+        Ok(())
+    }
+
+    fn next_report(&mut self) -> Option<openshell_core::proto::SupervisorServiceAdvertisement> {
+        let report = self.pending.as_ref()?.report.clone();
+        self.attempt = Some(ReportAttempt::start(
+            report.routes.is_empty(),
+            self.attempt.take(),
+        ));
+        self.retry_at = tokio::time::Instant::now() + self.retry_delay;
+        self.retry_delay = (self.retry_delay * 2).min(INSTALLATION_RETRY_MAX);
+        Some(report)
+    }
+
+    fn acknowledge(&mut self, sequence: u64) {
+        if self.attempt.is_some()
+            && self
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.report.lease_sequence == sequence)
+        {
+            let pending = self.pending.take().expect("checked pending sequence");
+            self.source.acknowledge(&pending);
+            self.finish_attempt(ReportOutcome::Accepted);
+        }
+    }
+
+    async fn send_pending(
+        &mut self,
+        tx: &mpsc::Sender<SupervisorMessage>,
+    ) -> Result<(), &'static str> {
+        if let Some(report) = self.next_report()
+            && tx
+                .send(SupervisorMessage {
+                    payload: Some(supervisor_message::Payload::ServiceAdvertisement(report)),
+                })
+                .await
+                .is_err()
+        {
+            self.finish_attempt(ReportOutcome::SendFailed);
+            return Err("outbound channel closed");
+        }
+        Ok(())
+    }
+
+    fn finish_attempt(&mut self, outcome: ReportOutcome) {
+        if let Some(attempt) = self.attempt.take() {
+            attempt.finish(outcome);
+        }
+    }
+}
+
+impl Drop for InstallationReports {
+    fn drop(&mut self) {
+        self.finish_attempt(ReportOutcome::SessionClosed);
+    }
+}
+
 async fn run_session_loop(config: SessionConfig) {
-    let mut backoff = INITIAL_BACKOFF;
+    let mut backoff = ReconnectBackoff::new();
     let mut attempt: u64 = 0;
+
+    // The gateway may hand this sandbox to the replica that should own it. We
+    // dial `target` for the next attempt and mark it as redirected so that
+    // replica serves us rather than redirecting again. Any failure sends us
+    // back to the configured address, which load-balances across replicas.
+    let mut target = config.gateway.clone();
+    let mut redirected = false;
+    // A shared host's sessions dial the replica serving the host, as
+    // redirected so that replica serves them, unless they are following a
+    // redirect away from it.
+    let mut gateway_home = config.gateway_home.clone();
+    let mut follow_home = true;
 
     loop {
         attempt += 1;
+        if follow_home
+            && let Some(home) = gateway_home.as_mut()
+            && let Some(endpoint) = wait_for_home(home, None).await
+        {
+            target = config.gateway.with_url(endpoint);
+            redirected = true;
+        }
+        follow_home = true;
 
-        let result = run_single_session(&config, attempt).await;
+        let result = run_single_session(&config, &target, redirected, attempt).await;
         if let Some(updates) = &config.session_id_updates {
             updates.send_replace(None);
         }
         match result {
-            Ok(()) => {
+            Ok(SessionOutcome::Closed) => {
                 config.ready_tx.send_replace(false);
                 let event = session_closed_event(
-                    openshell_ocsf::ctx::ctx(),
-                    &config.endpoint,
+                    &openshell_ocsf::ctx::ctx(),
+                    target.url(),
                     &config.sandbox_id,
                 );
                 ocsf_emit!(event);
                 break;
             }
+            Ok(SessionOutcome::Redirect {
+                peer_endpoint,
+                owner_replica_id,
+            }) => {
+                backoff.on_redirect(config.ready_tx.send_replace(false));
+                info!(
+                    sandbox_id = %config.sandbox_id,
+                    owner_replica_id = %owner_replica_id,
+                    peer_endpoint = %peer_endpoint,
+                    "supervisor session: following gateway redirect"
+                );
+                // Prefer the replica the shared host moved to.
+                let home = match gateway_home.as_mut() {
+                    Some(home) => wait_for_home(home, Some(target.url())).await,
+                    None => None,
+                };
+                target = config.gateway.with_url(home.unwrap_or(peer_endpoint));
+                redirected = true;
+                follow_home = false;
+                // No backoff: this is an expected handoff, not a failure.
+            }
+            Ok(SessionOutcome::HomeMoved { peer_endpoint }) => {
+                backoff.on_redirect(config.ready_tx.send_replace(false));
+                info!(
+                    sandbox_id = %config.sandbox_id,
+                    peer_endpoint = %peer_endpoint,
+                    "supervisor session: following the shared host to another gateway"
+                );
+                target = config.gateway.with_url(peer_endpoint);
+                redirected = true;
+                follow_home = false;
+            }
             Err(e) => {
-                config.ready_tx.send_replace(false);
+                let accepted = config.ready_tx.send_replace(false);
                 let event = session_failed_event(
-                    openshell_ocsf::ctx::ctx(),
-                    &config.endpoint,
+                    &openshell_ocsf::ctx::ctx(),
+                    target.url(),
                     attempt,
                     &e.to_string(),
                 );
                 ocsf_emit!(event);
-                tokio::time::sleep(backoff).await;
-                backoff = (backoff * 2).min(MAX_BACKOFF);
+                // Fall back to the configured gateway address so a redirect
+                // to a replica that is going away cannot strand the sandbox.
+                let failed_redirect_target = target.url() != config.gateway.url() && !accepted;
+                target.clone_from(&config.gateway);
+                redirected = redirect_survives_failure(redirected, accepted);
+                if let Some(delay) = backoff.on_failure(accepted, failed_redirect_target) {
+                    tokio::time::sleep(delay).await;
+                }
             }
         }
     }
 }
 
+/// Reconnect delays for the supervisor session loop.
+///
+/// Delays double up to [`MAX_BACKOFF`] while reconnects keep failing. A session
+/// the gateway accepted proves the path works again, so its loss starts the
+/// delays over. Without that reset, every gateway restart over the sandbox's
+/// lifetime would compound until each reconnect waited the full maximum.
+#[derive(Debug)]
+struct ReconnectBackoff {
+    delay: Duration,
+    skipped_since_accept: bool,
+}
+
+impl ReconnectBackoff {
+    fn new() -> Self {
+        Self {
+            delay: INITIAL_BACKOFF,
+            skipped_since_accept: false,
+        }
+    }
+
+    /// Record a gateway redirect. Following it is an expected handoff, so the
+    /// supervisor reconnects without waiting.
+    fn on_redirect(&mut self, accepted: bool) {
+        if accepted {
+            *self = Self::new();
+        }
+    }
+
+    /// Record a failed or dropped session and return how long to wait before
+    /// the next attempt, or `None` to reconnect at once.
+    fn on_failure(&mut self, accepted: bool, failed_redirect_target: bool) -> Option<Duration> {
+        if accepted {
+            *self = Self::new();
+        }
+        if skip_backoff(failed_redirect_target, self.skipped_since_accept) {
+            self.skipped_since_accept = true;
+            return None;
+        }
+        let delay = self.delay;
+        self.delay = (self.delay * 2).min(MAX_BACKOFF);
+        Some(delay)
+    }
+}
+
+/// The peer endpoint of the replica serving the shared host, once it is one
+/// other than `avoid`, waiting up to [`GATEWAY_HOME_WAIT`] while no replica
+/// serves the host. `None` at once when the serving replica has no endpoint.
+async fn wait_for_home(
+    home: &mut watch::Receiver<Option<String>>,
+    avoid: Option<&str>,
+) -> Option<String> {
+    tokio::time::timeout(
+        GATEWAY_HOME_WAIT,
+        home.wait_for(|home| home.as_deref().is_some_and(|home| Some(home) != avoid)),
+    )
+    .await
+    .ok()?
+    .ok()
+    .and_then(|home| (*home).clone())
+    .filter(|home| !home.is_empty())
+}
+
+/// The peer endpoint of the shared host, once it is one other than `current`,
+/// including a move that landed before this is first polled. Pending forever
+/// without a shared host.
+async fn home_moved(home: Option<&mut watch::Receiver<Option<String>>>, current: &str) -> String {
+    let Some(home) = home else {
+        return std::future::pending().await;
+    };
+    loop {
+        let endpoint = home.borrow_and_update().clone();
+        if let Some(endpoint) =
+            endpoint.filter(|endpoint| !endpoint.is_empty() && endpoint != current)
+        {
+            return endpoint;
+        }
+        if home.changed().await.is_err() {
+            return std::future::pending().await;
+        }
+    }
+}
+
+/// Keep asking not to be redirected when a redirected attempt never got a
+/// session, so a stale ring pointing at a dead replica cannot bounce us back
+/// to it. A session that was accepted and later dropped starts placement over.
+fn redirect_survives_failure(redirected: bool, accepted: bool) -> bool {
+    redirected && !accepted
+}
+
+/// A failed redirect target goes straight back to the configured endpoint, but
+/// only once until a session is accepted, so a draining gateway and a dead
+/// target cannot bounce the supervisor without backing off.
+fn skip_backoff(failed_redirect_target: bool, skipped_since_accept: bool) -> bool {
+    failed_redirect_target && !skipped_since_accept
+}
+
+/// How a session ended, when it ended without an error.
+enum SessionOutcome {
+    /// The gateway closed the session normally.
+    Closed,
+    /// The gateway declined to own this sandbox and named the replica that
+    /// should. The caller reconnects there once.
+    Redirect {
+        peer_endpoint: String,
+        owner_replica_id: String,
+    },
+    /// The shared host reattached to another replica. The caller reconnects
+    /// there.
+    HomeMoved { peer_endpoint: String },
+}
+
+/// The hello opening a session: identity and the capabilities this
+/// supervisor reports to the gateway.
+fn supervisor_hello(
+    config: &SessionConfig,
+    redirected: bool,
+    connection_epoch: u64,
+) -> SupervisorHello {
+    SupervisorHello {
+        sandbox_id: config.sandbox_id.clone(),
+        instance_id: config.instance_id.clone(),
+        connection_epoch,
+        supports_provider_readiness: true,
+        redirected,
+        supports_session_redirect: true,
+        supports_config_push: true,
+        supports_service_advertisements: config.app_installations.is_some(),
+        supported_capabilities: config.supported_capabilities.clone(),
+    }
+}
+
 async fn run_single_session(
     config: &SessionConfig,
+    target: &grpc_client::GatewayEndpoint,
+    redirected: bool,
     connection_epoch: u64,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<SessionOutcome, Box<dyn std::error::Error + Send + Sync>> {
     // Connect to the gateway. The same `Channel` is used for both the
     // long-lived control stream and all data-plane `RelayStream` calls, so
     // every relay rides the same TCP+TLS+HTTP/2 connection — no new TLS
     // handshake per relay.
-    let channel = grpc_client::connect_channel_pub(&config.endpoint)
+    let channel = grpc_client::connect_channel_pub(target)
         .await
         .map_err(|e| format!("connect failed: {e}"))?;
-    let mut client = OpenShellClient::new(channel.clone());
+    let mut client = OpenShellClient::new(channel.clone())
+        .max_decoding_message_size(grpc_client::MAX_SUPERVISOR_STREAM_MESSAGE_BYTES);
 
     // Create the outbound message stream.
     let (tx, rx) = mpsc::channel::<SupervisorMessage>(64);
@@ -410,12 +812,11 @@ async fn run_single_session(
 
     // Send hello as the first message.
     tx.send(SupervisorMessage {
-        payload: Some(supervisor_message::Payload::Hello(SupervisorHello {
-            sandbox_id: config.sandbox_id.clone(),
-            instance_id: config.instance_id.clone(),
+        payload: Some(supervisor_message::Payload::Hello(supervisor_hello(
+            config,
+            redirected,
             connection_epoch,
-            supports_provider_readiness: true,
-        })),
+        ))),
     })
     .await
     .map_err(|_| "failed to queue hello")?;
@@ -438,7 +839,31 @@ async fn run_single_session(
         Some(gateway_message::Payload::SessionRejected(r)) => {
             return Err(format!("session rejected: {}", r.reason).into());
         }
+        Some(gateway_message::Payload::SessionRedirect(r)) => {
+            return Ok(SessionOutcome::Redirect {
+                peer_endpoint: r.peer_endpoint,
+                owner_replica_id: r.owner_replica_id,
+            });
+        }
         _ => return Err("expected SessionAccepted or SessionRejected".into()),
+    };
+    let bootstrap = if accepted.config_push_enabled {
+        let bootstrap = accepted
+            .bootstrap
+            .ok_or("gateway enabled config push without a bootstrap")?;
+        info!(
+            sandbox_id = %config.sandbox_id,
+            session_id = %accepted.session_id,
+            "supervisor session: gateway pushes configuration over the session"
+        );
+        Some(bootstrap)
+    } else {
+        debug!(
+            sandbox_id = %config.sandbox_id,
+            session_id = %accepted.session_id,
+            "supervisor session: gateway did not enable streamed configuration; polling remains active"
+        );
+        None
     };
 
     let heartbeat_secs = accepted
@@ -450,20 +875,45 @@ async fn run_single_session(
         updates.send_replace(Some(accepted.session_id.clone()));
     }
     let event = session_established_event(
-        openshell_ocsf::ctx::ctx(),
-        &config.endpoint,
+        &openshell_ocsf::ctx::ctx(),
+        target.url(),
         &accepted.session_id,
         u32::try_from(heartbeat_secs).unwrap_or(u32::MAX),
     );
     ocsf_emit!(event);
     config.ready_tx.send_replace(true);
 
+    // The runtime stops polling while this session pushes configuration, and
+    // applies the bootstrap as an ordinary update.
+    config
+        .config_push_updates
+        .send_replace(accepted.config_push_enabled);
+    let config_apply_tx = accepted
+        .config_push_enabled
+        .then_some(&config.config_apply_tx);
+    if let (Some(apply_tx), Some(bootstrap)) = (config_apply_tx, bootstrap) {
+        spawn_config_apply(apply_tx.clone(), bootstrap, tx.clone(), &config.sandbox_id);
+    }
+
     // Main loop: receive gateway messages + send heartbeats.
     let mut heartbeat_interval = tokio::time::interval(Duration::from_secs(heartbeat_secs));
     heartbeat_interval.tick().await; // skip immediate tick
-
+    let mut home = config.gateway_home.clone();
+    let mut installations = config
+        .app_installations
+        .clone()
+        .map(InstallationReports::new);
+    if let Some(reports) = installations.as_mut() {
+        reports.refresh()?;
+    }
     loop {
+        let retry_at = installations
+            .as_ref()
+            .map_or_else(tokio::time::Instant::now, |r| r.retry_at);
         tokio::select! {
+            peer_endpoint = home_moved(home.as_mut(), target.url()) => {
+                return Ok(SessionOutcome::HomeMoved { peer_endpoint });
+            }
             msg = inbound.message() => {
                 let msg = match map_session_stream_message(
                     msg,
@@ -471,8 +921,25 @@ async fn run_single_session(
                     &config.terminating,
                 )? {
                     SessionStreamMessage::Message(msg) => msg,
-                    SessionStreamMessage::ExpectedShutdownClose => return Ok(()),
+                    SessionStreamMessage::ExpectedShutdownClose => {
+                        return Ok(SessionOutcome::Closed);
+                    }
                 };
+                if let Some(gateway_message::Payload::SessionRedirect(r)) = &msg.payload {
+                    if supervisor_is_terminating(&config.terminating) {
+                        return Ok(SessionOutcome::Closed);
+                    }
+                    return Ok(SessionOutcome::Redirect {
+                        peer_endpoint: r.peer_endpoint.clone(),
+                        owner_replica_id: r.owner_replica_id.clone(),
+                    });
+                }
+                if let Some(gateway_message::Payload::ServiceAdvertisementAck(ack)) = &msg.payload {
+                    if let Some(reports) = installations.as_mut() {
+                        reports.acknowledge(ack.sequence);
+                    }
+                    continue;
+                }
                 let context = GatewayMessageContext {
                     sandbox_id: &config.sandbox_id,
                     ssh_socket_path: &config.ssh_socket_path,
@@ -481,11 +948,28 @@ async fn run_single_session(
                     channel: &channel,
                     tx: &tx,
                     terminating: &config.terminating,
+                    config_apply_tx,
                 };
-                handle_gateway_message(
-                    &msg,
-                    &context,
-                );
+                handle_gateway_message(&msg, &context);
+            }
+            changed = async {
+                match installations.as_mut() {
+                    Some(reports) => reports.source.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if changed.is_err() {
+                    installations = None;
+                    continue;
+                }
+                if let Some(reports) = installations.as_mut() {
+                    reports.refresh()?;
+                }
+            }
+            () = tokio::time::sleep_until(retry_at), if installations.as_ref().is_some_and(|r| r.pending.is_some()) => {
+                if let Some(reports) = installations.as_mut() {
+                    reports.send_pending(&tx).await?;
+                }
             }
             _ = heartbeat_interval.tick() => {
                 let hb = SupervisorMessage {
@@ -501,14 +985,80 @@ async fn run_single_session(
     }
 }
 
+/// Apply one delivered update in the background and send its result. The
+/// gateway sends the next update only after this one's result, so updates
+/// reach the runtime in order.
+fn spawn_config_apply(
+    apply_tx: mpsc::Sender<ConfigApplyRequest>,
+    update: ConfigUpdate,
+    tx: mpsc::Sender<SupervisorMessage>,
+    sandbox_id: &str,
+) {
+    let sandbox_id = sandbox_id.to_string();
+    tokio::spawn(async move {
+        let result = apply_update(&apply_tx, update).await;
+        if tx
+            .send(SupervisorMessage {
+                payload: Some(supervisor_message::Payload::ConfigUpdateResult(result)),
+            })
+            .await
+            .is_err()
+        {
+            debug!(
+                sandbox_id,
+                "configuration result dropped after session close"
+            );
+        }
+    });
+}
+
+/// Hand one delivered update to the supervisor runtime and wait for its
+/// result.
+async fn apply_update(
+    apply_tx: &mpsc::Sender<ConfigApplyRequest>,
+    update: ConfigUpdate,
+) -> ConfigUpdateResult {
+    if update.update_id.is_empty()
+        || update.sandbox_config.is_none()
+        || update.provider_environment.is_none()
+    {
+        return unapplied_update(
+            update.update_id,
+            "invalid_update",
+            "configuration update identity and both configuration parts are required",
+        );
+    }
+    let update_id = update.update_id.clone();
+    let (response, receiver) = tokio::sync::oneshot::channel();
+    if apply_tx
+        .send(ConfigApplyRequest { update, response })
+        .await
+        .is_err()
+    {
+        return unapplied_update(
+            update_id,
+            "apply_unavailable",
+            "configuration apply service is unavailable",
+        );
+    }
+    match tokio::time::timeout(CONFIG_APPLY_TIMEOUT, receiver).await {
+        Ok(Ok(result)) => result,
+        _ => unapplied_update(
+            update_id,
+            "apply_timeout",
+            "configuration application timed out",
+        ),
+    }
+}
+
 /// Report the canonical process result and wait for durable handling.
 pub async fn report_main_process_exit(
-    endpoint: &str,
+    gateway: &grpc_client::GatewayEndpoint,
     sandbox_id: &str,
     instance_id: &str,
     exit_code: i32,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let channel = grpc_client::connect_channel_pub(endpoint)
+    let channel = grpc_client::connect_channel_pub(gateway)
         .await
         .map_err(|error| format!("connect failed: {error}"))?;
     let mut client = OpenShellClient::new(channel);
@@ -522,13 +1072,29 @@ pub async fn report_main_process_exit(
     Ok(())
 }
 
+#[cfg(all(test, unix))]
+pub(crate) async fn test_bridge_ssh_relay(
+    target: tokio::net::UnixStream,
+    inbound: mpsc::Receiver<Result<RelayFrame, tonic::Status>>,
+    out_tx: mpsc::Sender<RelayFrame>,
+) {
+    let _ = bridge_relay(
+        Box::new(target),
+        tokio_stream::wrappers::ReceiverStream::new(inbound),
+        out_tx,
+        "half-open-test".into(),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await;
+}
+
 /// Confirm terminal delivery and permit ephemeral cleanup.
 pub async fn finalize_main_process_exit(
-    endpoint: &str,
+    gateway: &grpc_client::GatewayEndpoint,
     sandbox_id: &str,
     instance_id: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let channel = grpc_client::connect_channel_pub(endpoint)
+    let channel = grpc_client::connect_channel_pub(gateway)
         .await
         .map_err(|error| format!("connect failed: {error}"))?;
     let mut client = OpenShellClient::new(channel);
@@ -544,17 +1110,34 @@ pub async fn finalize_main_process_exit(
 struct GatewayMessageContext<'a> {
     sandbox_id: &'a str,
     ssh_socket_path: &'a std::path::Path,
-    port_forward: &'a Arc<dyn BoundaryLoopbackConnector>,
+    port_forward: &'a Arc<BoundaryLoopbackConnector>,
     expected_ssh_peer_pid: Option<u32>,
     channel: &'a grpc_client::AuthedChannel,
     tx: &'a mpsc::Sender<SupervisorMessage>,
     terminating: &'a Arc<AtomicBool>,
+    /// Present while the session pushes configuration.
+    config_apply_tx: Option<&'a mpsc::Sender<ConfigApplyRequest>>,
 }
 
 fn handle_gateway_message(msg: &GatewayMessage, context: &GatewayMessageContext<'_>) {
     match &msg.payload {
         Some(gateway_message::Payload::Heartbeat(_)) => {
             // Gateway heartbeat — nothing to do.
+        }
+        Some(gateway_message::Payload::ConfigUpdate(update)) => {
+            let Some(apply_tx) = context.config_apply_tx.cloned() else {
+                warn!(
+                    sandbox_id = %context.sandbox_id,
+                    "supervisor session: ignored configuration update on a session without config push"
+                );
+                return;
+            };
+            spawn_config_apply(
+                apply_tx,
+                update.clone(),
+                context.tx.clone(),
+                context.sandbox_id,
+            );
         }
         Some(gateway_message::Payload::RelayOpen(open)) => {
             let channel_id = open.channel_id.clone();
@@ -567,7 +1150,8 @@ fn handle_gateway_message(msg: &GatewayMessage, context: &GatewayMessageContext<
             let expected_ssh_peer_pid = context.expected_ssh_peer_pid;
             let terminating = Arc::clone(context.terminating);
 
-            let event = relay_open_event(openshell_ocsf::ctx::ctx(), &relay_open, &ssh_socket_path);
+            let event =
+                relay_open_event(&openshell_ocsf::ctx::ctx(), &relay_open, &ssh_socket_path);
             ocsf_emit!(event);
 
             tokio::spawn(async move {
@@ -585,7 +1169,7 @@ fn handle_gateway_message(msg: &GatewayMessage, context: &GatewayMessageContext<
                 {
                     Ok(()) => {
                         let event = relay_closed_event(
-                            openshell_ocsf::ctx::ctx(),
+                            &openshell_ocsf::ctx::ctx(),
                             &event_open,
                             &ssh_socket_path,
                         );
@@ -593,7 +1177,7 @@ fn handle_gateway_message(msg: &GatewayMessage, context: &GatewayMessageContext<
                     }
                     Err(e) => {
                         let event = relay_failed_event(
-                            openshell_ocsf::ctx::ctx(),
+                            &openshell_ocsf::ctx::ctx(),
                             &event_open,
                             &ssh_socket_path,
                             &e.to_string(),
@@ -611,7 +1195,7 @@ fn handle_gateway_message(msg: &GatewayMessage, context: &GatewayMessageContext<
         }
         Some(gateway_message::Payload::RelayClose(close)) => {
             let event = relay_close_from_gateway_event(
-                openshell_ocsf::ctx::ctx(),
+                &openshell_ocsf::ctx::ctx(),
                 &close.channel_id,
                 &close.reason,
             );
@@ -632,7 +1216,7 @@ fn handle_gateway_message(msg: &GatewayMessage, context: &GatewayMessageContext<
 async fn handle_relay_open(
     relay_open: RelayOpen,
     ssh_socket_path: &std::path::Path,
-    port_forward: Arc<dyn BoundaryLoopbackConnector>,
+    port_forward: Arc<BoundaryLoopbackConnector>,
     expected_ssh_peer_pid: Option<u32>,
     channel: grpc_client::AuthedChannel,
     tx: mpsc::Sender<SupervisorMessage>,
@@ -687,32 +1271,67 @@ async fn handle_relay_open(
         }
         Err(e) => return Err(format!("relay_stream RPC failed: {e}").into()),
     };
-    let inbound = response.into_inner();
-    bridge_relay_streams(target, inbound, out_tx, &channel_id, &terminating).await
+    bridge_relay(
+        target,
+        response.into_inner(),
+        out_tx,
+        channel_id,
+        terminating,
+    )
+    .await
 }
 
-async fn bridge_relay_streams<T, S>(
-    target: T,
-    mut inbound: S,
+/// Forward the relay's data frames without interpreting the target protocol.
+async fn bridge_relay(
+    target: Box<dyn TargetStream>,
+    inbound: impl tokio_stream::Stream<Item = Result<RelayFrame, tonic::Status>> + Unpin,
     out_tx: mpsc::Sender<RelayFrame>,
-    channel_id: &str,
-    terminating: &Arc<AtomicBool>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
-where
-    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    S: tokio_stream::Stream<Item = Result<RelayFrame, tonic::Status>> + Unpin,
-{
+    channel_id: String,
+    terminating: Arc<AtomicBool>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Connect to the local SSH daemon on its Unix socket.
-    let (mut target_r, mut target_w) = tokio::io::split(target);
+    let (target_r, target_w) = tokio::io::split(target);
 
     debug!(
         channel_id = %channel_id,
         "relay bridge: connected to local target"
     );
 
-    // Target → gRPC (out_tx): move `out_tx` into the reader task so target EOF
-    // immediately closes the outbound gRPC stream rather than stalling until a
-    // gateway keepalive fails with EPIPE.
+    bridge_relay_bytes(
+        &channel_id,
+        target_r,
+        target_w,
+        out_tx,
+        inbound,
+        &terminating,
+    )
+    .await
+}
+
+/// Bridge bytes between a local target socket and an inbound `RelayFrame`
+/// stream, sending target bytes out through `out_tx`.
+///
+/// `out_tx` is moved into the target-reading task rather than cloned. A
+/// clone would let the sender-side task's copy be dropped on target EOF
+/// while this function's own copy stayed alive until `inbound` also ended,
+/// which keeps the outbound gRPC stream open indefinitely after the target
+/// closes. Moving it in means the outbound stream (and therefore the
+/// client's view of the connection) closes as soon as the target does,
+/// regardless of whether the client side has sent anything else.
+async fn bridge_relay_bytes<S>(
+    channel_id: &str,
+    mut target_r: impl AsyncRead + Unpin + Send + 'static,
+    mut target_w: impl AsyncWrite + Unpin,
+    out_tx: mpsc::Sender<RelayFrame>,
+    mut inbound: S,
+    terminating: &AtomicBool,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+where
+    S: tokio_stream::Stream<Item = Result<RelayFrame, tonic::Status>> + Unpin,
+{
+    // Target → gRPC (out_tx): read local target, forward as `RelayFrame::data`.
+    // `out_tx` is owned by this task, so dropping it on target EOF ends the
+    // outbound stream immediately, without waiting on the inbound side.
     let target_to_grpc = tokio::spawn(async move {
         let mut buf = vec![0u8; RELAY_CHUNK_SIZE];
         loop {
@@ -767,7 +1386,6 @@ where
 
     // Half-close the target socket's write side so the service sees EOF.
     let _ = target_w.shutdown().await;
-
     let _ = target_to_grpc.await;
 
     if let Some(e) = inbound_err {
@@ -798,32 +1416,42 @@ async fn send_relay_open_result(
 async fn open_target(
     relay_open: &RelayOpen,
     ssh_socket_path: &std::path::Path,
-    port_forward: &Arc<dyn BoundaryLoopbackConnector>,
+    port_forward: &Arc<BoundaryLoopbackConnector>,
     expected_ssh_peer_pid: Option<u32>,
 ) -> Result<Box<dyn TargetStream>, Box<dyn std::error::Error + Send + Sync>> {
+    #[cfg(not(unix))]
+    let _ = (ssh_socket_path, expected_ssh_peer_pid);
     match relay_open.target.as_ref() {
         Some(relay_open::Target::Tcp(target)) => open_tcp_target(target, port_forward).await,
         Some(relay_open::Target::Ssh(_)) | None => {
-            let runtime_path = crate::unix_socket::runtime_path(ssh_socket_path);
-            let stream = tokio::net::UnixStream::connect(runtime_path.as_ref()).await?;
-            if let Some(expected_pid) = expected_ssh_peer_pid {
-                let credentials = stream.peer_cred()?;
-                let actual_pid = credentials.pid().and_then(|pid| u32::try_from(pid).ok());
-                if actual_pid != Some(expected_pid) {
-                    return Err(format!(
+            if ssh_socket_path.as_os_str().is_empty() {
+                return Err("SSH access is not configured for this supervisor".into());
+            }
+            #[cfg(not(unix))]
+            return Err("SSH relay targets are unsupported by the Windows supervisor".into());
+            #[cfg(unix)]
+            {
+                let runtime_path = crate::unix_socket::runtime_path(ssh_socket_path);
+                let stream = tokio::net::UnixStream::connect(runtime_path.as_ref()).await?;
+                if let Some(expected_pid) = expected_ssh_peer_pid {
+                    let credentials = stream.peer_cred()?;
+                    let actual_pid = credentials.pid().and_then(|pid| u32::try_from(pid).ok());
+                    if actual_pid != Some(expected_pid) {
+                        return Err(format!(
                         "SSH relay peer PID mismatch: expected {expected_pid}, got {actual_pid:?}"
                     )
                     .into());
+                    }
                 }
+                Ok(Box::new(stream))
             }
-            Ok(Box::new(stream))
         }
     }
 }
 
 async fn open_tcp_target(
     target: &TcpRelayTarget,
-    port_forward: &Arc<dyn BoundaryLoopbackConnector>,
+    port_forward: &Arc<BoundaryLoopbackConnector>,
 ) -> Result<Box<dyn TargetStream>, Box<dyn std::error::Error + Send + Sync>> {
     let host = normalize_tcp_target_host(target)?;
     let port = u16::try_from(target.port).map_err(|_| "tcp target port must fit in u16")?;
@@ -875,6 +1503,58 @@ fn normalize_tcp_target_host(target: &TcpRelayTarget) -> Result<String, String> 
 mod target_tests {
     use super::*;
 
+    fn update() -> ConfigUpdate {
+        ConfigUpdate {
+            update_id: "update-1".into(),
+            sandbox_config: Some(openshell_core::proto::SandboxConfigSnapshot {
+                config_revision: 7,
+                version: 2,
+                ..Default::default()
+            }),
+            provider_environment: Some(openshell_core::proto::ProviderEnvironmentSnapshot {
+                provider_env_revision: 3,
+                ..Default::default()
+            }),
+        }
+    }
+
+    fn assert_unapplied(result: &ConfigUpdateResult, code: &str) {
+        assert_eq!(result.update_id, "update-1");
+        assert_eq!(result.outcome, i32::from(ConfigApplyOutcome::Unsupported));
+        assert_eq!(result.failure.as_ref().unwrap().code, code);
+        assert!(result.admission.is_none());
+    }
+
+    #[tokio::test]
+    async fn unavailable_runtime_answers_the_update() {
+        let (apply_tx, apply_rx) = mpsc::channel(1);
+        drop(apply_rx);
+
+        let result = apply_update(&apply_tx, update()).await;
+
+        assert_unapplied(&result, "apply_unavailable");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn apply_timeout_answers_the_update() {
+        let (apply_tx, _apply_rx) = mpsc::channel(1);
+
+        let result = apply_update(&apply_tx, update()).await;
+
+        assert_unapplied(&result, "apply_timeout");
+    }
+
+    #[tokio::test]
+    async fn update_without_both_parts_is_answered_without_the_runtime() {
+        let (apply_tx, _apply_rx) = mpsc::channel(1);
+        let mut partial = update();
+        partial.provider_environment = None;
+
+        let result = apply_update(&apply_tx, partial).await;
+
+        assert_unapplied(&result, "invalid_update");
+    }
+
     fn tcp(host: &str, port: u32) -> TcpRelayTarget {
         TcpRelayTarget {
             host: host.to_string(),
@@ -924,12 +1604,10 @@ mod target_tests {
 mod ocsf_event_tests {
     use super::*;
 
-    #[cfg(target_os = "linux")]
     struct UnusedLoopbackConnector;
 
-    #[cfg(target_os = "linux")]
     #[async_trait::async_trait]
-    impl BoundaryLoopbackConnector for UnusedLoopbackConnector {
+    impl rpc_test::BoundaryLoopbackConnector for UnusedLoopbackConnector {
         async fn connect(
             &self,
             _target: LoopbackTarget,
@@ -946,10 +1624,67 @@ mod ocsf_event_tests {
             sandbox_id: "sbx-1".into(),
             sandbox_name: "sandbox".into(),
             container_image: "img".into(),
+            container_image_uid: None,
+            workload_user: Arc::default(),
             hostname: "host".into(),
             product_version: "0.0.1".into(),
             proxy_ip: "127.0.0.1".parse().unwrap(),
             proxy_port: 3128,
+            origin: openshell_ocsf::EventOrigin::Supervisor,
+            container_tags: openshell_ocsf::SandboxTags::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn ssh_relay_without_adapter_is_rejected_on_every_host() {
+        let connector: Arc<BoundaryLoopbackConnector> =
+            rpc_test::loopback(Arc::new(UnusedLoopbackConnector));
+        let result = open_target(
+            &ssh_relay_open("no-ssh"),
+            std::path::Path::new(""),
+            &connector,
+            None,
+        )
+        .await;
+        let error = result
+            .err()
+            .expect("missing SSH adapter must fail explicitly");
+        assert!(error.to_string().contains("not configured"));
+    }
+
+    #[tokio::test]
+    async fn hello_reports_the_policy_capabilities_it_was_given() {
+        for supported_capabilities in [
+            Vec::new(),
+            vec![openshell_core::extension_protocol::POLICY_CEDAR_V1.to_string()],
+        ] {
+            let config = SessionConfig {
+                app_installations: None,
+                gateway: grpc_client::GatewayEndpoint::new(
+                    "http://127.0.0.1:1",
+                    grpc_client::GatewayCredentials::from_gateway_token("test-token")
+                        .expect("test credentials"),
+                ),
+                sandbox_id: "sbx-1".into(),
+                ssh_socket_path: std::path::PathBuf::new(),
+                port_forward: rpc_test::loopback(Arc::new(UnusedLoopbackConnector)),
+                expected_ssh_peer_pid: None,
+                terminating: Arc::new(AtomicBool::new(false)),
+                instance_id: "instance-1".into(),
+                session_id_updates: None,
+                config_apply_tx: mpsc::channel(1).0,
+                config_push_updates: watch::channel(false).0,
+                gateway_home: None,
+                supported_capabilities: supported_capabilities.clone(),
+                ready_tx: watch::channel(false).0,
+            };
+            let hello = supervisor_hello(&config, false, 3);
+            assert_eq!(hello.supported_capabilities, supported_capabilities);
+            assert!(hello.supports_config_push);
+            assert_eq!(
+                (hello.sandbox_id.as_str(), hello.connection_epoch),
+                ("sbx-1", 3)
+            );
         }
     }
 
@@ -1177,6 +1912,129 @@ mod ocsf_event_tests {
         assert!(err.to_string().contains("policy evaluation failed"));
     }
 
+    #[test]
+    fn failed_redirect_is_served_on_the_next_attempt() {
+        assert!(redirect_survives_failure(true, false));
+        assert!(!redirect_survives_failure(true, true));
+        assert!(!redirect_survives_failure(false, false));
+        assert!(!redirect_survives_failure(false, true));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shared_host_sessions_wait_for_the_hosts_gateway() {
+        let (tx, mut home) = watch::channel(None);
+        assert_eq!(wait_for_home(&mut home, None).await, None);
+
+        tx.send_replace(Some("https://gw-a:8443".to_string()));
+        assert_eq!(
+            wait_for_home(&mut home, None).await.as_deref(),
+            Some("https://gw-a:8443")
+        );
+        assert_eq!(
+            wait_for_home(&mut home, Some("https://gw-a:8443")).await,
+            None
+        );
+
+        let mut moving = home.clone();
+        let moved =
+            tokio::spawn(
+                async move { wait_for_home(&mut moving, Some("https://gw-a:8443")).await },
+            );
+        tokio::task::yield_now().await;
+        tx.send_replace(Some("https://gw-b:8443".to_string()));
+        assert_eq!(moved.await.unwrap().as_deref(), Some("https://gw-b:8443"));
+    }
+
+    #[tokio::test]
+    async fn a_host_gateway_without_a_peer_endpoint_is_not_waited_for() {
+        let (_tx, mut home) = watch::channel(Some(String::new()));
+        let started = tokio::time::Instant::now();
+        assert_eq!(wait_for_home(&mut home, None).await, None);
+        assert!(started.elapsed() < GATEWAY_HOME_WAIT);
+
+        let moved = tokio::time::timeout(
+            Duration::from_millis(50),
+            home_moved(Some(&mut home), "https://gw-a:8443"),
+        )
+        .await;
+        assert!(moved.is_err(), "an endpointless gateway is not a move");
+    }
+
+    #[tokio::test]
+    async fn a_host_move_during_session_setup_is_followed() {
+        let (tx, mut home) = watch::channel(Some("https://gw-a:8443".to_string()));
+        // The session dialed A; the host moved to B before it was accepted,
+        // and the move was already observed.
+        tx.send_replace(Some("https://gw-b:8443".to_string()));
+        home.mark_unchanged();
+        assert_eq!(
+            home_moved(Some(&mut home), "https://gw-a:8443").await,
+            "https://gw-b:8443"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_established_session_follows_its_host_to_another_gateway() {
+        let (tx, mut home) = watch::channel(Some("https://gw-a:8443".to_string()));
+        let moved =
+            tokio::spawn(async move { home_moved(Some(&mut home), "https://gw-a:8443").await });
+
+        tx.send_replace(None);
+        tx.send_replace(Some("https://gw-a:8443".to_string()));
+        tokio::task::yield_now().await;
+        assert!(
+            !moved.is_finished(),
+            "a reattach to the same gateway is not a move"
+        );
+
+        tx.send_replace(Some("https://gw-b:8443".to_string()));
+        assert_eq!(moved.await.unwrap(), "https://gw-b:8443");
+    }
+
+    #[test]
+    fn reconnect_backoff_doubles_until_a_session_is_accepted() {
+        let mut backoff = ReconnectBackoff::new();
+        let delays: Vec<_> = (0..7)
+            .map(|_| backoff.on_failure(false, false).unwrap())
+            .collect();
+        assert_eq!(
+            delays,
+            [1, 2, 4, 8, 16, 30, 30].map(Duration::from_secs).to_vec()
+        );
+
+        // Losing an accepted session starts over instead of waiting the maximum.
+        assert_eq!(backoff.on_failure(true, false), Some(INITIAL_BACKOFF));
+        assert_eq!(backoff.on_failure(false, false), Some(INITIAL_BACKOFF * 2));
+    }
+
+    #[test]
+    fn reconnect_backoff_resets_when_an_accepted_session_redirects() {
+        let mut backoff = ReconnectBackoff::new();
+        for _ in 0..5 {
+            backoff.on_failure(false, false);
+        }
+
+        backoff.on_redirect(true);
+        assert_eq!(backoff.on_failure(false, false), Some(INITIAL_BACKOFF));
+    }
+
+    #[test]
+    fn reconnect_backoff_skips_one_failed_redirect_target_per_accepted_session() {
+        let mut backoff = ReconnectBackoff::new();
+        assert_eq!(backoff.on_failure(false, true), None);
+        assert_eq!(backoff.on_failure(false, true), Some(INITIAL_BACKOFF));
+
+        backoff.on_redirect(true);
+        assert_eq!(backoff.on_failure(false, true), None);
+    }
+
+    #[test]
+    fn backoff_is_skipped_once_per_accepted_session() {
+        assert!(skip_backoff(true, false));
+        assert!(!skip_backoff(true, true));
+        assert!(!skip_backoff(false, false));
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn ssh_target_requires_authenticated_supervisor_peer_pid() {
@@ -1193,7 +2051,8 @@ mod ocsf_event_tests {
 
         // The SSH relay path does not use the port-forward (that is the TCP
         // target path); connect from the supervisor's own namespace.
-        let port_forward: Arc<dyn BoundaryLoopbackConnector> = Arc::new(UnusedLoopbackConnector);
+        let port_forward: Arc<BoundaryLoopbackConnector> =
+            rpc_test::loopback(Arc::new(UnusedLoopbackConnector));
 
         let trusted = open_target(&relay, &socket, &port_forward, Some(std::process::id()))
             .await
@@ -1214,39 +2073,309 @@ mod ocsf_event_tests {
         accept_task.await.unwrap();
     }
 
+    /// Regression test for #3724: when the target closes after sending
+    /// data, the outbound relay stream must close too, even though the
+    /// inbound (client) side is still open. Before the fix, `out_tx` was
+    /// cloned into the target-reading task, so the function's own copy kept
+    /// the outbound stream alive until `inbound` also ended.
     #[tokio::test]
-    async fn relay_bridge_closes_outbound_immediately_when_target_closes() {
-        let (target_local, target_peer) = tokio::io::duplex(4096);
-        let (in_tx, in_rx) = mpsc::channel::<Result<RelayFrame, tonic::Status>>(4);
-        let (out_tx, mut out_rx) = mpsc::channel::<RelayFrame>(4);
-        let terminating = Arc::new(AtomicBool::new(false));
+    async fn bridge_closes_outbound_when_target_closes_first() {
+        let (target, mut remote) = tokio::io::duplex(4096);
+        let (target_r, target_w) = tokio::io::split(target);
 
+        let (out_tx, mut out_rx) = mpsc::channel::<RelayFrame>(16);
+
+        // Inbound stream the client never closes during this test.
+        let (inbound_tx, inbound_rx) = mpsc::channel::<Result<RelayFrame, tonic::Status>>(16);
+        let inbound = tokio_stream::wrappers::ReceiverStream::new(inbound_rx);
+
+        let terminating = AtomicBool::new(false);
         let bridge = tokio::spawn(async move {
-            bridge_relay_streams(
-                target_local,
-                tokio_stream::wrappers::ReceiverStream::new(in_rx),
-                out_tx,
-                "ch-eof",
-                &terminating,
-            )
-            .await
+            bridge_relay_bytes("chan-1", target_r, target_w, out_tx, inbound, &terminating).await
         });
 
-        // Target closes immediately without gateway sending anything further.
-        drop(target_peer);
+        remote.write_all(b"hello").await.unwrap();
+        remote.shutdown().await.unwrap();
 
-        // The gateway must observe outbound EOF immediately rather than
-        // stalling until an SSH keepalive fails with EPIPE.
-        let outbound = tokio::time::timeout(Duration::from_secs(1), out_rx.recv())
-            .await
-            .expect("outbound relay stream must close promptly when local target closes");
-        assert!(outbound.is_none(), "expected outbound EOF");
+        let frame = out_rx.recv().await.expect("data frame expected");
+        assert_eq!(
+            frame.payload,
+            Some(openshell_core::proto::relay_frame::Payload::Data(
+                b"hello".to_vec()
+            ))
+        );
 
-        // Gateway closes inbound after observing outbound EOF.
-        drop(in_tx);
+        // The outbound stream must end here, without the inbound side (still
+        // held open by `inbound_tx`) ending first.
+        assert!(
+            out_rx.recv().await.is_none(),
+            "outbound stream should close once the target closes"
+        );
+
+        drop(inbound_tx);
         bridge
             .await
-            .expect("bridge task join")
-            .expect("bridge should exit cleanly without Broken pipe");
+            .unwrap()
+            .expect("bridge should finish cleanly when target closes first");
+    }
+
+    /// A target that half-closes its output must still receive client data.
+    #[tokio::test]
+    async fn bridge_forwards_client_data_after_target_half_close() {
+        let (target, mut remote) = tokio::io::duplex(4096);
+        let (target_r, target_w) = tokio::io::split(target);
+
+        let (out_tx, mut out_rx) = mpsc::channel::<RelayFrame>(16);
+        let (inbound_tx, inbound_rx) = mpsc::channel::<Result<RelayFrame, tonic::Status>>(16);
+        let inbound = tokio_stream::wrappers::ReceiverStream::new(inbound_rx);
+
+        let terminating = AtomicBool::new(false);
+        let bridge = tokio::spawn(async move {
+            bridge_relay_bytes("chan-3", target_r, target_w, out_tx, inbound, &terminating).await
+        });
+
+        remote.write_all(b"ready").await.unwrap();
+        remote.shutdown().await.unwrap();
+        assert!(out_rx.recv().await.is_some(), "greeting frame expected");
+        assert!(out_rx.recv().await.is_none(), "outbound should close");
+
+        inbound_tx
+            .send(Ok(RelayFrame {
+                payload: Some(openshell_core::proto::relay_frame::Payload::Data(
+                    b"upload".to_vec(),
+                )),
+            }))
+            .await
+            .unwrap();
+        let mut buf = [0u8; 6];
+        remote.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"upload");
+
+        drop(inbound_tx);
+        bridge.await.unwrap().expect("bridge should finish cleanly");
+    }
+
+    /// A well-behaved round trip: bytes flow both directions and the bridge
+    /// ends cleanly when the client closes its side.
+    #[tokio::test]
+    async fn bridge_round_trips_bytes_until_client_closes() {
+        let (target, mut remote) = tokio::io::duplex(4096);
+        let (target_r, target_w) = tokio::io::split(target);
+
+        let (out_tx, mut out_rx) = mpsc::channel::<RelayFrame>(16);
+        let (inbound_tx, inbound_rx) = mpsc::channel::<Result<RelayFrame, tonic::Status>>(16);
+        let inbound = tokio_stream::wrappers::ReceiverStream::new(inbound_rx);
+
+        let terminating = AtomicBool::new(false);
+        let bridge = tokio::spawn(async move {
+            bridge_relay_bytes("chan-2", target_r, target_w, out_tx, inbound, &terminating).await
+        });
+
+        // Client -> target.
+        inbound_tx
+            .send(Ok(RelayFrame {
+                payload: Some(openshell_core::proto::relay_frame::Payload::Data(
+                    b"ping".to_vec(),
+                )),
+            }))
+            .await
+            .unwrap();
+        let mut buf = [0u8; 4];
+        remote.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+
+        // Target -> client.
+        remote.write_all(b"pong").await.unwrap();
+        let frame = out_rx.recv().await.expect("data frame expected");
+        assert_eq!(
+            frame.payload,
+            Some(openshell_core::proto::relay_frame::Payload::Data(
+                b"pong".to_vec()
+            ))
+        );
+
+        // Client closes its side first; the bridge should still complete
+        // once the target also closes.
+        drop(inbound_tx);
+        remote.shutdown().await.unwrap();
+
+        bridge
+            .await
+            .unwrap()
+            .expect("bridge should finish cleanly on an ordinary round trip");
+    }
+}
+
+#[cfg(test)]
+mod installation_report_tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn unacknowledged_reports_back_off_and_new_installations_send_immediately() {
+        let snapshot = Arc::new(std::sync::Mutex::new(InstallationSnapshot::default()));
+        let view = snapshot.clone();
+        let (_updates, changes) = watch::channel(());
+        let source = openshell_core::app_listener::InstallationSource::new(
+            Arc::new(move || view.lock().unwrap().clone()),
+            changes,
+            Arc::new(|_| {}),
+        );
+        let mut reports = InstallationReports::new(source);
+        reports.refresh().unwrap();
+        assert_eq!(reports.retry_at, tokio::time::Instant::now());
+        for seconds in [2, 4, 8, 16, 30, 30] {
+            assert_eq!(reports.next_report().unwrap().lease_sequence, 1);
+            assert_eq!(
+                reports.retry_at - tokio::time::Instant::now(),
+                Duration::from_secs(seconds)
+            );
+            tokio::time::sleep_until(reports.retry_at).await;
+        }
+        let backed_off_until = reports.retry_at;
+        reports.refresh().unwrap();
+        assert_eq!(reports.retry_at, backed_off_until);
+        snapshot.lock().unwrap().report.config_revision = 2;
+        reports.refresh().unwrap();
+        assert_eq!(reports.retry_at, tokio::time::Instant::now());
+        reports.acknowledge(1);
+        assert_eq!(reports.next_report().unwrap().lease_sequence, 2);
+        assert_eq!(
+            reports.retry_at - tokio::time::Instant::now(),
+            INSTALLATION_RETRY_INITIAL
+        );
+        reports.acknowledge(2);
+        assert!(reports.next_report().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn acknowledgement_stops_retries_and_cannot_acknowledge_a_newer_snapshot() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        crate::installation_metrics::describe_and_initialize();
+        let initial = recorder.handle().render();
+        let reports = initial.lines().filter(|line| {
+            line.starts_with("openshell_supervisor_service_discovery_reports_total{")
+                && line.ends_with(" 0")
+        });
+        assert_eq!(reports.count(), 10);
+        let snapshot = Arc::new(std::sync::Mutex::new(InstallationSnapshot::default()));
+        let view = snapshot.clone();
+        let (_updates, changes) = watch::channel(());
+        let acknowledgements = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ack_sequences = acknowledgements.clone();
+        let source = openshell_core::app_listener::InstallationSource::new(
+            Arc::new(move || view.lock().unwrap().clone()),
+            changes,
+            Arc::new(move |snapshot| {
+                ack_sequences
+                    .lock()
+                    .unwrap()
+                    .push(snapshot.report.lease_sequence);
+            }),
+        );
+        let (tx, _outbound) = mpsc::channel(3);
+        let mut reports = InstallationReports::new(source.clone());
+        reports.refresh().unwrap();
+        assert_eq!(reports.pending.as_ref().unwrap().report.lease_sequence, 1);
+        reports.refresh().unwrap();
+        assert_eq!(reports.sequence, 1);
+        reports.send_pending(&tx).await.unwrap();
+        tokio::time::sleep_until(reports.retry_at).await;
+        reports.send_pending(&tx).await.unwrap();
+        tokio::time::advance(Duration::from_millis(250)).await;
+        reports.acknowledge(1);
+        assert!(reports.pending.is_none());
+        reports.refresh().unwrap();
+        assert!(
+            reports.pending.is_none(),
+            "unchanged snapshots need no renewal"
+        );
+        snapshot.lock().unwrap().report.config_revision = 2;
+        reports.refresh().unwrap();
+        reports.send_pending(&tx).await.unwrap();
+        reports.acknowledge(1);
+        assert_eq!(reports.pending.as_ref().unwrap().report.lease_sequence, 2);
+        tokio::time::advance(Duration::from_millis(250)).await;
+        reports.acknowledge(2);
+        assert!(reports.pending.is_none());
+        assert_eq!(*acknowledgements.lock().unwrap(), [1, 2]);
+        let rendered = recorder.handle().render();
+        let samples = rendered
+            .lines()
+            .filter(|line| {
+                line.starts_with("openshell_supervisor_service_discovery_reports_total{")
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            samples
+                .iter()
+                .any(|line| line.contains("reason=\"ack_timeout\"") && line.ends_with(" 1"))
+        );
+        assert!(
+            samples
+                .iter()
+                .any(|line| line.contains("outcome=\"accepted\"") && line.ends_with(" 2"))
+        );
+        for (outcome, elapsed) in [("accepted", "2.5"), ("failed", "2")] {
+            assert!(
+                rendered.lines().any(|line| {
+                    line.starts_with(&format!(
+                        "{}_sum{{",
+                        crate::installation_metrics::REPORT_DURATION
+                    )) && line.contains(&format!("outcome=\"{outcome}\""))
+                        && line.ends_with(&format!(" {elapsed}"))
+                }),
+                "{rendered}"
+            );
+        }
+        let mut reconnected = InstallationReports::new(source);
+        reconnected.refresh().unwrap();
+        assert!(
+            reconnected.pending.is_some(),
+            "a new session resynchronizes the attachment"
+        );
+    }
+
+    #[tokio::test]
+    async fn coalesced_suspend_and_reinstall_requires_a_new_acknowledgement() {
+        let original = InstallationSnapshot {
+            generation: 1,
+            report: openshell_core::proto::SupervisorServiceAdvertisement {
+                configuration_instance_id: "configuration".into(),
+                config_revision: 1,
+                ..Default::default()
+            },
+        };
+        let (changes, snapshots) = watch::channel(original.clone());
+        let (notifier, notifications) = watch::channel(());
+        let source = openshell_core::app_listener::InstallationSource::new(
+            Arc::new(move || snapshots.borrow().clone()),
+            notifications,
+            Arc::new(|_| {}),
+        );
+        let (tx, _outbound) = mpsc::channel(2);
+        let mut reports = InstallationReports::new(source);
+        reports.refresh().unwrap();
+        reports.send_pending(&tx).await.unwrap();
+        reports.acknowledge(1);
+        assert!(reports.pending.is_none());
+
+        changes.send_replace(InstallationSnapshot {
+            generation: 2,
+            ..Default::default()
+        });
+        notifier.send_replace(());
+        changes.send_replace(InstallationSnapshot {
+            generation: 3,
+            ..original
+        });
+        notifier.send_replace(());
+        reports.source.changed().await.unwrap();
+        reports.refresh().unwrap();
+        reports.send_pending(&tx).await.unwrap();
+        reports.acknowledge(1);
+        assert_eq!(reports.pending.as_ref().unwrap().report.lease_sequence, 2);
+        reports.acknowledge(2);
+        assert!(reports.pending.is_none());
     }
 }

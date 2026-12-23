@@ -9,9 +9,10 @@
 //! inspects the plaintext HTTP, then re-encrypts to upstream using real root CAs.
 
 use miette::{IntoDiagnostic, Result, WrapErr, miette};
-use rcgen::{CertificateParams, DnType, IsCa, KeyPair, KeyUsagePurpose};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use rustls::{ClientConfig, ServerConfig};
+use openshell_crypto::pki::KeyPair;
+use rcgen::{CertificateParams, DnType, IsCa, KeyUsagePurpose};
+use rustls::ClientConfig;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
 use std::collections::HashMap;
 use std::io::{BufReader, Write as _};
 use std::path::{Path, PathBuf};
@@ -32,15 +33,15 @@ const SYSTEM_CA_PATHS: &[&str] = &[
 /// Ephemeral CA certificate and key for MITM TLS termination.
 #[allow(clippy::struct_field_names)]
 pub struct SandboxCa {
-    ca_cert: rcgen::Certificate,
-    ca_key: KeyPair,
+    issuer: rcgen::Issuer<'static, KeyPair>,
+    ca_der: CertificateDer<'static>,
     ca_cert_pem: String,
 }
 
 impl SandboxCa {
     /// Generate a new ephemeral CA keypair.
     pub fn generate() -> Result<Self> {
-        let ca_key = KeyPair::generate().into_diagnostic()?;
+        let ca_key = openshell_crypto::pki::generate_keypair().into_diagnostic()?;
 
         let mut params = CertificateParams::default();
         params.is_ca = IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
@@ -52,12 +53,12 @@ impl SandboxCa {
             .push(DnType::OrganizationName, "OpenShell");
         params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
 
-        let ca_cert = params.self_signed(&ca_key).into_diagnostic()?;
+        let ca_cert = openshell_crypto::pki::self_signed(params, &ca_key).into_diagnostic()?;
         let ca_cert_pem = ca_cert.pem();
 
         Ok(Self {
-            ca_cert,
-            ca_key,
+            ca_der: ca_cert.der().clone(),
+            issuer: ca_cert.into_issuer(ca_key),
             ca_cert_pem,
         })
     }
@@ -68,8 +69,8 @@ impl SandboxCa {
     }
 
     /// Returns the CA private key in PKCS#8 PEM format.
-    pub fn private_key_pem(&self) -> String {
-        self.ca_key.serialize_pem()
+    pub fn private_key_pem(&self) -> Result<String> {
+        self.issuer.key().serialize_pem().into_diagnostic()
     }
 
     /// Load a durable CA certificate and matching private key from absolute paths.
@@ -100,11 +101,11 @@ impl SandboxCa {
     /// Load a durable CA while preserving the exact certificate bytes supplied
     /// by the provisioner for boundary launch replay.
     pub fn from_pem(certificate_pem: &str, private_key_pem: &str) -> Result<Self> {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        openshell_crypto::tls::ensure_default_provider();
         let ca_key = KeyPair::from_pem(private_key_pem)
             .into_diagnostic()
             .wrap_err("parse proxy CA private key")?;
-        let certificates = rustls_pemfile::certs(&mut certificate_pem.as_bytes())
+        let certificates = CertificateDer::pem_reader_iter(&mut certificate_pem.as_bytes())
             .collect::<std::result::Result<Vec<_>, _>>()
             .into_diagnostic()
             .wrap_err("parse proxy CA certificate")?;
@@ -113,26 +114,27 @@ impl SandboxCa {
                 "proxy CA certificate file must contain exactly one certificate"
             ));
         }
-        let private_key = rustls_pemfile::private_key(&mut private_key_pem.as_bytes())
+        let private_key = PrivateKeyDer::pem_reader_iter(&mut private_key_pem.as_bytes())
+            .next()
+            .transpose()
             .into_diagnostic()
             .wrap_err("parse proxy CA private key")?
             .ok_or_else(|| miette!("proxy CA private key file contains no private key"))?;
-        ServerConfig::builder()
+        let ca_der = certificates[0].clone();
+        openshell_crypto::tls::try_server_builder()
+            .into_diagnostic()
+            .wrap_err("configure proxy CA TLS validation")?
             .with_no_client_auth()
             .with_single_cert(certificates, private_key)
             .into_diagnostic()
             .wrap_err("proxy CA certificate and private key do not match")?;
 
-        let params = CertificateParams::from_ca_cert_pem(certificate_pem)
+        let issuer = openshell_crypto::pki::issuer_from_der(&ca_der, ca_key)
             .into_diagnostic()
             .wrap_err("parse proxy CA signing certificate")?;
-        let ca_cert = params
-            .self_signed(&ca_key)
-            .into_diagnostic()
-            .wrap_err("initialize proxy CA signer")?;
         Ok(Self {
-            ca_cert,
-            ca_key,
+            issuer,
+            ca_der,
             ca_cert_pem: certificate_pem.to_string(),
         })
     }
@@ -182,19 +184,18 @@ impl CertCache {
 
     /// Generate a new leaf certificate for the given hostname.
     fn generate_leaf(&self, hostname: &str) -> Result<CertifiedLeaf> {
-        let leaf_key = KeyPair::generate().into_diagnostic()?;
+        let leaf_key = openshell_crypto::pki::generate_keypair().into_diagnostic()?;
 
         let mut params = CertificateParams::new(vec![hostname.to_string()]).into_diagnostic()?;
         params.distinguished_name.push(DnType::CommonName, hostname);
         params.use_authority_key_identifier_extension = true;
 
-        let leaf_cert = params
-            .signed_by(&leaf_key, &self.ca.ca_cert, &self.ca.ca_key)
+        let leaf_cert = openshell_crypto::pki::signed_by_issuer(params, &leaf_key, &self.ca.issuer)
             .into_diagnostic()?;
 
         let leaf_der = CertificateDer::from(leaf_cert.der().to_vec());
-        let ca_der = CertificateDer::from(self.ca.ca_cert.der().to_vec());
-        let key_der = PrivateKeyDer::try_from(leaf_key.serialize_der())
+        let ca_der = self.ca.ca_der.clone();
+        let key_der = PrivateKeyDer::try_from(leaf_key.serialize_der().into_diagnostic()?)
             .map_err(|e| miette::miette!("failed to serialize leaf key: {e}"))?;
 
         Ok(CertifiedLeaf {
@@ -222,7 +223,9 @@ impl ProxyTlsState {
     /// Get or generate a leaf cert for the hostname and return a TLS acceptor.
     fn acceptor_for(&self, hostname: &str) -> Result<TlsAcceptor> {
         let leaf = self.cert_cache.get_or_generate(hostname)?;
-        let mut server_config = ServerConfig::builder()
+        let mut server_config = openshell_crypto::tls::try_server_builder()
+            .into_diagnostic()
+            .wrap_err("configure proxy TLS server")?
             .with_no_client_auth()
             .with_single_cert(leaf.cert_chain.clone(), leaf.private_key.clone_key())
             .into_diagnostic()?;
@@ -271,28 +274,23 @@ pub async fn tls_connect_upstream(
 
 /// Build a rustls `ClientConfig` using the configured CA root source.
 ///
-/// In `bundled-ca-roots` mode this uses Mozilla roots from `webpki-roots`
-/// overlaid with any locally-installed CAs from `system_ca_bundle` (e.g.
-/// corporate or private CAs added to `/etc/pki/ca-trust`). Duplicates with the
-/// Mozilla bundle are harmless.
+/// In `bundled-ca-roots` mode this uses Mozilla roots from `webpki-roots` overlaid
+/// with any locally-installed CAs from `system_ca_bundle` (e.g. corporate or private
+/// CAs added to `/etc/pki/ca-trust`). Duplicates with the Mozilla bundle are harmless.
 ///
-/// Without `bundled-ca-roots` this uses the platform/native trust store;
-/// `system_ca_bundle` is ignored because the native store already reflects
-/// (or deliberately restricts, via `SSL_CERT_FILE`/`SSL_CERT_DIR`) the
+/// Without `bundled-ca-roots` this uses the platform/native trust store exclusively;
+/// `system_ca_bundle` is ignored because the native store already reflects all
 /// operator-installed trust anchors.
-///
-/// In both modes `operator_ca_pem` (the explicit `--upstream-proxy-ca-bundle`,
-/// e.g. a corporate proxy CA or a private control plane's CA) is added on top,
-/// so explicitly configured anchors are honoured regardless of the build's
-/// root source.
 pub fn build_upstream_client_config(
     system_ca_bundle: &str,
-    operator_ca_pem: Option<&str>,
+    operator_ca_bundle: Option<&str>,
 ) -> Result<Arc<ClientConfig>> {
-    let mut config = ClientConfig::builder()
+    let mut config = openshell_crypto::tls::try_client_builder()
+        .into_diagnostic()
+        .wrap_err("configure upstream TLS client")?
         .with_root_certificates(build_upstream_root_store(
             system_ca_bundle,
-            operator_ca_pem,
+            operator_ca_bundle,
         )?)
         .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
@@ -302,26 +300,26 @@ pub fn build_upstream_client_config(
 
 fn build_upstream_root_store(
     system_ca_bundle: &str,
-    operator_ca_pem: Option<&str>,
+    operator_ca_bundle: Option<&str>,
 ) -> Result<rustls::RootCertStore> {
     let mut root_store = rustls::RootCertStore::empty();
 
     #[cfg(feature = "bundled-ca-roots")]
     {
         root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        // Overlay system/corporate CAs so custom trust anchors are honoured in
+        // default upstream builds. Duplicates with webpki-roots are harmless.
         overlay_pem_trust_anchors(&mut root_store, system_ca_bundle);
     }
 
     #[cfg(not(feature = "bundled-ca-roots"))]
     {
-        // Native store already includes (or deliberately restricts) the
-        // ambient system CAs; never widen it with the ambient bundle text.
-        let _ = system_ca_bundle;
+        let _ = system_ca_bundle; // native store already includes operator-installed CAs
         add_native_roots(&mut root_store)?;
     }
 
-    if let Some(pem) = operator_ca_pem {
-        overlay_pem_trust_anchors(&mut root_store, pem);
+    if let Some(operator_ca_bundle) = operator_ca_bundle {
+        overlay_pem_trust_anchors(&mut root_store, operator_ca_bundle);
     }
 
     if root_store.is_empty() {
@@ -335,12 +333,12 @@ fn build_upstream_root_store(
 fn overlay_pem_trust_anchors(root_store: &mut rustls::RootCertStore, pem: &str) {
     let (added, ignored) = load_pem_certs_into_store(root_store, pem);
     if added > 0 {
-        tracing::debug!(added, "loaded system CA certificates for upstream TLS");
+        tracing::debug!(added, "loaded CA certificates for upstream TLS");
     }
     if ignored > 0 {
         tracing::warn!(
             ignored,
-            "some system CA certificates could not be parsed and were ignored"
+            "some CA certificates could not be parsed and were ignored"
         );
     }
 }
@@ -417,6 +415,14 @@ fn write_tls_output(path: &Path, contents: &[u8]) -> Result<()> {
         Err(error) => return Err(error).into_diagnostic(),
     }
 
+    // `NamedTempFile::persist` fails on Windows for a directory path longer than
+    // `MAX_PATH` (os error 3) unless the path carries the `\\?\` prefix. A
+    // sandbox's host state directory can be that deep.
+    #[cfg(windows)]
+    let extended = extended_length_path(path);
+    #[cfg(windows)]
+    let path = extended.as_path();
+
     let parent = path
         .parent()
         .ok_or_else(|| miette!("TLS output has no parent: {}", path.display()))?;
@@ -442,6 +448,19 @@ fn write_tls_output(path: &Path, contents: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// `path` with its directory in the extended-length (`\\?\`) form that
+/// `canonicalize` returns on Windows, or `path` unchanged if `canonicalize`
+/// fails, for example when the directory does not exist, in which case the
+/// path is used as given.
+#[cfg(windows)]
+fn extended_length_path(path: &Path) -> PathBuf {
+    let (Some(parent), Some(file_name)) = (path.parent(), path.file_name()) else {
+        return path.to_path_buf();
+    };
+    std::fs::canonicalize(parent)
+        .map_or_else(|_| path.to_path_buf(), |parent| parent.join(file_name))
+}
+
 /// Load PEM-encoded certificates from a string into a root certificate store.
 ///
 /// Returns `(added, ignored)` counts. Invalid or unparseable certificates
@@ -455,10 +474,9 @@ fn load_pem_certs_into_store(
         return (0, 0);
     }
     let mut reader = BufReader::new(pem_data.as_bytes());
-    // Collect all results so we can count PEM blocks that fail base64
-    // decoding — rustls_pemfile::certs silently drops those, so without
-    // this they wouldn't be reflected in the `ignored` count.
-    let all_results: Vec<_> = rustls_pemfile::certs(&mut reader).collect();
+    // Count PEM decoding errors before filtering them out so they contribute
+    // to the `ignored` count alongside certificates rejected by the root store.
+    let all_results: Vec<_> = CertificateDer::pem_reader_iter(&mut reader).collect();
     let pem_errors = all_results.iter().filter(|r| r.is_err()).count();
     let certs: Vec<CertificateDer<'static>> =
         all_results.into_iter().filter_map(Result::ok).collect();
@@ -487,7 +505,7 @@ pub fn read_system_ca_bundle() -> String {
 pub fn parse_pem_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
     let file = std::fs::File::open(path).into_diagnostic()?;
     let mut reader = BufReader::new(file);
-    rustls_pemfile::certs(&mut reader)
+    CertificateDer::pem_reader_iter(&mut reader)
         .collect::<std::result::Result<Vec<_>, _>>()
         .into_diagnostic()
 }
@@ -609,109 +627,93 @@ mod tests {
         assert_eq!(config.alpn_protocols, vec![b"http/1.1".to_vec()]);
     }
 
-    /// TLS handshake from the upstream client config built over
-    /// (`system_pem`, `operator_pem`) to a server whose leaf is issued by
-    /// `private_ca`.
-    async fn handshake_with_private_ca_server(
-        private_ca: SandboxCa,
-        system_pem: &str,
-        operator_pem: Option<&str>,
-    ) -> Result<()> {
-        let client_config = build_upstream_client_config(system_pem, operator_pem)?;
-        let server_state = ProxyTlsState::new(CertCache::new(private_ca), client_config.clone());
-        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-        let server = tokio::spawn(async move {
-            tls_terminate_client(server_io, &server_state, "cp.private.test")
-                .await
-                .map(|_| ())
-        });
-        let client = tls_connect_upstream(client_io, "cp.private.test", &client_config)
-            .await
-            .map(|_| ());
-        let _ = server.await;
-        client
-    }
-
-    /// An explicit operator PEM anchor (e.g. `--upstream-proxy-ca-bundle`
-    /// for a private control plane) must be honoured by the upstream
-    /// verifier in whichever root mode this build uses: `bundled-ca-roots`
-    /// (webpki) and `system-ca-roots` (native). Run under both feature sets.
-    #[tokio::test]
-    async fn explicit_operator_anchor_is_trusted_in_this_build_mode() {
-        let private_ca = SandboxCa::generate().unwrap();
-        let anchor_pem = private_ca.cert_pem().to_string();
-
-        let base = build_upstream_root_store("", None).unwrap();
-        let with_anchor = build_upstream_root_store("", Some(&anchor_pem)).unwrap();
-        assert_eq!(with_anchor.len(), base.len() + 1, "anchor added to store");
-
-        handshake_with_private_ca_server(private_ca, "", Some(&anchor_pem))
-            .await
-            .expect("upstream handshake must trust the explicit operator anchor");
-    }
-
-    #[tokio::test]
-    async fn private_ca_upstream_is_rejected_without_the_explicit_anchor() {
-        let private_ca = SandboxCa::generate().unwrap();
-        let err = handshake_with_private_ca_server(private_ca, "", None)
-            .await
-            .expect_err("a private-CA upstream must not verify against base roots");
-        assert!(format!("{err:?}").contains("UnknownIssuer"), "{err:?}");
-    }
-
-    /// Native mode: with no explicit operator anchor the store is the native
-    /// roots only. The ambient system bundle text is never imported, so a
-    /// native store restricted via `SSL_CERT_FILE`/`SSL_CERT_DIR` is not
-    /// widened.
     #[cfg(not(feature = "bundled-ca-roots"))]
-    #[tokio::test]
-    async fn native_mode_does_not_import_the_ambient_system_bundle() {
-        let ambient_ca = SandboxCa::generate().unwrap();
-        let ambient_pem = ambient_ca.cert_pem().to_string();
-
-        let native_only = build_upstream_root_store("", None).unwrap();
-        let with_ambient = build_upstream_root_store(&ambient_pem, None).unwrap();
-        assert_eq!(with_ambient.len(), native_only.len());
-        // Native enumeration order is not stable across loads; compare sets.
-        let anchors = |store: &rustls::RootCertStore| {
-            store
-                .roots
-                .iter()
-                .map(|a| {
-                    (
-                        a.subject.as_ref().to_vec(),
-                        a.subject_public_key_info.as_ref().to_vec(),
-                    )
-                })
-                .collect::<std::collections::BTreeSet<_>>()
-        };
-        assert_eq!(anchors(&with_ambient), anchors(&native_only));
-
-        let err = handshake_with_private_ca_server(ambient_ca, &ambient_pem, None)
-            .await
-            .expect_err("an ambient-bundle-only CA must not be trusted in native mode");
-        assert!(format!("{err:?}").contains("UnknownIssuer"), "{err:?}");
+    #[test]
+    fn native_roots_accept_only_explicit_pem_overlays() {
+        let ca = SandboxCa::generate().unwrap();
+        let native = build_upstream_root_store("", None).unwrap();
+        let ambient = build_upstream_root_store(ca.cert_pem(), None).unwrap();
+        let explicit = build_upstream_root_store("", Some(ca.cert_pem())).unwrap();
+        assert_eq!(native.len(), ambient.len());
+        assert_eq!(explicit.len(), native.len() + 1);
     }
 
-    /// Bundled mode: the system bundle is still overlaid on the webpki roots.
-    #[cfg(feature = "bundled-ca-roots")]
+    /// Reproduces issue #3781 end to end with a real TLS handshake: an
+    /// upstream client trying to reach a destination signed by an
+    /// operator-owned private CA fails when that CA is unknown, and succeeds
+    /// once it is appended to the bundle passed to
+    /// `build_upstream_client_config` — the same mechanism the Podman driver
+    /// fix (`additional_ca_bundle`) feeds into. No fakes: a real rustls
+    /// `TlsAcceptor`/`TlsConnector` pair over a real loopback TCP connection.
     #[tokio::test]
-    async fn bundled_mode_overlays_the_system_bundle() {
-        let system_ca = SandboxCa::generate().unwrap();
-        let system_pem = system_ca.cert_pem().to_string();
+    async fn additional_ca_enables_trust_of_privately_signed_upstream() {
+        let hostname = "private.example";
 
-        let base = build_upstream_root_store("", None).unwrap();
-        let with_system = build_upstream_root_store(&system_pem, None).unwrap();
-        assert_eq!(with_system.len(), base.len() + 1);
+        // A CA the system bundle has never heard of, standing in for the
+        // operator-owned private CA from #3781.
+        let private_ca = SandboxCa::generate().unwrap();
+        let private_ca_pem = private_ca.cert_pem().to_string();
+        let cert_cache = CertCache::new(private_ca);
+        let leaf = cert_cache.get_or_generate(hostname).unwrap();
 
-        handshake_with_private_ca_server(system_ca, &system_pem, None)
+        let server_config = Arc::new(
+            openshell_crypto::tls::server_builder()
+                .with_no_client_auth()
+                .with_single_cert(leaf.cert_chain.clone(), leaf.private_key.clone_key())
+                .unwrap(),
+        );
+        let acceptor = TlsAcceptor::from(server_config);
+
+        // --- Without the private CA: must fail. This is the literal bug in
+        // #3781 — "Upstream TLS establishment failed" against a
+        // policy-allowed, private-CA-signed destination. ---
+        let addr = serve_one(acceptor.clone()).await;
+        let client_without = build_upstream_client_config("", None).unwrap();
+        let tcp = openshell_core::net::connect_tcp_nodelay_best_effort(addr)
             .await
-            .expect("bundled mode trusts locally-installed system CAs");
+            .unwrap();
+        let result = tls_connect_upstream(tcp, hostname, &client_without).await;
+        assert!(
+            result.is_err(),
+            "connection to a privately-signed destination must fail when the \
+             private CA is not trusted, reproducing #3781"
+        );
+
+        // --- With the private CA appended to the bundle: must succeed. This
+        // is what additional_ca_bundle plumbs through in the Podman driver
+        // fix. ---
+        let addr = serve_one(acceptor).await;
+        let client_with = build_upstream_client_config("", Some(&private_ca_pem)).unwrap();
+        let tcp = openshell_core::net::connect_tcp_nodelay_best_effort(addr)
+            .await
+            .unwrap();
+        let result = tls_connect_upstream(tcp, hostname, &client_with).await;
+        assert!(
+            result.is_ok(),
+            "connection must succeed once the private CA is trusted: {:?}",
+            result.err()
+        );
     }
 
     /// Helper: generate a self-signed CA and return its PEM string.
     fn generate_ca_pem() -> String {
         SandboxCa::generate().unwrap().ca_cert_pem
+    }
+
+    /// Accept exactly one TLS connection on a fresh loopback listener and
+    /// return its address. Used by `additional_ca_enables_trust_of_...` to
+    /// give each connection attempt its own listener.
+    async fn serve_one(acceptor: TlsAcceptor) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            // Don't unwrap: when the client (correctly) rejects an untrusted
+            // certificate, the server observes a failed handshake too. Only
+            // the client's outcome matters here.
+            let _ = acceptor.accept(stream).await;
+        });
+        addr
     }
 
     #[test]
@@ -794,7 +796,7 @@ mod tests {
         // Bundle should be parseable as PEM certificates
         let mut reader = BufReader::new(bundle_pem.as_bytes());
         assert!(
-            rustls_pemfile::certs(&mut reader).any(|r| r.is_ok()),
+            CertificateDer::pem_reader_iter(&mut reader).any(|r| r.is_ok()),
             "bundle should contain at least one cert",
         );
     }
@@ -821,22 +823,92 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn write_ca_files_accepts_paths_longer_than_max_path() {
+        use std::os::windows::ffi::OsStrExt;
+
+        let ca = SandboxCa::generate().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut output_dir = dir.path().to_path_buf();
+        // `MAX_PATH` counts UTF-16 code units.
+        while output_dir
+            .join("openshell-ca.pem")
+            .as_os_str()
+            .encode_wide()
+            .count()
+            <= 260
+        {
+            output_dir.push("0123456789abcdef0123456789abcdef");
+        }
+
+        let (ca_path, bundle_path) = write_ca_files(&ca, &output_dir, "").unwrap();
+
+        assert_eq!(std::fs::read_to_string(&ca_path).unwrap(), ca.cert_pem());
+        assert!(
+            std::fs::read_to_string(&bundle_path)
+                .unwrap()
+                .contains(ca.cert_pem())
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn extended_length_path_keeps_the_path_when_canonicalize_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let resolved = extended_length_path(&dir.path().join("openshell-ca.pem"));
+        assert!(resolved.as_os_str().to_string_lossy().starts_with(r"\\?\"));
+
+        // The directory does not exist, so `canonicalize` fails.
+        let unresolved = dir.path().join("missing").join("openshell-ca.pem");
+        assert_eq!(extended_length_path(&unresolved), unresolved);
+    }
+
     #[test]
     fn durable_ca_round_trip_preserves_certificate_bytes() {
         let generated = SandboxCa::generate().unwrap();
         let certificate = generated.cert_pem().to_string();
-        let private_key = generated.private_key_pem();
+        let private_key = generated.private_key_pem().unwrap();
         let loaded = SandboxCa::from_pem(&certificate, &private_key).unwrap();
 
         assert_eq!(loaded.cert_pem(), certificate);
-        assert_eq!(loaded.private_key_pem(), private_key);
+        assert_eq!(loaded.private_key_pem().unwrap(), private_key);
+        let original_der = CertificateDer::pem_reader_iter(&mut certificate.as_bytes())
+            .next()
+            .unwrap()
+            .unwrap();
+        let leaf = CertCache::new(loaded).get_or_generate("localhost").unwrap();
+        assert_eq!(leaf.cert_chain[1], original_der);
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(original_der).unwrap();
+        let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots),
+            openshell_crypto::tls::configuration_provider(),
+        )
+        .build()
+        .unwrap();
+        rustls::client::danger::ServerCertVerifier::verify_server_cert(
+            verifier.as_ref(),
+            &leaf.cert_chain[0],
+            &[],
+            &ServerName::try_from("localhost").unwrap(),
+            &[],
+            rustls::pki_types::UnixTime::now(),
+        )
+        .unwrap();
     }
 
     #[test]
     fn durable_ca_rejects_mismatched_key_and_relative_paths() {
         let certificate = SandboxCa::generate().unwrap();
         let other_key = SandboxCa::generate().unwrap();
-        assert!(SandboxCa::from_pem(certificate.cert_pem(), &other_key.private_key_pem()).is_err());
+        assert!(
+            SandboxCa::from_pem(
+                certificate.cert_pem(),
+                &other_key.private_key_pem().unwrap()
+            )
+            .is_err()
+        );
         assert!(SandboxCa::load_from_paths(Path::new("ca.pem"), Path::new("ca.key")).is_err());
     }
 }

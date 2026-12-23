@@ -3,6 +3,18 @@
 
 //! Embedded SSH server for sandbox access.
 
+mod input;
+mod upload;
+
+#[cfg(test)]
+mod exec_input_tests;
+
+#[cfg(test)]
+mod upload_tests;
+
+#[cfg(test)]
+use openshell_sandbox_backend::test_support as rpc_test;
+
 use crate::main_session::{MainOutput, MainSession};
 #[cfg(unix)]
 use libc;
@@ -17,15 +29,30 @@ use russh::{ChannelId, ChannelOpenFailure, Sig};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::UnixListener;
 use tracing::warn;
+
+/// OCSF destination endpoint for events about this supervisor's SSH server,
+/// which listens on a Unix socket rather than a network address.
+fn ssh_server_endpoint(listen_path: &Path) -> openshell_ocsf::Endpoint {
+    openshell_ocsf::Endpoint::local_service("ssh", Some(&listen_path.display().to_string()))
+}
 
 const NO_LOGIN_SHELL_ENV: (&str, &str) = ("OPENSHELL_NO_LOGIN_SHELL", "1");
 const MAIN_DETACH_PREFIX: u8 = 0x10;
 const MAIN_DETACH_KEY: u8 = 0x11;
 const MAIN_DETACH_EOF: u8 = 0x04;
+const SSH_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+const SSH_PEER_TIMEOUT: Duration = Duration::from_mins(1);
+const STARTUP_DIAGNOSTIC_TIMEOUT: Duration = Duration::from_millis(50);
+
+mod peer_stream;
+
+#[cfg(test)]
+#[path = "ssh/reconnect_tests.rs"]
+mod reconnect_tests;
 
 fn filter_main_detach_sequence(prefix_pending: &mut bool, data: &[u8]) -> (Vec<u8>, bool) {
     let mut forward = Vec::with_capacity(data.len() + usize::from(*prefix_pending));
@@ -59,17 +86,33 @@ type SshServerInit = (
     Option<Arc<(PathBuf, PathBuf)>>,
 );
 
+/// A managed SSH server must never silently replace its pinned identity.
+pub fn parse_host_key(key: Option<&openshell_core::jwt::SecretSshHostKey>) -> Result<PrivateKey> {
+    let key = key.ok_or_else(|| {
+        miette::miette!("sandbox SSH host key is missing; restart with a matching gateway release")
+    })?;
+    let key = PrivateKey::from_openssh(key.expose_secret())
+        .map_err(|_| miette::miette!("invalid sandbox SSH host key"))?;
+    if key.algorithm() != Algorithm::Ed25519 || key.is_encrypted() {
+        return Err(miette::miette!(
+            "sandbox SSH host key must be an unencrypted Ed25519 key"
+        ));
+    }
+    Ok(key)
+}
+
 fn ssh_server_init(
     listen_path: &Path,
     ca_file_paths: &Option<(PathBuf, PathBuf)>,
     shared_socket: bool,
+    host_key: PrivateKey,
 ) -> Result<SshServerInit> {
-    let mut rng = rand::rng();
-    let host_key = PrivateKey::random(&mut rng, Algorithm::Ed25519).into_diagnostic()?;
-
     let mut config = russh::server::Config {
         server_id: russh::SshId::Standard(Cow::Owned(format!("SSH-2.0-OpenShell_{VERSION}"))),
         auth_rejection_time: Duration::from_secs(1),
+        // Peer replies keep idle attachments alive without relying on shell I/O.
+        keepalive_interval: Some(SSH_KEEPALIVE_INTERVAL),
+        keepalive_max: 3,
         ..Default::default()
     };
     config.keys.push(host_key);
@@ -110,6 +153,7 @@ fn ssh_server_init(
 
     ocsf_emit!(
         SshActivityBuilder::new(openshell_ocsf::ctx::ctx())
+            .dst_endpoint(ssh_server_endpoint(listen_path))
             .activity(ActivityId::Listen)
             .severity(SeverityId::Informational)
             .status(StatusId::Success)
@@ -126,12 +170,13 @@ pub async fn run_ssh_server(
     ready_tx: tokio::sync::oneshot::Sender<Result<()>>,
     ca_file_paths: Option<(PathBuf, PathBuf)>,
     shared_socket: bool,
-    port_forward: Arc<dyn openshell_isolation_interface::contract::BoundaryLoopbackConnector>,
-    boundary_exec: Arc<dyn openshell_isolation_interface::contract::BoundaryExec>,
+    port_forward: Arc<openshell_sandbox_backend::BoundaryLoopbackConnector>,
+    boundary_exec: Arc<openshell_sandbox_backend::BoundaryExec>,
     main_session: Option<Arc<MainSession>>,
+    host_key: PrivateKey,
 ) -> Result<()> {
     let (listener, config, _ca_paths) =
-        match ssh_server_init(&listen_path, &ca_file_paths, shared_socket) {
+        match ssh_server_init(&listen_path, &ca_file_paths, shared_socket, host_key) {
             Ok(v) => {
                 // Signal that the SSH server has bound the socket and is ready to
                 // accept connections. The parent task awaits this before spawning
@@ -146,6 +191,7 @@ pub async fn run_ssh_server(
             }
         };
 
+    let server_endpoint = Arc::new(ssh_server_endpoint(&listen_path));
     let mut consecutive_resource_errors = 0;
     let mut consecutive_unknown_errors = 0;
     loop {
@@ -157,14 +203,23 @@ pub async fn run_ssh_server(
                 let port_forward = port_forward.clone();
                 let boundary_exec = boundary_exec.clone();
                 let main_session = main_session.clone();
+                let server_endpoint = server_endpoint.clone();
 
                 tokio::spawn(async move {
-                    if let Err(err) =
-                        handle_connection(stream, config, port_forward, boundary_exec, main_session)
-                            .await
+                    if let Err(err) = handle_connection(
+                        stream,
+                        config,
+                        port_forward,
+                        boundary_exec,
+                        main_session,
+                        server_endpoint.clone(),
+                        SSH_PEER_TIMEOUT,
+                    )
+                    .await
                     {
                         ocsf_emit!(
                             SshActivityBuilder::new(openshell_ocsf::ctx::ctx())
+                                .dst_endpoint((*server_endpoint).clone())
                                 .activity(ActivityId::Fail)
                                 .severity(SeverityId::Low)
                                 .status(StatusId::Failure)
@@ -185,6 +240,7 @@ pub async fn run_ssh_server(
                 SshAcceptAction::Retry { backoff, severity } => {
                     ocsf_emit!(
                         SshActivityBuilder::new(openshell_ocsf::ctx::ctx())
+                            .dst_endpoint((*server_endpoint).clone())
                             .activity(ActivityId::Fail)
                             .severity(severity)
                             .status(StatusId::Failure)
@@ -297,15 +353,18 @@ fn classify_ssh_accept_error(
 async fn handle_connection(
     stream: tokio::net::UnixStream,
     config: Arc<russh::server::Config>,
-    port_forward: Arc<dyn openshell_isolation_interface::contract::BoundaryLoopbackConnector>,
-    boundary_exec: Arc<dyn openshell_isolation_interface::contract::BoundaryExec>,
+    port_forward: Arc<openshell_sandbox_backend::BoundaryLoopbackConnector>,
+    boundary_exec: Arc<openshell_sandbox_backend::BoundaryExec>,
     main_session: Option<Arc<MainSession>>,
+    server_endpoint: Arc<openshell_ocsf::Endpoint>,
+    peer_timeout: Duration,
 ) -> Result<()> {
     // Access is gated by the Unix-socket filesystem permissions (root-only),
     // not by an application-level preface. The supervisor bridges the
     // gateway's RelayStream directly into this socket.
     ocsf_emit!(
         SshActivityBuilder::new(openshell_ocsf::ctx::ctx())
+            .dst_endpoint((*server_endpoint).clone())
             .activity(ActivityId::Open)
             .action(ActionId::Allowed)
             .disposition(DispositionId::Allowed)
@@ -315,11 +374,11 @@ async fn handle_connection(
             .build()
     );
 
-    let handler = SshHandler::new(port_forward, boundary_exec, main_session);
-    let session = russh::server::run_stream(config, stream, handler)
+    let handler = SshHandler::new(port_forward, boundary_exec, main_session, server_endpoint);
+    let stream = peer_stream::PeerStream::new(stream, peer_timeout);
+    russh::server::run_stream(config, stream, handler)
         .await
-        .map_err(|err| miette::miette!("ssh stream error: {err}"))?;
-    session
+        .map_err(|err| miette::miette!("ssh stream error: {err}"))?
         .await
         .map_err(|err| miette::miette!("ssh session error: {err}"))?;
     Ok(())
@@ -334,27 +393,37 @@ async fn handle_connection(
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Default)]
 struct ChannelState {
+    output: Option<russh::ChannelWriteHalf<russh::server::Msg>>,
+    upload: Option<upload::Upload>,
+    command_started: bool,
     input_sender: Option<InputSender>,
-    process: Option<Arc<dyn openshell_isolation_interface::contract::BoundaryProcess>>,
-    terminal: Option<Arc<dyn openshell_isolation_interface::contract::BoundaryTerminal>>,
+    input_task: Option<input::InputTask>,
+    process: Option<Arc<openshell_sandbox_backend::BoundaryProcess>>,
+    terminal: Option<Arc<openshell_sandbox_backend::BoundaryTerminal>>,
     pty_request: Option<PtyRequest>,
     no_login_shell: bool,
     main_input_owner: Option<u64>,
     main_attached: bool,
     main_read_only: bool,
+    /// A writable attachment denied stdin may retry on later input. Explicit
+    /// viewers and channels that sent EOF must never acquire a new lease.
+    main_input_pending: bool,
     main_detach_prefix_pending: bool,
     main_output_task: Option<tokio::task::AbortHandle>,
 }
 
 enum InputSender {
-    Process(mpsc::Sender<Vec<u8>>),
+    Process(input::InputSender),
     Main(tokio::sync::mpsc::Sender<Vec<u8>>),
 }
 
 impl InputSender {
     fn send(&self, data: Vec<u8>) -> Result<(), &'static str> {
         match self {
-            Self::Process(sender) => sender.send(data).map_err(|_| "process stdin closed"),
+            Self::Process(sender) => sender.send(&data).map_err(|error| match error {
+                input::SendError::Full => "process stdin buffer is full",
+                input::SendError::Closed => "process stdin closed",
+            }),
             Self::Main(sender) => sender.try_send(data).map_err(|error| match error {
                 tokio::sync::mpsc::error::TrySendError::Full(_) => "canonical stdin buffer is full",
                 tokio::sync::mpsc::error::TrySendError::Closed(_) => {
@@ -369,9 +438,11 @@ struct SshHandler {
     /// Loopback port-forward, injected by the orchestrator (RFC 0012). In-pod
     /// this connects from inside the workload netns; a delegated backend
     /// tunnels into its guest. The handler does not know which.
-    port_forward: Arc<dyn openshell_isolation_interface::contract::BoundaryLoopbackConnector>,
-    boundary_exec: Arc<dyn openshell_isolation_interface::contract::BoundaryExec>,
+    port_forward: Arc<openshell_sandbox_backend::BoundaryLoopbackConnector>,
+    boundary_exec: Arc<openshell_sandbox_backend::BoundaryExec>,
     main_session: Option<Arc<MainSession>>,
+    /// This server's endpoint, named on every SSH event it emits.
+    server_endpoint: Arc<openshell_ocsf::Endpoint>,
     channels: HashMap<ChannelId, ChannelState>,
 }
 
@@ -396,14 +467,16 @@ impl Drop for SshHandler {
 
 impl SshHandler {
     fn new(
-        port_forward: Arc<dyn openshell_isolation_interface::contract::BoundaryLoopbackConnector>,
-        boundary_exec: Arc<dyn openshell_isolation_interface::contract::BoundaryExec>,
+        port_forward: Arc<openshell_sandbox_backend::BoundaryLoopbackConnector>,
+        boundary_exec: Arc<openshell_sandbox_backend::BoundaryExec>,
         main_session: Option<Arc<MainSession>>,
+        server_endpoint: Arc<openshell_ocsf::Endpoint>,
     ) -> Self {
         Self {
             port_forward,
             boundary_exec,
             main_session,
+            server_endpoint,
             channels: HashMap::new(),
         }
     }
@@ -419,7 +492,7 @@ impl russh::server::Handler for SshHandler {
     async fn auth_publickey(
         &mut self,
         _user: &str,
-        _public_key: &russh::keys::PublicKey,
+        _public_key: russh::server::VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
         Ok(Auth::Accept)
     }
@@ -430,22 +503,30 @@ impl russh::server::Handler for SshHandler {
         reply: ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        self.channels.insert(channel.id(), ChannelState::default());
+        let id = channel.id();
+        let (_, output) = channel.split();
+        self.channels.insert(
+            id,
+            ChannelState {
+                output: Some(output),
+                ..Default::default()
+            },
+        );
         reply.accept().await;
         Ok(())
     }
 
     /// Clean up per-channel state when the channel is closed.
     ///
-    /// This is the final cleanup and subsumes `channel_eof` — if `channel_close`
-    /// fires without a preceding `channel_eof`, all resources (`pty_master` File,
-    /// `input_sender`) are dropped here.
+    /// Unlike EOF, close cancels pending stdin writes before terminating the
+    /// process. A child that does not read stdin must not retain queued input.
     async fn channel_close(
         &mut self,
         channel: ChannelId,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
         if let Some(mut state) = self.channels.remove(&channel) {
+            state.input_task.take();
             if state.main_attached
                 && let Some(main_session) = self.main_session.as_ref()
             {
@@ -482,6 +563,7 @@ impl russh::server::Handler for SshHandler {
         // check, port 65537 truncates to port 1 (privileged).
         if port_to_connect > u32::from(u16::MAX) {
             ocsf_emit!(SshActivityBuilder::new(openshell_ocsf::ctx::ctx())
+                .dst_endpoint((*self.server_endpoint).clone())
                 .activity(ActivityId::Refuse)
                 .action(ActionId::Denied)
                 .disposition(DispositionId::Blocked)
@@ -499,6 +581,7 @@ impl russh::server::Handler for SshHandler {
         let target = direct_tcpip_target(host_to_connect, port_to_connect);
         if target.is_none() {
             ocsf_emit!(SshActivityBuilder::new(openshell_ocsf::ctx::ctx())
+                .dst_endpoint((*self.server_endpoint).clone())
                 .activity(ActivityId::Refuse)
                 .action(ActionId::Denied)
                 .disposition(DispositionId::Blocked)
@@ -519,6 +602,7 @@ impl russh::server::Handler for SshHandler {
         let port = u16::try_from(port_to_connect).expect("port range checked above");
         let target = target.expect("loopback target checked above");
         let port_forward = self.port_forward.clone();
+        let server_endpoint = self.server_endpoint.clone();
         reply.accept().await;
 
         tokio::spawn(async move {
@@ -527,6 +611,7 @@ impl russh::server::Handler for SshHandler {
                 Err(err) => {
                     ocsf_emit!(
                         SshActivityBuilder::new(openshell_ocsf::ctx::ctx())
+                            .dst_endpoint((*server_endpoint).clone())
                             .activity(ActivityId::Fail)
                             .severity(SeverityId::Low)
                             .status(StatusId::Failure)
@@ -563,6 +648,10 @@ impl russh::server::Handler for SshHandler {
             .channels
             .get_mut(&channel)
             .ok_or_else(|| anyhow::anyhow!("pty_request on unknown channel {channel:?}"))?;
+        if state.upload.is_some() || state.command_started {
+            session.channel_failure(channel)?;
+            return Ok(());
+        }
         state.pty_request = Some(PtyRequest {
             term: term.to_string(),
             col_width,
@@ -608,13 +697,29 @@ impl russh::server::Handler for SshHandler {
         channel: ChannelId,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if self.channels.get(&channel).is_some_and(|state| {
+            state.upload.is_some() || state.command_started || state.main_attached
+        }) {
+            session.channel_failure(channel)?;
+            return Ok(());
+        }
         // Only allocate a PTY when the client explicitly requested one via
         // pty_request.  VS Code Remote-SSH sends shell_request *without* a
         // preceding pty_request and expects pipe-based I/O with clean LF line
         // endings.  Forcing a PTY here caused CRLF translation which made
         // VS Code misdetect the platform as Windows (and then try to run
         // `powershell`).
-        self.start_shell(channel, session, None).await?;
+        let terminal = self
+            .channels
+            .get(&channel)
+            .is_some_and(|state| state.pty_request.is_some());
+        match self.start_shell(channel, session.handle(), None).await {
+            Ok(()) => session.channel_success(channel)?,
+            Err(error) => {
+                warn!(%error, ?channel, "failed to start boundary shell");
+                self.finish_failed_start(channel, session, &error, terminal)?;
+            }
+        }
         Ok(())
     }
 
@@ -624,12 +729,31 @@ impl russh::server::Handler for SshHandler {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if self.channels.get(&channel).is_some_and(|state| {
+            state.upload.is_some() || state.command_started || state.main_attached
+        }) {
+            session.channel_failure(channel)?;
+            return Ok(());
+        }
         let command = String::from_utf8_lossy(data).trim().to_string();
         if command.is_empty() {
             session.channel_success(channel)?;
             return Ok(());
         }
-        self.start_shell(channel, session, Some(command)).await?;
+        let terminal = self
+            .channels
+            .get(&channel)
+            .is_some_and(|state| state.pty_request.is_some());
+        match self
+            .start_shell(channel, session.handle(), Some(command))
+            .await
+        {
+            Ok(()) => session.channel_success(channel)?,
+            Err(error) => {
+                warn!(%error, ?channel, "failed to start boundary exec");
+                self.finish_failed_start(channel, session, &error, terminal)?;
+            }
+        }
         Ok(())
     }
 
@@ -639,6 +763,24 @@ impl russh::server::Handler for SshHandler {
         name: &str,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        let Some(state) = self.channels.get_mut(&channel) else {
+            session.channel_failure(channel)?;
+            return Ok(());
+        };
+        if state.upload.is_some() || state.command_started || state.main_attached {
+            session.channel_failure(channel)?;
+            return Ok(());
+        }
+        if name == openshell_core::upload::SUBSYSTEM {
+            if state.pty_request.is_some() {
+                session.channel_failure(channel)?;
+                return Ok(());
+            }
+            // Extraction starts once the plan line arrives on stdin.
+            state.upload = Some(upload::Upload::new());
+            session.channel_success(channel)?;
+            return Ok(());
+        }
         if name == "openshell-main" {
             let Some(state) = self.channels.get(&channel) else {
                 session.channel_failure(channel)?;
@@ -705,6 +847,7 @@ impl russh::server::Handler for SshHandler {
                     Err(error) => (None, Some(error)),
                 }
             };
+            state.main_input_pending = warning.is_some();
             state.input_sender = input;
             state.main_detach_prefix_pending = false;
             let mut output = main_session.subscribe();
@@ -716,7 +859,7 @@ impl russh::server::Handler for SshHandler {
                     .extended_data(
                         channel,
                         1,
-                        format!("openshell: {error}; attached read-only; press Ctrl-C or Ctrl-D to exit{line_ending}").into_bytes(),
+                        format!("openshell: {error}; attached read-only; retry input after the owner disconnects; press Ctrl-C or Ctrl-D to exit{line_ending}").into_bytes(),
                     )
                     .await;
             }
@@ -754,11 +897,12 @@ impl russh::server::Handler for SshHandler {
                 state.main_output_task = Some(output_task.abort_handle());
             }
         } else if name == "sftp" {
+            session.channel_success(channel)?;
             // The sandbox runtime implements SFTP over the boundary streams so
             // the workload image does not need an sftp-server executable.
             self.start_exec_spec(
                 channel,
-                session,
+                session.handle(),
                 openshell_isolation_interface::contract::ExecSpec {
                     program: String::new(),
                     args: Vec::new(),
@@ -775,6 +919,7 @@ impl russh::server::Handler for SshHandler {
         } else {
             ocsf_emit!(
                 SshActivityBuilder::new(openshell_ocsf::ctx::ctx())
+                    .dst_endpoint((*self.server_endpoint).clone())
                     .activity(ActivityId::Refuse)
                     .action(ActionId::Denied)
                     .disposition(DispositionId::Rejected)
@@ -820,10 +965,28 @@ impl russh::server::Handler for SshHandler {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if self
+            .channels
+            .get(&channel)
+            .is_some_and(|state| state.upload.is_some())
+        {
+            return self.upload_data(channel, data, session).await;
+        }
         let Some(state) = self.channels.get_mut(&channel) else {
             warn!("data on unknown channel {channel:?}");
             return Ok(());
         };
+        if !state.main_attached {
+            // Russh replenishes receive credit before this callback. Waiting
+            // for space here would block signals, close, and output credit on
+            // the same SSH connection. Reject overflow before copying input.
+            if let Some(InputSender::Process(sender)) = &state.input_sender
+                && sender.send(data) == Err(input::SendError::Full)
+            {
+                self.reject_exec_input(channel, session, "process stdin buffer is full")?;
+            }
+            return Ok(());
+        }
         // A viewer has no process stdin to interrupt. Ctrl-C closes only its
         // attachment; the input owner's Ctrl-C still reaches the process.
         if state.main_attached && state.main_input_owner.is_none() && data.contains(&0x03) {
@@ -831,11 +994,35 @@ impl russh::server::Handler for SshHandler {
                 .await;
             return Ok(());
         }
-        let (forward, detach) = if state.main_attached {
+        let denied_prefix = state.main_input_pending && state.main_detach_prefix_pending;
+        let (mut forward, detach) = if state.main_attached {
             filter_main_detach_sequence(&mut state.main_detach_prefix_pending, data)
         } else {
             (data.to_vec(), false)
         };
+        // Remember a denied viewer's prefix only to recognize split detach
+        // sequences. It must not become process input when a later frame wins
+        // the lease: that earlier keystroke was sent without write ownership.
+        if denied_prefix && forward.first() == Some(&MAIN_DETACH_PREFIX) {
+            forward.remove(0);
+        }
+        // A reconnect can precede detection of the old connection's failure.
+        // Retry only on new input, using the same exclusive acquisition as a
+        // fresh attachment. Detach keys retain their read-only behavior.
+        if state.main_attached
+            && state.main_input_pending
+            && !state.main_read_only
+            && !detach
+            && !forward.is_empty()
+            && let Some(main_session) = self.main_session.as_ref()
+            && !main_session.finished()
+            && let Ok((owner, input)) = main_session.acquire_input()
+        {
+            state.main_input_owner = Some(owner);
+            state.input_sender = Some(InputSender::Main(input));
+            state.main_input_pending = false;
+            session.extended_data(channel, 1, b"openshell: input enabled\r\n".to_vec())?;
+        }
         let error = (!forward.is_empty())
             .then(|| state.input_sender.as_ref()?.send(forward).err())
             .flatten();
@@ -849,12 +1036,19 @@ impl russh::server::Handler for SshHandler {
     async fn channel_eof(
         &mut self,
         channel: ChannelId,
-        _session: &mut Session,
+        session: &mut Session,
     ) -> Result<(), Self::Error> {
-        // Drop the input sender so the stdin writer thread sees a
-        // disconnected channel and closes the child's stdin pipe.  This
-        // is essential for commands like `cat | tar xf -` which need
-        // stdin EOF to know the input stream is complete.
+        if self
+            .channels
+            .get(&channel)
+            .and_then(|state| state.upload.as_ref())
+            .is_some_and(upload::Upload::awaiting_plan)
+        {
+            return self.reject_upload(channel, session, Some("upload ended before its plan"));
+        }
+        // Drop only the sender: the writer drains accepted bytes and then
+        // closes stdin. Commands such as `cat | tar xf -` need this half-close
+        // to finish while their output remains available to the SSH client.
         if let Some(state) = self.channels.get_mut(&channel) {
             if state.main_attached
                 && let Some(owner) = state.main_input_owner.take()
@@ -866,9 +1060,27 @@ impl russh::server::Handler for SshHandler {
                 main_session.release_input(owner);
             }
             state.input_sender.take();
+            state.main_input_pending = false;
             state.main_detach_prefix_pending = false;
         } else {
             warn!("channel_eof on unknown channel {channel:?}");
+        }
+        Ok(())
+    }
+
+    async fn extended_data(
+        &mut self,
+        channel: ChannelId,
+        _ext: u32,
+        _data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if self
+            .channels
+            .get(&channel)
+            .is_some_and(|state| state.upload.is_some())
+        {
+            return self.reject_upload(channel, session, None);
         }
         Ok(())
     }
@@ -885,15 +1097,14 @@ impl russh::server::Handler for SshHandler {
             .is_some_and(|state| state.main_attached)
         {
             let signal = match signal {
-                Sig::HUP => Some(nix::sys::signal::Signal::SIGHUP),
-                Sig::INT => Some(nix::sys::signal::Signal::SIGINT),
-                Sig::KILL => Some(nix::sys::signal::Signal::SIGKILL),
-                Sig::QUIT => Some(nix::sys::signal::Signal::SIGQUIT),
-                Sig::TERM => Some(nix::sys::signal::Signal::SIGTERM),
+                Sig::HUP => Some(openshell_isolation_interface::contract::BoundarySignal::Hup),
+                Sig::INT => Some(openshell_isolation_interface::contract::BoundarySignal::Int),
+                Sig::KILL => Some(openshell_isolation_interface::contract::BoundarySignal::Kill),
+                Sig::TERM => Some(openshell_isolation_interface::contract::BoundarySignal::Term),
                 _ => None,
             };
             if let (Some(signal), Some(main_session)) = (signal, self.main_session.as_ref())
-                && let Err(error) = main_session.signal_group(signal).await
+                && let Err(error) = main_session.signal_boundary_group(signal).await
             {
                 warn!(%error, ?signal, "failed to signal canonical main process group");
             }
@@ -923,10 +1134,177 @@ impl russh::server::Handler for SshHandler {
 }
 
 impl SshHandler {
-    async fn start_shell(
+    /// Read the plan, start extraction, then admit archive bytes within credit.
+    async fn upload_data(
+        &mut self,
+        channel: ChannelId,
+        mut data: &[u8],
+        session: &mut Session,
+    ) -> anyhow::Result<()> {
+        let Some(state) = self.channels.get_mut(&channel) else {
+            return Ok(());
+        };
+        let Some(upload) = state.upload.as_mut() else {
+            return Ok(());
+        };
+        if upload.awaiting_plan() {
+            let command = match upload.read_plan(&mut data).and_then(|plan| {
+                plan.map(|plan| openshell_core::upload::build_extract_command(&plan))
+                    .transpose()
+            }) {
+                Ok(None) => return Ok(()),
+                Ok(Some(command)) => command,
+                Err(error) => {
+                    return self.reject_upload(channel, session, Some(&error.to_string()));
+                }
+            };
+            let spec = openshell_isolation_interface::contract::ExecSpec {
+                program: String::new(),
+                args: Vec::new(),
+                shell: Some(openshell_isolation_interface::contract::ShellSpec {
+                    command: Some(command),
+                    login: !state.no_login_shell,
+                }),
+                runtime_helper: None,
+                env: Vec::new(),
+                workdir: None,
+                pty: false,
+            };
+            // Like exec requests, start inline: a close is handled only after
+            // the process is registered with this channel.
+            if let Err(error) = self.start_exec_spec(channel, session.handle(), spec).await {
+                let message = format!("failed to start upload extraction: {error}");
+                return self.reject_upload(channel, session, Some(&message));
+            }
+            if data.is_empty() {
+                return Ok(());
+            }
+        }
+        let Some(state) = self.channels.get_mut(&channel) else {
+            return Ok(());
+        };
+        let (Some(upload), Some(InputSender::Process(sender))) =
+            (state.upload.as_mut(), state.input_sender.as_ref())
+        else {
+            return Ok(());
+        };
+        if !upload.admits(data.len()) {
+            return self.reject_upload(channel, session, None);
+        }
+        match sender.send(data) {
+            Ok(()) => upload.record(data.len()),
+            Err(input::SendError::Full) => return self.reject_upload(channel, session, None),
+            // The extractor closed stdin; its exit status reports the failure.
+            Err(input::SendError::Closed) => {}
+        }
+        Ok(())
+    }
+
+    /// Fail an upload with exit status 74 unless its result was reported.
+    fn reject_upload(
         &mut self,
         channel: ChannelId,
         session: &mut Session,
+        message: Option<&str>,
+    ) -> anyhow::Result<()> {
+        if !self
+            .channels
+            .get(&channel)
+            .and_then(|state| state.upload.as_ref())
+            .is_some_and(upload::Upload::reject)
+        {
+            return Ok(());
+        }
+        // Only startup failures carry a message; the client's output window is
+        // still open then. Later rejections must not queue output.
+        if let Some(message) = message {
+            session.extended_data(channel, 1, format!("openshell: {message}\n").into_bytes())?;
+        }
+        self.reject_exec_input(channel, session, message.unwrap_or("invalid upload stream"))
+    }
+
+    fn reject_exec_input(
+        &mut self,
+        channel: ChannelId,
+        session: &mut Session,
+        reason: &str,
+    ) -> anyhow::Result<()> {
+        if let Some(mut state) = self.channels.remove(&channel) {
+            // A locally initiated close may never call channel_close. Release
+            // input here and keep backend termination off the session loop.
+            state.input_task.take();
+            if let Some(process) = state.process.take() {
+                tokio::spawn(async move {
+                    if let Err(error) = process.terminate().await {
+                        warn!(%error, "failed to terminate rejected exec");
+                    }
+                });
+            }
+        }
+        // Session methods enqueue directly. Do not add stderr data here: with
+        // no output credit, russh would retain it and stop draining Handle
+        // messages for other channels. Exit status needs no output credit.
+        warn!(?channel, "{reason}; terminating exec");
+        session.exit_status_request(channel, 74)?;
+        session.eof(channel)?;
+        session.close(channel)?;
+        Ok(())
+    }
+
+    /// Complete an accepted command request whose boundary process cannot start.
+    /// Request failure alone leaves clients waiting for command output or exit.
+    fn finish_failed_start(
+        &mut self,
+        channel: ChannelId,
+        session: &mut Session,
+        error: &anyhow::Error,
+        terminal: bool,
+    ) -> anyhow::Result<()> {
+        let mut output = None;
+        if let Some(mut state) = self.channels.remove(&channel) {
+            output = state.output.take();
+            state.input_task.take();
+            // A PTY resize can fail after spawning. Release that process too.
+            if let Some(process) = state.process.take() {
+                tokio::spawn(async move {
+                    if let Err(error) = process.terminate().await {
+                        warn!(%error, "failed to terminate exec after startup failure");
+                    }
+                });
+            }
+        }
+        let line_ending = if terminal { "\r\n" } else { "\n" };
+        session.channel_success(channel)?;
+        if let Some(output) = output {
+            let diagnostic =
+                format!("openshell: cannot start command: {error}{line_ending}").into_bytes();
+            tokio::spawn(async move {
+                // Reserve client credit before queueing bytes. Session output
+                // would buffer stderr without credit and block closure and
+                // Handle messages for every channel on this connection.
+                let _ = tokio::time::timeout(
+                    STARTUP_DIAGNOSTIC_TIMEOUT,
+                    output.extended_data_bytes(1, diagnostic),
+                )
+                .await;
+                // Diagnostics may be partial or absent; terminal messages
+                // must still be sent when the peer withholds output credit.
+                let _ = output.exit_status(1).await;
+                let _ = output.eof().await;
+                let _ = output.close().await;
+            });
+        } else {
+            session.exit_status_request(channel, 1)?;
+            session.eof(channel)?;
+            session.close(channel)?;
+        }
+        Ok(())
+    }
+
+    async fn start_shell(
+        &mut self,
+        channel: ChannelId,
+        handle: Handle,
         command: Option<String>,
     ) -> anyhow::Result<()> {
         let state = self
@@ -940,27 +1318,23 @@ impl SshHandler {
             .as_ref()
             .map(|request| vec![("TERM".to_string(), request.term.clone())])
             .unwrap_or_default();
-        let started = self
-            .start_exec_spec(
-                channel,
-                session,
-                openshell_isolation_interface::contract::ExecSpec {
-                    program: String::new(),
-                    args: Vec::new(),
-                    shell: Some(openshell_isolation_interface::contract::ShellSpec {
-                        command,
-                        login: !no_login_shell,
-                    }),
-                    runtime_helper: None,
-                    env,
-                    workdir: None,
-                    pty: pty_requested,
-                },
-            )
-            .await?;
-        if !started {
-            return Ok(());
-        }
+        self.start_exec_spec(
+            channel,
+            handle,
+            openshell_isolation_interface::contract::ExecSpec {
+                program: String::new(),
+                args: Vec::new(),
+                shell: Some(openshell_isolation_interface::contract::ShellSpec {
+                    command,
+                    login: !no_login_shell,
+                }),
+                runtime_helper: None,
+                env,
+                workdir: None,
+                pty: pty_requested,
+            },
+        )
+        .await?;
         if let (Some(pty), Some(terminal)) = (
             pty,
             self.channels
@@ -978,43 +1352,52 @@ impl SshHandler {
     async fn start_exec_spec(
         &mut self,
         channel: ChannelId,
-        session: &mut Session,
+        handle: Handle,
         spec: openshell_isolation_interface::contract::ExecSpec,
-    ) -> anyhow::Result<bool> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    ) -> anyhow::Result<()> {
+        use tokio::io::AsyncReadExt;
 
-        let mut exec = match self.boundary_exec.exec(spec).await {
-            Ok(exec) => exec,
-            Err(error) => {
-                warn!(%error, "SSH boundary exec failed");
-                session.channel_failure(channel)?;
-                session.close(channel)?;
-                return Ok(false);
-            }
-        };
-        session.channel_success(channel)?;
-        let handle = session.handle();
+        let mut exec = self
+            .boundary_exec
+            .exec(spec)
+            .await
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
         let state = self
             .channels
             .get_mut(&channel)
             .ok_or_else(|| anyhow::anyhow!("exec on unknown channel {channel:?}"))?;
+        if state.upload.is_some() && exec.stdin.is_none() {
+            let process = exec.process.clone();
+            tokio::spawn(async move {
+                let _ = process.terminate().await;
+            });
+            anyhow::bail!("extraction process has no stdin");
+        }
         state.process = Some(exec.process.clone());
+        state.command_started = true;
         state.terminal = exec.terminal.take();
         let output_status = exec.output_status.take();
 
-        if let Some(mut stdin) = exec.stdin.take() {
-            let (sender, receiver) = mpsc::channel::<Vec<u8>>();
-            let runtime = tokio::runtime::Handle::current();
-            std::thread::spawn(move || {
-                while let Ok(bytes) = receiver.recv() {
-                    if runtime.block_on(stdin.write_all(&bytes)).is_err() {
-                        break;
-                    }
-                }
-            });
+        let mut finisher = None;
+        if let Some(stdin) = exec.stdin.take() {
+            let (sender, task) = if let Some(upload) = state.upload.as_mut() {
+                let (sender, task, progress) = input::InputTask::spawn_with_progress(stdin);
+                finisher =
+                    Some(upload.start(channel, handle.clone(), progress, exec.process.clone()));
+                (sender, task)
+            } else {
+                input::InputTask::spawn(stdin)
+            };
             state.input_sender = Some(InputSender::Process(sender));
+            state.input_task = Some(task);
         }
+        let input_abort = state
+            .input_task
+            .as_ref()
+            .map(input::InputTask::abort_handle);
 
+        // Upload stdout carries only credit, so extraction output uses stderr.
+        let stdout_extended = finisher.is_some();
         let mut stdout = exec.stdout;
         let stdout_handle = handle.clone();
         let stdout_task = tokio::spawn(async move {
@@ -1023,7 +1406,12 @@ impl SshHandler {
                 match stdout.read(&mut buffer).await {
                     Ok(0) | Err(_) => break,
                     Ok(size) => {
-                        let _ = stdout_handle.data(channel, buffer[..size].to_vec()).await;
+                        let data = buffer[..size].to_vec();
+                        let _ = if stdout_extended {
+                            stdout_handle.extended_data(channel, 1, data).await
+                        } else {
+                            stdout_handle.data(channel, data).await
+                        };
                     }
                 }
             }
@@ -1070,11 +1458,21 @@ impl SshHandler {
                 )) => (128_i32.saturating_add(signal)).max(0).cast_unsigned(),
                 None => 74,
             };
+            let code = match finisher {
+                Some(finisher) => finisher.finish(&handle, code).await,
+                None => Some(code),
+            };
+            if let Some(input_abort) = input_abort {
+                input_abort.abort();
+            }
+            let Some(code) = code else {
+                return;
+            };
             let _ = handle.eof(channel).await;
             let _ = handle.exit_status_request(channel, code).await;
             let _ = handle.close(channel).await;
         });
-        Ok(true)
+        Ok(())
     }
 
     async fn close_main_attachment(
@@ -1096,6 +1494,7 @@ impl SshHandler {
                 main_session.release_input(owner);
             }
             state.input_sender.take();
+            state.main_input_pending = false;
             state.main_detach_prefix_pending = false;
             if let Some(task) = state.main_output_task.take() {
                 task.abort();
@@ -1228,26 +1627,151 @@ fn direct_tcpip_target(
 )]
 mod tests {
     use super::*;
-    use std::io::Write as _;
-    use std::process::{Command, Stdio};
 
-    struct AcceptAnyServerKey;
+    #[test]
+    fn ssh_events_name_their_own_server_socket_and_conform_to_ocsf() {
+        // A shared supervisor runs one SSH server per sandbox; each server's
+        // events must name its own socket.
+        for socket in ["/run/openshell/a/ssh.sock", "/run/openshell/b/ssh.sock"] {
+            let event = SshActivityBuilder::new(openshell_ocsf::ctx::ctx())
+                .dst_endpoint(ssh_server_endpoint(Path::new(socket)))
+                .activity(ActivityId::Open)
+                .action(ActionId::Allowed)
+                .message("SSH connection accepted on supervisor Unix socket")
+                .build();
+            let json = event.to_json().unwrap();
+            assert_eq!(
+                json["dst_endpoint"],
+                serde_json::json!({"name": socket, "svc_name": "ssh"})
+            );
+            openshell_ocsf_validate::validate_event(&json).unwrap_or_else(|e| panic!("{e}"));
+        }
+    }
+
+    pub(super) struct AcceptAnyServerKey;
+
+    struct PinnedServerKey(String);
+
+    impl russh::client::Handler for PinnedServerKey {
+        type Error = russh::Error;
+
+        async fn check_server_key(
+            &mut self,
+            key: &russh::keys::PublicKeyOrCertificate,
+        ) -> Result<bool, Self::Error> {
+            Ok(key
+                .public_key()
+                .fingerprint(russh::keys::HashAlg::Sha256)
+                .to_string()
+                == self.0)
+        }
+    }
+
+    #[test]
+    fn managed_host_key_rejects_missing_and_invalid_material() {
+        assert!(parse_host_key(None).is_err());
+        let secret = openshell_core::jwt::SecretSshHostKey::new("secret-invalid-key".to_string());
+        let error = parse_host_key(Some(&secret)).unwrap_err().to_string();
+        assert!(!error.contains(secret.expose_secret()));
+        let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let secret = openshell_core::jwt::SecretSshHostKey::new(
+            key.to_openssh(russh::keys::ssh_key::LineEnding::default())
+                .unwrap()
+                .to_string(),
+        );
+        let decoded = parse_host_key(Some(&secret)).unwrap();
+        assert_eq!(key.public_key(), decoded.public_key());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pinned_identity_matches_direct_and_relayed_ssh_after_listener_restart() {
+        let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let fingerprint = key
+            .public_key()
+            .fingerprint(russh::keys::HashAlg::Sha256)
+            .to_string();
+        let temp = tempfile::tempdir().unwrap();
+        for relay in [false, true] {
+            let socket = temp.path().join("ssh.sock");
+            let (listener, config, _) =
+                ssh_server_init(&socket, &None, false, key.clone()).unwrap();
+            let server_endpoint = Arc::new(ssh_server_endpoint(&socket));
+            let server = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let config = config.clone();
+                    let server_endpoint = server_endpoint.clone();
+                    tokio::spawn(async move {
+                        let handler = SshHandler::new(
+                            rpc_test::loopback(Arc::new(TestLoopbackConnector)),
+                            rpc_test::exec(Arc::new(RejectingExec)),
+                            None,
+                            server_endpoint,
+                        );
+                        if let Ok(session) =
+                            russh::server::run_stream(config, stream, handler).await
+                        {
+                            let _ = session.await;
+                        }
+                    });
+                }
+            });
+            let direct = tokio::net::UnixStream::connect(&socket).await.unwrap();
+            let stream: openshell_isolation_interface::contract::BoundaryDuplexStream = if relay {
+                let (client, mut tunnel) = tokio::io::duplex(64 * 1024);
+                tokio::spawn(async move {
+                    let mut direct = direct;
+                    let _ = tokio::io::copy_bidirectional(&mut tunnel, &mut direct).await;
+                });
+                Box::new(client)
+            } else {
+                Box::new(direct)
+            };
+            let mut client = russh::client::connect_stream(
+                Arc::new(russh::client::Config::default()),
+                stream,
+                PinnedServerKey(fingerprint.clone()),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                client.authenticate_none("sandbox").await.unwrap(),
+                russh::client::AuthResult::Success
+            ));
+            client
+                .disconnect(russh::Disconnect::ByApplication, "done", "")
+                .await
+                .unwrap();
+            let stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+            assert!(
+                russh::client::connect_stream(
+                    Arc::new(russh::client::Config::default()),
+                    stream,
+                    PinnedServerKey("SHA256:wrong".to_string())
+                )
+                .await
+                .is_err()
+            );
+            server.abort();
+            let _ = server.await;
+        }
+    }
 
     impl russh::client::Handler for AcceptAnyServerKey {
         type Error = russh::Error;
 
         async fn check_server_key(
             &mut self,
-            _server_public_key: &russh::keys::PublicKey,
+            _server_public_key: &russh::keys::PublicKeyOrCertificate,
         ) -> Result<bool, Self::Error> {
             Ok(true)
         }
     }
 
-    struct TestLoopbackConnector;
+    pub(super) struct TestLoopbackConnector;
 
     #[async_trait::async_trait]
-    impl openshell_isolation_interface::contract::BoundaryLoopbackConnector for TestLoopbackConnector {
+    impl rpc_test::BoundaryLoopbackConnector for TestLoopbackConnector {
         async fn connect(
             &self,
             target: openshell_isolation_interface::contract::LoopbackTarget,
@@ -1255,26 +1779,27 @@ mod tests {
             openshell_isolation_interface::contract::BoundaryDuplexStream,
             openshell_isolation_interface::contract::BackendError,
         > {
-            let stream = tokio::net::TcpStream::connect((target.host(), target.port()))
-                .await
-                .map_err(|error| {
-                    openshell_isolation_interface::contract::BackendError::Process(
-                        error.to_string(),
-                    )
-                })?;
+            let stream = openshell_core::net::connect_tcp_nodelay_best_effort((
+                target.host(),
+                target.port(),
+            ))
+            .await
+            .map_err(|error| {
+                openshell_isolation_interface::contract::BackendError::Process(error.to_string())
+            })?;
             Ok(Box::new(stream))
         }
     }
 
-    struct RejectingExec;
+    pub(super) struct RejectingExec;
 
     #[async_trait::async_trait]
-    impl openshell_isolation_interface::contract::BoundaryExec for RejectingExec {
+    impl rpc_test::BoundaryExec for RejectingExec {
         async fn exec(
             &self,
             _spec: openshell_isolation_interface::contract::ExecSpec,
         ) -> std::result::Result<
-            openshell_isolation_interface::contract::ExecSession,
+            rpc_test::ExecSession,
             openshell_isolation_interface::contract::BackendError,
         > {
             Err(
@@ -1292,6 +1817,19 @@ mod tests {
     async fn main_test_client(
         main_session: Option<Arc<MainSession>>,
     ) -> russh::client::Handle<AcceptAnyServerKey> {
+        test_client(
+            main_session,
+            rpc_test::exec(Arc::new(RejectingExec)),
+            russh::client::Config::default(),
+        )
+        .await
+    }
+
+    pub(super) async fn test_client(
+        main_session: Option<Arc<MainSession>>,
+        boundary_exec: Arc<openshell_sandbox_backend::BoundaryExec>,
+        client_config: russh::client::Config,
+    ) -> russh::client::Handle<AcceptAnyServerKey> {
         let host_key = {
             let mut rng = rand::rng();
             PrivateKey::random(&mut rng, Algorithm::Ed25519).expect("host key")
@@ -1303,9 +1841,12 @@ mod tests {
         server_config.keys.push(host_key);
 
         let handler = SshHandler::new(
-            Arc::new(TestLoopbackConnector),
-            Arc::new(RejectingExec),
+            rpc_test::loopback(Arc::new(TestLoopbackConnector)),
+            boundary_exec,
             main_session,
+            Arc::new(ssh_server_endpoint(Path::new(
+                "/run/openshell/test/ssh.sock",
+            ))),
         );
         let (server_stream, client_stream) = tokio::io::duplex(64 * 1024);
         tokio::spawn(async move {
@@ -1317,7 +1858,7 @@ mod tests {
         });
 
         let mut client = russh::client::connect_stream(
-            Arc::new(russh::client::Config::default()),
+            Arc::new(client_config),
             client_stream,
             AcceptAnyServerKey,
         )
@@ -1493,6 +2034,125 @@ mod tests {
         ));
     }
 
+    async fn assert_boundary_start_failure(shell: bool, terminal: bool) {
+        let client = authenticated_test_client().await;
+        let mut channel = client.channel_open_session().await.unwrap();
+        if terminal {
+            channel
+                .request_pty(true, "xterm", 80, 24, 0, 0, &[])
+                .await
+                .unwrap();
+            assert!(matches!(
+                next_main_event(&mut channel).await,
+                russh::ChannelMsg::Success
+            ));
+        }
+        if shell {
+            channel.request_shell(true).await.unwrap();
+        } else {
+            channel.exec(true, "true").await.unwrap();
+        }
+        assert!(matches!(
+            next_main_event(&mut channel).await,
+            russh::ChannelMsg::Success
+        ));
+        match next_main_event(&mut channel).await {
+            russh::ChannelMsg::ExtendedData { data, ext: 1 } => {
+                let message = String::from_utf8_lossy(&data);
+                assert!(
+                    message.starts_with("openshell: cannot start command: "),
+                    "{message}"
+                );
+                assert!(
+                    message.contains("exec is not used by direct-tcpip tests"),
+                    "{message}"
+                );
+                assert!(message.ends_with(if terminal { "\r\n" } else { "\n" }));
+            }
+            event => panic!("expected startup diagnostic on stderr, got {event:?}"),
+        }
+        assert!(matches!(
+            next_main_event(&mut channel).await,
+            russh::ChannelMsg::ExitStatus { exit_status: 1 }
+        ));
+        assert!(matches!(
+            next_main_event(&mut channel).await,
+            russh::ChannelMsg::Eof
+        ));
+        assert!(matches!(
+            next_main_event(&mut channel).await,
+            russh::ChannelMsg::Close
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), channel.wait())
+                .await
+                .expect("failed command channel must close")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn boundary_exec_start_failure_reports_error_and_closes_channel() {
+        for terminal in [false, true] {
+            assert_boundary_start_failure(false, terminal).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn boundary_shell_start_failure_reports_error_and_closes_channel() {
+        for terminal in [false, true] {
+            assert_boundary_start_failure(true, terminal).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn main_attachment_rejects_extra_commands_without_losing_input_lease() {
+        for shell in [false, true] {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let (main, mut input) = MainSession::inert_with_input();
+                let client = main_test_client(Some(main.clone())).await;
+                let mut attached = client.channel_open_session().await.unwrap();
+                attached
+                    .request_subsystem(true, "openshell-main")
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    next_main_event(&mut attached).await,
+                    russh::ChannelMsg::Success
+                ));
+                if shell {
+                    attached.request_shell(true).await.unwrap();
+                } else {
+                    attached.exec(true, "extra").await.unwrap();
+                }
+                assert!(matches!(
+                    next_main_event(&mut attached).await,
+                    russh::ChannelMsg::Failure
+                ));
+                attached.data(&b"still attached"[..]).await.unwrap();
+                assert_eq!(input.recv().await.unwrap(), b"still attached");
+                attached.close().await.unwrap();
+                // Processing a new channel follows the previous close on the
+                // wire, so the old owner's lease must already be released.
+                let mut fresh = client.channel_open_session().await.unwrap();
+                fresh
+                    .request_subsystem(true, "openshell-main")
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    next_main_event(&mut fresh).await,
+                    russh::ChannelMsg::Success
+                ));
+                fresh.data(&b"new owner"[..]).await.unwrap();
+                assert_eq!(input.recv().await.unwrap(), b"new owner");
+                assert!(!main.finished());
+                fresh.close().await.unwrap();
+            })
+            .await
+            .expect("extra command stranded main attachment or input lease");
+        }
+    }
+
     #[tokio::test]
     async fn main_attachment_missing_session_reports_terminal_error() {
         assert_main_rejection(None, false, "openshell: cannot connect to the canonical main process: no main session is available\n").await;
@@ -1556,7 +2216,7 @@ mod tests {
                 assert_eq!(
                     String::from_utf8_lossy(&data),
                     format!(
-                        "openshell: canonical main process already has an input owner; attached read-only; press Ctrl-C or Ctrl-D to exit{line_ending}"
+                        "openshell: canonical main process already has an input owner; attached read-only; retry input after the owner disconnects; press Ctrl-C or Ctrl-D to exit{line_ending}"
                     )
                 );
             }
@@ -1697,14 +2357,13 @@ mod tests {
 
     #[tokio::test]
     async fn main_attachment_accepts_declared_session_after_process_exit() {
-        let (main_session, mut slave) = MainSession::terminal_for_test();
+        let main_session = MainSession::inert();
         let mut output = main_session.subscribe();
-        slave.write_all(b"retained output").unwrap();
+        main_session.publish_test_output(b"retained output");
         assert!(matches!(
             tokio::time::timeout(Duration::from_secs(5), output.recv()).await.unwrap().unwrap(),
             MainOutput::Stdout(data) if data == b"retained output"[..]
         ));
-        drop(slave);
         assert!(
             tokio::time::timeout(Duration::from_secs(5), main_session.finish(23, true))
                 .await
@@ -1773,7 +2432,13 @@ mod tests {
         set_file_mode(&parent, 0o775);
         let socket = parent.join("ssh.sock");
 
-        let (listener, _, _) = ssh_server_init(&socket, &None, false).unwrap();
+        let (listener, _, _) = ssh_server_init(
+            &socket,
+            &None,
+            false,
+            PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap(),
+        )
+        .unwrap();
         drop(listener);
 
         assert_eq!(file_mode(&parent), 0o700);
@@ -1789,7 +2454,13 @@ mod tests {
         set_file_mode(&parent, 0o775);
         let socket = parent.join("ssh.sock");
 
-        let (listener, _, _) = ssh_server_init(&socket, &None, true).unwrap();
+        let (listener, _, _) = ssh_server_init(
+            &socket,
+            &None,
+            true,
+            PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap(),
+        )
+        .unwrap();
         drop(listener);
 
         assert_eq!(file_mode(&parent), 0o775);
@@ -1800,7 +2471,13 @@ mod tests {
     #[tokio::test]
     async fn ssh_server_abstract_socket_cannot_be_replaced_while_bound() {
         let socket = PathBuf::from(format!("@openshell-ssh-test-{}", uuid::Uuid::new_v4()));
-        let (listener, _, _) = ssh_server_init(&socket, &None, true).unwrap();
+        let (listener, _, _) = ssh_server_init(
+            &socket,
+            &None,
+            true,
+            PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap(),
+        )
+        .unwrap();
 
         assert!(
             !socket.exists(),
@@ -1812,109 +2489,6 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
 
         drop(listener);
-    }
-
-    /// Verify that dropping the input sender (the operation `channel_eof`
-    /// performs) causes the stdin writer loop to exit and close the child's
-    /// stdin pipe.  Without this, commands like `cat | tar xf -` used by
-    /// `sync --up` hang forever waiting for EOF on stdin.
-    #[test]
-    fn dropping_input_sender_closes_child_stdin() {
-        let (sender, receiver) = mpsc::channel::<Vec<u8>>();
-
-        let mut child = Command::new("cat")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("failed to spawn cat");
-
-        let child_stdin = child.stdin.take().expect("stdin must be piped");
-
-        // Replicate the stdin writer loop from spawn_pipe_exec.
-        std::thread::spawn(move || {
-            let mut stdin = child_stdin;
-            while let Ok(bytes) = receiver.recv() {
-                if stdin.write_all(&bytes).is_err() {
-                    break;
-                }
-                let _ = stdin.flush();
-            }
-        });
-
-        sender.send(b"hello".to_vec()).unwrap();
-
-        // Simulate what channel_eof does: drop the sender.
-        drop(sender);
-
-        // cat should see EOF on stdin and exit.  Use a timeout so the test
-        // fails fast instead of hanging if the mechanism is broken.
-        let (done_tx, done_rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = done_tx.send(child.wait_with_output());
-        });
-        let output = done_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("cat hung for 5s — stdin was not closed (channel_eof bug)")
-            .expect("failed to wait for cat");
-
-        assert!(
-            output.status.success(),
-            "cat exited with {:?}",
-            output.status
-        );
-        assert_eq!(output.stdout, b"hello");
-    }
-
-    /// Verify that the stdin writer delivers all buffered data before exiting
-    /// when the sender is dropped.  This ensures channel_eof doesn't cause
-    /// data loss — only signals "no more data after this".
-    #[test]
-    fn stdin_writer_delivers_buffered_data_before_eof() {
-        let (sender, receiver) = mpsc::channel::<Vec<u8>>();
-
-        let mut child = Command::new("wc")
-            .arg("-c")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("failed to spawn wc");
-
-        let child_stdin = child.stdin.take().expect("stdin must be piped");
-
-        std::thread::spawn(move || {
-            let mut stdin = child_stdin;
-            while let Ok(bytes) = receiver.recv() {
-                if stdin.write_all(&bytes).is_err() {
-                    break;
-                }
-                let _ = stdin.flush();
-            }
-        });
-
-        // Send multiple chunks, then drop the sender.
-        for _ in 0..100 {
-            sender.send(vec![0u8; 1024]).unwrap();
-        }
-        drop(sender);
-
-        let (done_tx, done_rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = done_tx.send(child.wait_with_output());
-        });
-        let output = done_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("wc hung for 5s — stdin was not closed")
-            .expect("failed to wait for wc");
-
-        let count: usize = String::from_utf8_lossy(&output.stdout)
-            .trim()
-            .parse()
-            .expect("wc output was not a number");
-        assert_eq!(
-            count,
-            100 * 1024,
-            "expected all 100 KiB delivered before EOF"
-        );
     }
 
     // -----------------------------------------------------------------------
@@ -1965,105 +2539,5 @@ mod tests {
         assert!(!is_loopback_host(""));
         assert!(!is_loopback_host("not-an-ip"));
         assert!(!is_loopback_host("[]"));
-    }
-
-    #[test]
-    fn channel_state_independent_input_senders() {
-        // Verify that each channel gets its own input sender so that
-        // data() and channel_eof() affect only the targeted channel.
-        let (tx_a, rx_a) = mpsc::channel::<Vec<u8>>();
-        let (tx_b, rx_b) = mpsc::channel::<Vec<u8>>();
-
-        let mut state_a = ChannelState {
-            input_sender: Some(InputSender::Process(tx_a)),
-            ..Default::default()
-        };
-        let state_b = ChannelState {
-            input_sender: Some(InputSender::Process(tx_b)),
-            ..Default::default()
-        };
-
-        // Send data to channel A only.
-        state_a
-            .input_sender
-            .as_ref()
-            .unwrap()
-            .send(b"hello-a".to_vec())
-            .unwrap();
-        // Send data to channel B only.
-        state_b
-            .input_sender
-            .as_ref()
-            .unwrap()
-            .send(b"hello-b".to_vec())
-            .unwrap();
-
-        assert_eq!(rx_a.recv().unwrap(), b"hello-a");
-        assert_eq!(rx_b.recv().unwrap(), b"hello-b");
-
-        // EOF on channel A (drop sender) should not affect channel B.
-        state_a.input_sender.take();
-        assert!(
-            rx_a.recv().is_err(),
-            "channel A sender dropped, recv should fail"
-        );
-
-        // Channel B should still be functional.
-        state_b
-            .input_sender
-            .as_ref()
-            .unwrap()
-            .send(b"still-alive".to_vec())
-            .unwrap();
-        assert_eq!(rx_b.recv().unwrap(), b"still-alive");
-    }
-
-    #[tokio::test]
-    async fn exec_request_boundary_error_returns_channel_failure_without_dropping_transport() {
-        let client = authenticated_test_client().await;
-        let mut channel = client
-            .channel_open_session()
-            .await
-            .expect("open session channel");
-        channel
-            .exec(true, b"echo hi")
-            .await
-            .expect("send exec request");
-        let first_msg = tokio::time::timeout(Duration::from_secs(2), channel.wait())
-            .await
-            .expect("server must respond promptly to failed exec")
-            .expect("expected channel failure message");
-        assert!(
-            matches!(first_msg, russh::ChannelMsg::Failure),
-            "expected ChannelMsg::Failure from boundary exec error, got {first_msg:?}"
-        );
-        // The SSH transport must stay alive rather than abruptly dropping the
-        // Unix socket and causing a Broken pipe in the relay bridge.
-        let second = client
-            .channel_open_session()
-            .await
-            .expect("SSH transport must remain open after channel failure");
-        second.close().await.expect("close second channel");
-    }
-
-    #[tokio::test]
-    async fn shell_request_boundary_error_returns_channel_failure_without_dropping_transport() {
-        let client = authenticated_test_client().await;
-        let mut channel = client
-            .channel_open_session()
-            .await
-            .expect("open session channel");
-        channel
-            .request_shell(true)
-            .await
-            .expect("send shell request");
-        let first_msg = tokio::time::timeout(Duration::from_secs(2), channel.wait())
-            .await
-            .expect("server must respond promptly to failed shell")
-            .expect("expected channel failure message");
-        assert!(
-            matches!(first_msg, russh::ChannelMsg::Failure),
-            "expected ChannelMsg::Failure from boundary shell error, got {first_msg:?}"
-        );
     }
 }

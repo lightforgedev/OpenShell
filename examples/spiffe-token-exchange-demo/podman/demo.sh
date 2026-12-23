@@ -43,7 +43,7 @@ SPIRE_SERVER_CONTAINER="${SPIRE_SERVER_CONTAINER:-openshell-spiffe-demo-spire-se
 SPIRE_AGENT_CONTAINER="${SPIRE_AGENT_CONTAINER:-openshell-spiffe-demo-spire-agent}"
 SPIRE_OIDC_CONTAINER="${SPIRE_OIDC_CONTAINER:-openshell-spiffe-demo-spire-oidc}"
 GATEWAY_CONTAINER="${GATEWAY_CONTAINER:-openshell-spiffe-demo-gateway}"
-GATEWAY_IMAGE="${GATEWAY_IMAGE:-ghcr.io/nvidia/openshell/gateway:latest}"
+GATEWAY_IMAGE="${GATEWAY_IMAGE:-quay.io/ai-openshell/gateway:latest}"
 SANDBOX_IMAGE="${SANDBOX_IMAGE:-}"
 SUPERVISOR_IMAGE="${SUPERVISOR_IMAGE:-}"
 SANDBOX_IMAGE_PULL_POLICY="${SANDBOX_IMAGE_PULL_POLICY:-if_not_present}"
@@ -644,7 +644,7 @@ SUBJECT_TOKEN="$(curl -fsS "http://127.0.0.1:${TOKEN_ISSUER_PORT}/demo-subject-t
 
 run "${OS[@]}" profile lint -f "$RENDERED_PROFILE"
 run "${OS[@]}" profile import -f "$RENDERED_PROFILE"
-run "${OS[@]}" provider create --name "$PROVIDER_NAME" --type "$PROFILE_ID" --credential "subject_token=${SUBJECT_TOKEN}"
+subject_token="$SUBJECT_TOKEN" run "${OS[@]}" provider create --name "$PROVIDER_NAME" --type "$PROFILE_ID" --credential subject_token
 run "${OS[@]}" sandbox create --name "$SANDBOX_NAME" --provider "$PROVIDER_NAME" --keep --no-tty -- echo "sandbox ready"
 
 SANDBOX_ID="$(sandbox_id)"

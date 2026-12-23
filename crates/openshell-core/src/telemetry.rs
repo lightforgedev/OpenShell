@@ -4,7 +4,7 @@
 //! Best-effort anonymous telemetry emission helpers.
 
 #[cfg(feature = "telemetry")]
-use chrono::{SecondsFormat, Utc};
+use jiff::Timestamp;
 #[cfg(feature = "telemetry")]
 use reqwest::blocking::Client;
 use serde_json::{Value, json};
@@ -105,6 +105,8 @@ pub enum LifecycleOperation {
     Delete,
     Stop,
     Start,
+    Suspend,
+    Resume,
     Update,
 }
 
@@ -116,6 +118,8 @@ impl LifecycleOperation {
             Self::Delete => "delete",
             Self::Stop => "stop",
             Self::Start => "start",
+            Self::Suspend => "suspend",
+            Self::Resume => "resume",
             Self::Update => "update",
         }
     }
@@ -355,7 +359,7 @@ fn telemetry_endpoint_from(endpoint: Option<&str>) -> Option<String> {
 
 #[cfg(feature = "telemetry")]
 fn timestamp() -> String {
-    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+    format!("{:.3}", Timestamp::now())
 }
 
 #[cfg(feature = "telemetry")]
@@ -429,7 +433,7 @@ fn telemetry_worker(rx: mpsc::Receiver<TelemetryEvent>) {
 
 #[cfg(feature = "telemetry")]
 fn publish_payload(endpoint: &str, payload: Value) -> Result<(), reqwest::Error> {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    openshell_crypto::tls::ensure_default_provider();
     Client::builder()
         .use_rustls_tls()
         .tls_built_in_root_certs(true)
@@ -613,6 +617,15 @@ where
 #[cfg(all(test, feature = "telemetry"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timestamp_uses_utc_milliseconds() {
+        let value = timestamp();
+        value.parse::<Timestamp>().unwrap();
+        assert_eq!(value.len(), 24);
+        assert_eq!(value.as_bytes()[19], b'.');
+        assert!(value.ends_with('Z'));
+    }
 
     #[test]
     fn telemetry_enabled_defaults_true() {

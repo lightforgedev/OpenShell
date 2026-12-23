@@ -1,0 +1,30 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+---
+# The environment's base setup layer records its container runtime in
+# /etc/ansible/facts.d/tmachine.fact (tests/tmachine/layers.nix).
+- name: Read the tmachine container runtime fact
+  ansible.builtin.setup:
+    gather_subset: ["!all", "!min", "local"]
+    filter: ansible_local
+
+- name: Require the tmachine container runtime fact
+  ansible.builtin.assert:
+    that: ansible_local.tmachine is defined
+    fail_msg: >-
+      /etc/ansible/facts.d/tmachine.fact is missing; the environment's base
+      layer must declare its container runtime
+
+- name: Set OpenShell gateway runtime values
+  vars:
+    runtime: "{{ ansible_local.tmachine }}"
+    rootful_podman: "{{ runtime.name == 'podman' and not runtime.rootless }}"
+  ansible.builtin.set_fact:
+    openshell_gateway_driver: "{{ runtime.name }}"
+    openshell_gateway_user: "{{ 'root' if rootful_podman else 'tmachine' }}"
+    openshell_gateway_home: "{{ '/root' if rootful_podman else '/home/tmachine' }}"
+    # tmachine is uid 1000 in every base image.
+    openshell_gateway_uid: "{{ '0' if rootful_podman else '1000' }}"
+    openshell_gateway_bind_address: "{{ '127.0.0.1:17670' if runtime.name == 'docker' else '0.0.0.0:17670' }}"
+    openshell_runtime_socket: "{{ runtime.socket }}"

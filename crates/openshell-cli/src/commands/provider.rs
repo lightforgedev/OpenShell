@@ -19,12 +19,12 @@ use openshell_core::proto::{
     DeleteProviderProfileRequest, DeleteProviderRefreshRequest, DeleteProviderRequest,
     DetachSandboxProviderRequest, GetProviderProfileRequest, GetProviderRefreshStatusRequest,
     GetProviderRequest, GetSandboxRequest, ImportProviderProfilesRequest,
-    LintProviderProfilesRequest, ListProviderProfilesRequest, ListProvidersRequest,
-    ListSandboxProvidersRequest, Provider, ProviderCredentialRefreshRecoveryAction,
-    ProviderCredentialRefreshStatus, ProviderCredentialRefreshStrategy,
-    ProviderCredentialTokenGrantType, ProviderMutationKind, ProviderProfile,
-    ProviderProfileDiagnostic, ProviderProfileImportItem, RotateProviderCredentialRequest,
-    UpdateProviderProfilesRequest, UpdateProviderRequest,
+    InlineProviderRefreshSecretsRequest, LintProviderProfilesRequest, ListProviderProfilesRequest,
+    ListProvidersRequest, ListSandboxProvidersRequest, Provider, ProviderCredentialRefresh,
+    ProviderCredentialRefreshRecoveryAction, ProviderCredentialRefreshStatus,
+    ProviderCredentialRefreshStrategy, ProviderCredentialTokenGrantType, ProviderMutationKind,
+    ProviderProfile, ProviderProfileDiagnostic, ProviderProfileImportItem,
+    RotateProviderCredentialRequest, UpdateProviderProfilesRequest, UpdateProviderRequest,
 };
 use openshell_core::rpc_error::{ERROR_DOMAIN, decode_details};
 use openshell_core::{ObjectId, ObjectName, ObjectWorkspace};
@@ -129,6 +129,10 @@ pub async fn sandbox_provider_list(
     Ok(())
 }
 
+/// Attempts for an attach or detach whose resource version went stale between
+/// the command's read and its write.
+const PROVIDER_ATTACHMENT_CAS_ATTEMPTS: u32 = 5;
+
 /// Save a provider attachment and optionally wait for its installed authority.
 pub async fn sandbox_provider_attach(
     server: &str,
@@ -141,45 +145,53 @@ pub async fn sandbox_provider_attach(
     readiness.validate()?;
     let mut client = grpc_client(server, tls).await?;
 
-    // Fetch current sandbox to get resource_version for CAS
-    let sandbox = client
-        .get_sandbox(GetSandboxRequest {
-            name: (name).to_string(),
-            workspace_scope: Some(openshell_core::proto::workspace_selector(
-                (workspace).to_string(),
-            )),
-        })
-        .await
-        .map_err(|status| miette!("provider attachment lookup failed ({})", status.code()))?
-        .into_inner()
-        .sandbox
-        .ok_or_else(|| miette::miette!("sandbox not found"))?;
+    // The resource version only guards this command's own read, so a
+    // conflict from a concurrent status write is retried with a fresh read.
+    let mut attempt = 1;
+    let (sandbox, response) = loop {
+        let sandbox = client
+            .get_sandbox(GetSandboxRequest {
+                name: (name).to_string(),
+                workspace_scope: Some(openshell_core::proto::workspace_selector(
+                    (workspace).to_string(),
+                )),
+            })
+            .await
+            .map_err(|status| miette!("provider attachment lookup failed ({})", status.code()))?
+            .into_inner()
+            .sandbox
+            .ok_or_else(|| miette::miette!("sandbox not found"))?;
 
-    let resource_version = sandbox.metadata.as_ref().map_or(0, |m| m.resource_version);
+        let resource_version = sandbox.metadata.as_ref().map_or(0, |m| m.resource_version);
 
-    let response = match client
-        .attach_sandbox_provider(AttachSandboxProviderRequest {
-            request_id: String::new(),
-            sandbox: (name).to_string(),
-            workspace_scope: Some(openshell_core::proto::workspace_selector(
-                (workspace).to_string(),
-            )),
-            provider: provider.to_string(),
-            expected_resource_version: resource_version,
-        })
-        .await
-    {
-        Ok(response) => response.into_inner(),
-        // Explicit post-save uncertainty takes precedence over a generic retry hint.
-        Err(status)
-            if status.code() == Code::Aborted && !provider_mutation_is_uncertain(&status) =>
+        match client
+            .attach_sandbox_provider(AttachSandboxProviderRequest {
+                request_id: String::new(),
+                sandbox: (name).to_string(),
+                workspace_scope: Some(openshell_core::proto::workspace_selector(
+                    (workspace).to_string(),
+                )),
+                provider: provider.to_string(),
+                expected_resource_version: resource_version,
+            })
+            .await
         {
-            return Err(miette::miette!(
-                "Failed to attach provider: sandbox was modified by another operation.\n\
-                 Please retry the command."
-            ));
+            Ok(response) => break (sandbox, response.into_inner()),
+            // Explicit post-save uncertainty takes precedence over a generic retry hint.
+            Err(status)
+                if status.code() == Code::Aborted && !provider_mutation_is_uncertain(&status) =>
+            {
+                if attempt < PROVIDER_ATTACHMENT_CAS_ATTEMPTS {
+                    attempt += 1;
+                    continue;
+                }
+                return Err(miette::miette!(
+                    "Failed to attach provider: sandbox was modified by another operation.\n\
+                     Please retry the command."
+                ));
+            }
+            Err(error) => return Err(provider_mutation_error(&error, "attachment")),
         }
-        Err(error) => return Err(provider_mutation_error(&error, "attachment")),
     };
 
     let receipt = response.receipt.ok_or_else(|| {
@@ -216,45 +228,53 @@ pub async fn sandbox_provider_detach(
     readiness.validate()?;
     let mut client = grpc_client(server, tls).await?;
 
-    // Fetch current sandbox to get resource_version for CAS
-    let sandbox = client
-        .get_sandbox(GetSandboxRequest {
-            name: (name).to_string(),
-            workspace_scope: Some(openshell_core::proto::workspace_selector(
-                (workspace).to_string(),
-            )),
-        })
-        .await
-        .map_err(|status| miette!("provider detachment lookup failed ({})", status.code()))?
-        .into_inner()
-        .sandbox
-        .ok_or_else(|| miette::miette!("sandbox not found"))?;
+    // The resource version only guards this command's own read, so a
+    // conflict from a concurrent status write is retried with a fresh read.
+    let mut attempt = 1;
+    let (sandbox, response) = loop {
+        let sandbox = client
+            .get_sandbox(GetSandboxRequest {
+                name: (name).to_string(),
+                workspace_scope: Some(openshell_core::proto::workspace_selector(
+                    (workspace).to_string(),
+                )),
+            })
+            .await
+            .map_err(|status| miette!("provider detachment lookup failed ({})", status.code()))?
+            .into_inner()
+            .sandbox
+            .ok_or_else(|| miette::miette!("sandbox not found"))?;
 
-    let resource_version = sandbox.metadata.as_ref().map_or(0, |m| m.resource_version);
+        let resource_version = sandbox.metadata.as_ref().map_or(0, |m| m.resource_version);
 
-    let response = match client
-        .detach_sandbox_provider(DetachSandboxProviderRequest {
-            request_id: String::new(),
-            sandbox: (name).to_string(),
-            workspace_scope: Some(openshell_core::proto::workspace_selector(
-                (workspace).to_string(),
-            )),
-            provider: provider.to_string(),
-            expected_resource_version: resource_version,
-        })
-        .await
-    {
-        Ok(response) => response.into_inner(),
-        // Explicit post-save uncertainty takes precedence over a generic retry hint.
-        Err(status)
-            if status.code() == Code::Aborted && !provider_mutation_is_uncertain(&status) =>
+        match client
+            .detach_sandbox_provider(DetachSandboxProviderRequest {
+                request_id: String::new(),
+                sandbox: (name).to_string(),
+                workspace_scope: Some(openshell_core::proto::workspace_selector(
+                    (workspace).to_string(),
+                )),
+                provider: provider.to_string(),
+                expected_resource_version: resource_version,
+            })
+            .await
         {
-            return Err(miette::miette!(
-                "Failed to detach provider: sandbox was modified by another operation.\n\
-                 Please retry the command."
-            ));
+            Ok(response) => break (sandbox, response.into_inner()),
+            // Explicit post-save uncertainty takes precedence over a generic retry hint.
+            Err(status)
+                if status.code() == Code::Aborted && !provider_mutation_is_uncertain(&status) =>
+            {
+                if attempt < PROVIDER_ATTACHMENT_CAS_ATTEMPTS {
+                    attempt += 1;
+                    continue;
+                }
+                return Err(miette::miette!(
+                    "Failed to detach provider: sandbox was modified by another operation.\n\
+                     Please retry the command."
+                ));
+            }
+            Err(error) => return Err(provider_mutation_error(&error, "detachment")),
         }
-        Err(error) => return Err(provider_mutation_error(&error, "detachment")),
     };
 
     let receipt = response.receipt.ok_or_else(|| miette!("gateway did not return a provider receipt; saved detachment cannot establish revocation"))?;
@@ -382,6 +402,7 @@ pub async fn ensure_required_providers(
         loop {
             let response = client
                 .list_providers(ListProvidersRequest {
+                    label_selector: String::new(),
                     page_size: 100,
                     page_token,
                     workspace_scope: Some(openshell_core::proto::workspace_selector(workspace)),
@@ -789,6 +810,17 @@ pub async fn fetch_provider_profile_catalog(
     client: &mut crate::tls::GrpcClient,
     workspace: &str,
 ) -> Result<Vec<ProviderTypeProfile>> {
+    Ok(list_visible_provider_profiles(client, workspace)
+        .await?
+        .iter()
+        .map(ProviderTypeProfile::from_proto)
+        .collect())
+}
+
+async fn list_visible_provider_profiles(
+    client: &mut crate::tls::GrpcClient,
+    workspace: &str,
+) -> Result<Vec<ProviderProfile>> {
     let mut page_token = String::new();
     let mut profiles = Vec::new();
     loop {
@@ -807,10 +839,7 @@ pub async fn fetch_provider_profile_catalog(
         }
         page_token = response.next_page_token;
     }
-    Ok(profiles
-        .iter()
-        .map(ProviderTypeProfile::from_proto)
-        .collect())
+    Ok(profiles)
 }
 
 /// Fetch one provider profile from the gateway by its exact ID.
@@ -895,8 +924,8 @@ fn missing_credentials_error(provider_type: &str) -> miette::Report {
 
     miette::miette!(
         "no credentials resolved for provider type '{provider_type}'. \
-         Use --credential KEY[=VALUE], --runtime-credentials for runtime-resolved profile credentials, or --from-existing \
-         with the appropriate env vars set."
+         Use --credential KEY to read an exported environment variable, --runtime-credentials for runtime-resolved \
+         profile credentials, or --from-existing to discover local credentials."
     )
 }
 
@@ -1046,6 +1075,7 @@ pub async fn provider_create(
         server,
         name,
         provider_type,
+        labels: &[],
         credentials,
         credential_source,
         config,
@@ -1060,6 +1090,7 @@ pub struct ProviderCreateOptions<'a> {
     pub server: &'a str,
     pub name: &'a str,
     pub provider_type: &'a str,
+    pub labels: &'a [String],
     pub credentials: &'a [String],
     pub credential_source: ProviderCreateCredentialSource,
     pub config: &'a [String],
@@ -1082,6 +1113,7 @@ pub async fn provider_create_with_options(options: ProviderCreateOptions<'_>) ->
         server,
         name,
         provider_type,
+        labels,
         credentials,
         credential_source,
         config,
@@ -1089,6 +1121,8 @@ pub async fn provider_create_with_options(options: ProviderCreateOptions<'_>) ->
         profile_workspace,
         tls,
     } = options;
+
+    let labels = parse_key_value_pairs(labels, "--label")?;
 
     let from_existing = credential_source == ProviderCreateCredentialSource::Existing;
     let from_gcloud_adc = credential_source == ProviderCreateCredentialSource::GcloudAdc;
@@ -1209,7 +1243,7 @@ pub async fn provider_create_with_options(options: ProviderCreateOptions<'_>) ->
                     id: String::new(),
                     name: name.to_string(),
                     created_time: None,
-                    labels: HashMap::new(),
+                    labels,
                     resource_version: 0,
                     annotations: HashMap::new(),
                     workspace: workspace.to_string(),
@@ -1265,6 +1299,7 @@ pub async fn provider_create_with_options(options: ProviderCreateOptions<'_>) ->
                 workspace_scope: Some(openshell_core::proto::workspace_selector(
                     (workspace).to_string(),
                 )),
+                material_secrets: HashMap::new(),
             })
             .await
         {
@@ -1346,6 +1381,21 @@ pub async fn provider_get(
     println!("  {} {}", "Id:".dimmed(), provider.object_id());
     println!("  {} {}", "Name:".dimmed(), provider.object_name());
     println!("  {} {}", "Type:".dimmed(), provider.r#type);
+    if let Some(meta) = &provider.metadata
+        && !meta.labels.is_empty()
+    {
+        let mut labels: Vec<_> = meta.labels.iter().collect();
+        labels.sort_unstable_by_key(|(key, _)| *key);
+        println!(
+            "  {} {}",
+            "Labels:".dimmed(),
+            labels
+                .into_iter()
+                .map(|(key, value)| format!("{key}={value}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
     println!(
         "  {} {}",
         "Resource version:".dimmed(),
@@ -1455,6 +1505,7 @@ pub async fn provider_list(
     server: &str,
     page_size: i32,
     page_token: &str,
+    label_selector: &str,
     names_only: bool,
     output: &str,
     workspace: &str,
@@ -1466,6 +1517,7 @@ pub async fn provider_list(
         .list_providers(ListProvidersRequest {
             page_size,
             page_token: page_token.to_string(),
+            label_selector: label_selector.to_string(),
             workspace_scope: Some(if all_workspaces {
                 openshell_core::proto::all_workspaces_selector()
             } else {
@@ -1720,6 +1772,9 @@ pub async fn provider_profile_import(
 
     let mut client = grpc_client(server, tls).await?;
     if !items.is_empty() {
+        if profiles_require_stable_placeholders(&items) {
+            lint_profile_items(&mut client, items.clone(), workspace).await?;
+        }
         let response = client
             .import_provider_profiles(ImportProviderProfilesRequest {
                 request_id: String::new(),
@@ -1766,6 +1821,9 @@ pub async fn provider_profile_update(
 
     let mut client = grpc_client(server, tls).await?;
     if let Some(item) = items.pop() {
+        if profiles_require_stable_placeholders(std::slice::from_ref(&item)) {
+            lint_profile_items(&mut client, vec![item.clone()], workspace).await?;
+        }
         let expected_resource_version = item
             .profile
             .as_ref()
@@ -1807,14 +1865,7 @@ pub async fn provider_profile_lint(
 
     if !items.is_empty() {
         let mut client = grpc_client(server, tls).await?;
-        let response = client
-            .lint_provider_profiles(LintProviderProfilesRequest {
-                profiles: items,
-                workspace_scope: provider_profile_workspace_scope(workspace),
-            })
-            .await
-            .into_diagnostic()?
-            .into_inner();
+        let response = lint_profile_items(&mut client, items, workspace).await?;
         diagnostics.extend(response.diagnostics);
     }
 
@@ -1904,7 +1955,7 @@ pub async fn provider_refresh_status(
 
 fn refresh_status_header() -> String {
     format!(
-        "{:<24}  {:<28}  {:<28}  {:<24}  {:<18}  {:<20}  {:<20}  {:<20}  {:<44}  {}",
+        "{:<24}  {:<28}  {:<28}  {:<24}  {:<18}  {:<20}  {:<20}  {:<20}  {:<44}  {:<32}  {}",
         "PROVIDER".bold(),
         "CREDENTIAL_KEY".bold(),
         "STRATEGY".bold(),
@@ -1914,8 +1965,189 @@ fn refresh_status_header() -> String {
         "NEXT_REFRESH".bold(),
         "LAST_REFRESH".bold(),
         "FAILURE_CODE".bold(),
+        "MATERIAL_SECRETS".bold(),
         "LAST_ERROR".bold(),
     )
+}
+
+fn oauth_refresh_target<'a>(
+    profile: &'a ProviderProfile,
+    key: &'a str,
+) -> Result<(&'a str, &'a ProviderCredentialRefresh)> {
+    let resolve = |key: &str| {
+        let mut matches = profile.credentials.iter().filter(|credential| {
+            credential.name == key || credential.env_vars.iter().any(|alias| alias == key)
+        });
+        let credential = matches.next().ok_or_else(|| {
+            miette!(
+                "credential '{key}' is missing from profile '{}'",
+                profile.id
+            )
+        })?;
+        if let Some(other) = matches.next() {
+            return Err(miette!(
+                "ambiguous credential '{key}' matches both '{}' and '{}' in profile '{}'",
+                credential.name,
+                other.name,
+                profile.id
+            ));
+        }
+        Ok(credential)
+    };
+    let credential = resolve(key)?;
+    let refresh = credential
+        .refresh
+        .as_ref()
+        .filter(|refresh| {
+            refresh.strategy == ProviderCredentialRefreshStrategy::Oauth2RefreshToken as i32
+        })
+        .ok_or_else(|| miette!("credential '{key}' must declare oauth2_refresh_token refresh"))?;
+    if let Some(material) = refresh
+        .material
+        .iter()
+        .find(|item| item.required && !matches!(item.name.as_str(), "refresh_token" | "client_id"))
+    {
+        return Err(miette!(
+            "browser authorization for a public client cannot supply required material '{}'",
+            material.name
+        ));
+    }
+    let key = if credential.name == key && !credential.env_vars.iter().any(|alias| alias == key) {
+        match credential.env_vars.as_slice() {
+            [] => key,
+            [alias] => {
+                // Configure receives the environment key, which can itself match another name.
+                resolve(alias)?;
+                alias
+            }
+            aliases => {
+                return Err(miette!(
+                    "select a credential environment key with --credential: {}",
+                    aliases.join(", ")
+                ));
+            }
+        }
+    } else {
+        key
+    };
+    Ok((key, refresh))
+}
+
+#[derive(clap::Args, Debug)]
+pub struct ProviderRefreshAuthorizeArgs {
+    /// Provider name.
+    #[arg(add = clap_complete::engine::ArgValueCompleter::new(crate::completers::complete_provider_names))]
+    name: String,
+
+    /// Profile credential name or environment key that identifies one credential.
+    #[arg(long = "credential", visible_alias = "credential-key")]
+    credential: String,
+
+    /// OIDC issuer URL for provider authorization.
+    #[arg(long)]
+    issuer: String,
+
+    /// Public OAuth client registered for loopback redirects.
+    #[arg(long)]
+    client_id: String,
+}
+
+pub async fn provider_refresh_authorize(
+    server: &str,
+    args: &ProviderRefreshAuthorizeArgs,
+    workspace: &str,
+    tls: &TlsOptions,
+) -> Result<()> {
+    let mut client = grpc_client(server, tls).await?;
+    let workspace_scope = Some(openshell_core::proto::workspace_selector(
+        workspace.to_string(),
+    ));
+    let provider = client
+        .get_provider(GetProviderRequest {
+            name: args.name.clone(),
+            workspace_scope: workspace_scope.clone(),
+        })
+        .await
+        .into_diagnostic()?
+        .into_inner()
+        .provider
+        .ok_or_else(|| miette!("provider missing from response"))?;
+    let profile = if provider.profile_workspace.is_empty() {
+        // A workspace can see both its own profile and the platform profile with this ID.
+        list_visible_provider_profiles(&mut client, workspace)
+            .await?
+            .into_iter()
+            .find(|profile| {
+                profile.id.eq_ignore_ascii_case(provider.r#type.trim())
+                    // The gateway encodes static profile scope as an empty string.
+                    && matches!(profile.scope.as_str(), "platform" | "")
+            })
+            .ok_or_else(|| {
+                miette!(
+                    "no visible platform or static profile for '{}'",
+                    provider.r#type
+                )
+            })?
+    } else {
+        fetch_provider_profile(&mut client, &provider.r#type, &provider.profile_workspace).await?
+    };
+    let (key, refresh) = oauth_refresh_target(&profile, &args.credential)?;
+    let refresh_token = crate::oidc_auth::provider_browser_auth(
+        &args.issuer,
+        &args.client_id,
+        &refresh.scopes,
+        &refresh.token_url,
+    )
+    .await?;
+    client
+        .configure_provider_refresh(ConfigureProviderRefreshRequest {
+            provider: args.name.clone(),
+            credential_key: key.to_string(),
+            workspace_scope: workspace_scope.clone(),
+            strategy: ProviderCredentialRefreshStrategy::Oauth2RefreshToken as i32,
+            material: HashMap::from([
+                ("client_id".into(), args.client_id.clone()),
+                ("refresh_token".into(), refresh_token),
+            ]),
+            secret_material_keys: vec!["refresh_token".into()],
+            ..Default::default()
+        })
+        .await
+        .map_err(|status| provider_mutation_error(&status, "refresh configuration"))?;
+    let retry = format!(
+        "Refresh material was saved. Check refresh status and retry with 'openshell provider refresh rotate {} --credential-key {key}' in the same workspace and gateway.",
+        args.name
+    );
+    let status = client
+        .rotate_provider_credential(RotateProviderCredentialRequest {
+            provider: args.name.clone(),
+            credential_key: key.to_string(),
+            workspace_scope,
+            ..Default::default()
+        })
+        .await
+        .map_err(|status| miette!("initial rotation failed ({}). {retry}", status.code()))?
+        .into_inner()
+        .status
+        .ok_or_else(|| miette!("missing initial rotation status. {retry}"))?;
+    if !status.last_error.is_empty() {
+        return Err(miette!(
+            "initial rotation did not complete: {}. {retry}",
+            status.last_error
+        ));
+    }
+    if status.status != "refreshed" {
+        let state = if status.status.is_empty() {
+            "unknown"
+        } else {
+            &status.status
+        };
+        return Err(miette!(
+            "initial rotation did not complete (status: {state}). {retry}"
+        ));
+    }
+    println!("{} Authorized {} {}", "✓".green().bold(), args.name, key);
+    Ok(())
 }
 
 pub struct ProviderRefreshConfigInput<'a> {
@@ -1925,6 +2157,7 @@ pub struct ProviderRefreshConfigInput<'a> {
     pub material: &'a [String],
     pub secret_material_env: &'a [String],
     pub secret_material_keys: &'a [String],
+    pub material_secrets: &'a [String],
     pub credential_expires_at_ms: Option<i64>,
 }
 
@@ -1950,6 +2183,20 @@ pub async fn provider_refresh_config(
         }
         material.insert(key, value);
     }
+    // Workspace-secret references are secret material too. Listing them in
+    // secret_material_keys makes gateways that predate workspace secrets reject
+    // the request instead of ignoring the references.
+    let material_secrets = parse_key_value_pairs(input.material_secrets, "--material-secret")?;
+    for key in material_secrets.keys() {
+        if material.contains_key(key) {
+            return Err(miette!(
+                "duplicate material key '{key}': supplied via both inline material and --material-secret"
+            ));
+        }
+        if !secret_material_keys.contains(key) {
+            secret_material_keys.push(key.clone());
+        }
+    }
     let mut client = grpc_client(server, tls).await?;
     let status = client
         .configure_provider_refresh(ConfigureProviderRefreshRequest {
@@ -1959,6 +2206,7 @@ pub async fn provider_refresh_config(
             strategy: strategy as i32,
             material,
             secret_material_keys,
+            material_secrets,
             expiration_time: input
                 .credential_expires_at_ms
                 .map(openshell_core::time::timestamp_from_millis)
@@ -2023,6 +2271,37 @@ pub async fn provider_rotate(
     Ok(())
 }
 
+pub async fn provider_refresh_inline_secrets(
+    server: &str,
+    name: &str,
+    credential_key: &str,
+    workspace: &str,
+    tls: &TlsOptions,
+) -> Result<()> {
+    let mut client = grpc_client(server, tls).await?;
+    let status = client
+        .inline_provider_refresh_secrets(InlineProviderRefreshSecretsRequest {
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                workspace.to_string(),
+            )),
+            provider: name.to_string(),
+            credential_key: credential_key.to_string(),
+            request_id: String::new(),
+        })
+        .await
+        .into_diagnostic()?
+        .into_inner()
+        .status
+        .ok_or_else(|| miette!("provider refresh status missing from response"))?;
+    println!(
+        "{} Copied workspace secrets into provider-owned material for {} {}",
+        "✓".green().bold(),
+        status.provider,
+        status.credential_key
+    );
+    Ok(())
+}
+
 pub async fn provider_refresh_delete(
     server: &str,
     name: &str,
@@ -2064,10 +2343,12 @@ fn provider_refresh_strategy(strategy: &str) -> Result<ProviderCredentialRefresh
         "oauth2_client_credentials" => {
             Ok(ProviderCredentialRefreshStrategy::Oauth2ClientCredentials)
         }
+        "oauth2_jwt_bearer" => Ok(ProviderCredentialRefreshStrategy::Oauth2JwtBearer),
         "google_service_account_jwt" => {
             Ok(ProviderCredentialRefreshStrategy::GoogleServiceAccountJwt)
         }
         "aws_sts_assume_role" => Ok(ProviderCredentialRefreshStrategy::AwsStsAssumeRole),
+        "github_app_installation" => Ok(ProviderCredentialRefreshStrategy::GithubAppInstallation),
         _ => Err(miette!("unsupported provider refresh strategy: {strategy}")),
     }
 }
@@ -2082,7 +2363,7 @@ fn refresh_status_row(status: &ProviderCredentialRefreshStatus) -> String {
     let recovery_action = ProviderCredentialRefreshRecoveryAction::try_from(status.recovery_action)
         .unwrap_or(ProviderCredentialRefreshRecoveryAction::Unspecified);
     format!(
-        "{:<24}  {:<28}  {:<28}  {:<24}  {:<18}  {:<20}  {:<20}  {:<20}  {:<44}  {}",
+        "{:<24}  {:<28}  {:<28}  {:<24}  {:<18}  {:<20}  {:<20}  {:<20}  {:<44}  {:<32}  {}",
         status.provider,
         status.credential_key,
         provider_refresh_strategy_name(strategy),
@@ -2095,11 +2376,26 @@ fn refresh_status_row(status: &ProviderCredentialRefreshStatus) -> String {
         ),
         format_optional_epoch_ms(proto_timestamp_ms(status.last_refresh_time.as_ref())),
         status.failure_code,
+        material_secrets_field(&status.material_secrets),
         truncate_status_field(&status.last_error, 72),
     )
 }
 
-fn provider_refresh_recovery_action_name(
+/// Material keys supplied by workspace secrets, as `key=secret`, sorted. These
+/// are the credentials to convert with `provider refresh inline-secrets`.
+fn material_secrets_field(material_secrets: &HashMap<String, String>) -> String {
+    if material_secrets.is_empty() {
+        return "-".to_string();
+    }
+    let mut bindings: Vec<_> = material_secrets
+        .iter()
+        .map(|(key, secret)| format!("{key}={secret}"))
+        .collect();
+    bindings.sort();
+    bindings.join(",")
+}
+
+pub fn provider_refresh_recovery_action_name(
     action: ProviderCredentialRefreshRecoveryAction,
 ) -> &'static str {
     match action {
@@ -2111,16 +2407,56 @@ fn provider_refresh_recovery_action_name(
     }
 }
 
-fn provider_refresh_strategy_name(strategy: ProviderCredentialRefreshStrategy) -> &'static str {
+pub(super) fn provider_refresh_strategy_name(
+    strategy: ProviderCredentialRefreshStrategy,
+) -> &'static str {
     match strategy {
         ProviderCredentialRefreshStrategy::Static => "static",
         ProviderCredentialRefreshStrategy::External => "external",
         ProviderCredentialRefreshStrategy::Oauth2RefreshToken => "oauth2_refresh_token",
         ProviderCredentialRefreshStrategy::Oauth2ClientCredentials => "oauth2_client_credentials",
+        ProviderCredentialRefreshStrategy::Oauth2JwtBearer => "oauth2_jwt_bearer",
         ProviderCredentialRefreshStrategy::GoogleServiceAccountJwt => "google_service_account_jwt",
         ProviderCredentialRefreshStrategy::AwsStsAssumeRole => "aws_sts_assume_role",
+        ProviderCredentialRefreshStrategy::GithubAppInstallation => "github_app_installation",
         ProviderCredentialRefreshStrategy::Unspecified => "unspecified",
     }
+}
+
+fn profiles_require_stable_placeholders(items: &[ProviderProfileImportItem]) -> bool {
+    items
+        .iter()
+        .filter_map(|item| item.profile.as_ref())
+        .any(|profile| {
+            profile
+                .credentials
+                .iter()
+                .any(|credential| credential.stable_placeholder)
+        })
+}
+
+// Check support before persisting an opt-in: older gateways discard unknown
+// credential fields and can otherwise report a successful revision-scoped import.
+async fn lint_profile_items(
+    client: &mut crate::tls::GrpcClient,
+    items: Vec<ProviderProfileImportItem>,
+    workspace: &str,
+) -> Result<openshell_core::proto::LintProviderProfilesResponse> {
+    let requires_stable = profiles_require_stable_placeholders(&items);
+    let response = client
+        .lint_provider_profiles(LintProviderProfilesRequest {
+            profiles: items,
+            workspace_scope: provider_profile_workspace_scope(workspace),
+        })
+        .await
+        .into_diagnostic()?
+        .into_inner();
+    if requires_stable && !response.supports_stable_placeholder {
+        return Err(miette!(
+            "gateway does not support stable_placeholder; upgrade the gateway before enabling it"
+        ));
+    }
+    Ok(response)
 }
 
 fn load_profile_import_items(
@@ -2174,7 +2510,7 @@ async fn load_profile_import_items_with_url(
             "provider profile URL must end in .yaml, .yml, or .json"
         ));
     }
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    openshell_crypto::tls::ensure_default_provider();
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
         .build()
@@ -2569,7 +2905,8 @@ fn format_provider_profile_details(profile: &ProviderProfile) -> String {
         let access = match network_access_preset_to_str(endpoint.access) {
             Some("") if !endpoint.rules.is_empty() => "custom rules".to_string(),
             Some("") if is_mcp && allow_all_known_mcp_methods == Some(true) => {
-                "all known MCP methods (subject to tool and deny rules)".to_string()
+                "core MCP methods for the selected revision (subject to tool and deny rules)"
+                    .to_string()
             }
             Some("") => "not specified".to_string(),
             Some(access) => access.to_string(),
@@ -2604,9 +2941,26 @@ fn format_provider_profile_details(profile: &ProviderProfile) -> String {
                     || "not specified".to_string(),
                     |options| options.versions.join(", "),
                 );
-            let _ = writeln!(rendered, "    Allow all known MCP methods: {methods}");
+            let _ = writeln!(
+                rendered,
+                "    Allow core MCP methods for the selected revision: {methods}"
+            );
+            if allow_all_known_mcp_methods == Some(true) {
+                rendered
+                    .push_str("      Tool restrictions still apply; deny rules take precedence.\n");
+                rendered.push_str(
+                    "      Without tool-specific allow rules, all tool names are allowed.\n",
+                );
+            }
+            rendered.push_str("    Extension methods: require an exact allow rule\n");
             let _ = writeln!(rendered, "    Strict MCP tool names: {strict_names}");
             let _ = writeln!(rendered, "    MCP versions (declared): {versions}");
+            rendered.push_str(
+                "    Revision selection: MCP-Protocol-Version header; 2025-03-26 when absent\n",
+            );
+            rendered.push_str(
+                "      Legacy initialize requests negotiate their revision in the body.\n",
+            );
         }
         if !endpoint.allowed_ips.is_empty() {
             let _ = writeln!(
@@ -2626,6 +2980,17 @@ fn format_provider_profile_details(profile: &ProviderProfile) -> String {
     }
     rendered
 }
+
+/// Printed in table output after a credential update that selected attached
+/// sandboxes. Readiness installs the new reference only for new processes; a
+/// running process keeps its ordinary static reference. The CLI does not read
+/// the provider profile here, so the text names the live-rotation options
+/// instead of assuming every credential is ordinary static.
+const STATIC_CREDENTIAL_ROTATION_GUIDANCE: [&str; 3] = [
+    "Running processes keep ordinary static credential references from before this update, even with --wait.",
+    "After readiness, start new clients with `openshell sandbox exec`, or restart a sandbox's main process with `openshell sandbox stop` and `openshell sandbox start`.",
+    "For live rotation without restarts, set `stable_placeholder: true` on the credential before the workload starts, or use gateway-managed refresh.",
+];
 
 /// Credential update inputs and observation choices for all attached sandboxes.
 pub struct ProviderUpdateOptions<'a> {
@@ -2747,6 +3112,7 @@ pub async fn provider_update(options: ProviderUpdateOptions<'_>) -> Result<()> {
         }
     }
 
+    let credentials_changed = !credential_map.is_empty();
     let response = client
         .update_provider(UpdateProviderRequest {
             request_id: String::new(),
@@ -2796,6 +3162,8 @@ pub async fn provider_update(options: ProviderUpdateOptions<'_>) -> Result<()> {
             "gateway did not return a provider mutation receipt; saved credentials cannot establish readiness"
         ));
     }
+    let show_rotation_guidance =
+        credentials_changed && !response.target_receipts.is_empty() && readiness.output == "table";
     finish_provider_mutation(
         &client,
         &response.mutation_id,
@@ -2809,7 +3177,14 @@ pub async fn provider_update(options: ProviderUpdateOptions<'_>) -> Result<()> {
         },
         readiness,
     )
-    .await
+    .await?;
+    if show_rotation_guidance {
+        // Indent like the per-target detail lines above it.
+        for line in STATIC_CREDENTIAL_ROTATION_GUIDANCE {
+            println!("  {line}");
+        }
+    }
+    Ok(())
 }
 
 pub async fn provider_delete(
@@ -2855,7 +3230,7 @@ pub async fn provider_delete(
 mod tests {
     use super::*;
     use crate::TEST_ENV_LOCK;
-    use crate::test_utils::EnvVarGuard;
+    use crate::test_utils::Environment;
     use std::fs;
     use std::io::Write;
 
@@ -2865,6 +3240,50 @@ mod tests {
         ProviderCredentialRefreshStrategy, ProviderCredentialTokenGrant, ProviderProfile,
         ProviderProfileCredential, datamodel::v1::ObjectMeta,
     };
+
+    #[test]
+    fn oauth_refresh_target_rejects_ambiguous_selectors_and_resolved_keys() {
+        let mut profile = ProviderProfile {
+            credentials: vec![
+                ProviderProfileCredential {
+                    name: "access".into(),
+                    env_vars: vec!["ACCESS_TOKEN".into()],
+                    refresh: Some(ProviderCredentialRefresh {
+                        strategy: ProviderCredentialRefreshStrategy::Oauth2RefreshToken as i32,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                ProviderProfileCredential {
+                    name: "ACCESS_TOKEN".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            for selector in ["ACCESS_TOKEN", "access"] {
+                let error = oauth_refresh_target(&profile, selector)
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    error.contains("ambiguous credential 'ACCESS_TOKEN'"),
+                    "{error}"
+                );
+            }
+            profile.credentials.reverse();
+        }
+        profile.credentials.pop();
+        assert_eq!(
+            oauth_refresh_target(&profile, "access").unwrap().0,
+            "ACCESS_TOKEN"
+        );
+        profile.credentials[0].name = "ACCESS_TOKEN".into();
+        assert_eq!(
+            oauth_refresh_target(&profile, "ACCESS_TOKEN").unwrap().0,
+            "ACCESS_TOKEN"
+        );
+    }
 
     #[test]
     fn provider_profile_workspace_scope_omits_platform_scope() {
@@ -2943,30 +3362,34 @@ mod tests {
         let _lock = TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _credential = EnvVarGuard::set("GITHUB_TOKEN", "test-private-token-value");
-        let mut profile = openshell_providers::example_profiles::load("github").to_proto();
-        profile.source = "user".to_string();
-        profile.scope = "platform".to_string();
 
-        let rendered =
-            format_provider_profile_description(&profile, "table").expect("profile details render");
-        assert!(rendered.starts_with("github (provider)\nCategory: SOURCE CONTROL\n"));
-        assert!(
-            rendered.contains("Display name: GitHub\nDescription: GitHub API and Git operations\n")
-        );
-        assert!(rendered.contains("Source: user\nScope: platform\n"));
-        assert!(rendered.contains("Environment variables: GITHUB_TOKEN, GH_TOKEN\n"));
-        assert!(rendered.contains("Authentication: bearer\n"));
-        assert!(rendered.contains("Header: authorization\n"));
-        assert!(!rendered.contains("test-private-token-value"));
-        assert!(!rendered.contains("Default URL"));
-        assert!(rendered.contains("Protocol: graphql\n"));
-        assert!(rendered.contains("Path: /graphql\n"));
-        assert_eq!(rendered.matches("Access: read-only\n").count(), 2);
-        assert!(rendered.contains("Access: custom rules\n    Rules: 4 allow, 0 deny\n"));
-        assert!(rendered.contains("Enforcement: enforce\n"));
-        assert!(rendered.contains("  /usr/bin/gh\n"));
-        assert!(rendered.contains("  /usr/local/bin/git\n"));
+        Environment::new()
+            .set("GITHUB_TOKEN", "test-private-token-value")
+            .run(|| {
+                let mut profile = openshell_providers::example_profiles::load("github").to_proto();
+                profile.source = "user".to_string();
+                profile.scope = "platform".to_string();
+
+                let rendered = format_provider_profile_description(&profile, "table")
+                    .expect("profile details render");
+                assert!(rendered.starts_with("github (provider)\nCategory: SOURCE CONTROL\n"));
+                assert!(rendered.contains(
+                    "Display name: GitHub\nDescription: GitHub API and Git operations\n"
+                ));
+                assert!(rendered.contains("Source: user\nScope: platform\n"));
+                assert!(rendered.contains("Environment variables: GITHUB_TOKEN, GH_TOKEN\n"));
+                assert!(rendered.contains("Authentication: bearer\n"));
+                assert!(rendered.contains("Header: authorization\n"));
+                assert!(!rendered.contains("test-private-token-value"));
+                assert!(!rendered.contains("Default URL"));
+                assert!(rendered.contains("Protocol: graphql\n"));
+                assert!(rendered.contains("Path: /graphql\n"));
+                assert_eq!(rendered.matches("Access: read-only\n").count(), 2);
+                assert!(rendered.contains("Access: custom rules\n    Rules: 4 allow, 0 deny\n"));
+                assert!(rendered.contains("Enforcement: enforce\n"));
+                assert!(rendered.contains("  /usr/bin/gh\n"));
+                assert!(rendered.contains("  /usr/local/bin/git\n"));
+            });
     }
 
     #[test]
@@ -3146,11 +3569,39 @@ binaries: [/usr/bin/curl]
             let rendered = format_provider_profile_details(&proto);
             assert!(
                 rendered
-                    .contains("Access: all known MCP methods (subject to tool and deny rules)\n")
+                    .contains("Access: core MCP methods for the selected revision (subject to tool and deny rules)\n")
             );
-            assert!(rendered.contains("Allow all known MCP methods: true\n"));
+            assert!(rendered.contains("Allow core MCP methods for the selected revision: true\n"));
+            assert!(
+                rendered.contains("Tool restrictions still apply; deny rules take precedence.")
+            );
+            assert!(
+                rendered.contains("Without tool-specific allow rules, all tool names are allowed.")
+            );
+            assert!(rendered.contains("Extension methods: require an exact allow rule\n"));
             assert!(rendered.contains("Strict MCP tool names: true (default)\n"));
             assert!(rendered.contains("MCP versions (declared): 2025-11-25\n"));
+            assert!(rendered.contains(
+                "Revision selection: MCP-Protocol-Version header; 2025-03-26 when absent\n"
+            ));
+            assert!(
+                rendered
+                    .contains("Legacy initialize requests negotiate their revision in the body.\n")
+            );
+
+            for output in ["json", "yaml"] {
+                let structured = format_provider_profile_description(&proto, output)
+                    .expect("structured description renders");
+                let roundtrip = if output == "json" {
+                    parse_profile_json(&structured)
+                } else {
+                    parse_profile_yaml(&structured)
+                }
+                .expect("structured description is a full profile document");
+                assert_eq!(roundtrip, ProviderTypeProfile::from_proto(&proto));
+                assert!(structured.contains("allow_all_known_mcp_methods"));
+                assert!(!structured.contains("Allow core MCP methods"));
+            }
 
             // Explicit rules remain relevant when the method default is enabled,
             // and independent tool-name validation must not disappear from view.
@@ -3166,7 +3617,13 @@ binaries: [/usr/bin/curl]
                 options.strict_tool_names = Some(false);
                 let rendered = format_provider_profile_details(&proto);
                 assert!(rendered.contains("Access: custom rules\n    Rules: 1 allow, 0 deny\n"));
-                assert!(rendered.contains(&format!("Allow all known MCP methods: {allow_all}\n")));
+                assert!(rendered.contains(&format!(
+                    "Allow core MCP methods for the selected revision: {allow_all}\n"
+                )));
+                assert_eq!(
+                    rendered.contains("Tool restrictions still apply"),
+                    allow_all
+                );
                 assert!(rendered.contains("Strict MCP tool names: false\n"));
             }
         }
@@ -3333,6 +3790,7 @@ binaries: [/usr/bin/curl]
         assert!(header.contains("RECOVERY"));
         assert!(header.contains("FAILURE_CODE"));
         assert!(header.contains("LAST_ERROR"));
+        assert!(header.contains("MATERIAL_SECRETS"));
 
         let row = refresh_status_row(&ProviderCredentialRefreshStatus {
             provider: "my-graph".to_string(),
@@ -3349,6 +3807,7 @@ binaries: [/usr/bin/curl]
             failure_code: "oauth_rotated_refresh_token_handle_missing".to_string(),
             provider_error_subtype: "invalid_rapt".to_string(),
             last_error_time: openshell_core::time::timestamp_from_millis(1_767_225_000_000).ok(),
+            material_secrets: HashMap::new(),
         });
 
         assert!(row.contains("my-graph"));
@@ -3360,6 +3819,21 @@ binaries: [/usr/bin/curl]
         assert!(row.contains("2026-01-01 00:00:00"));
         assert!(!row.contains("292278994"));
         assert!(row.contains("..."));
+        assert!(row.contains("  -  "), "no secret references render as '-'");
+    }
+
+    #[test]
+    fn refresh_status_row_lists_workspace_secret_bindings() {
+        let row = refresh_status_row(&ProviderCredentialRefreshStatus {
+            provider: "alice-mcp".to_string(),
+            credential_key: "MCP_ACCESS_TOKEN".to_string(),
+            material_secrets: HashMap::from([
+                ("private_key".to_string(), "signing-key".to_string()),
+                ("client_secret".to_string(), "acme-oauth-client".to_string()),
+            ]),
+            ..Default::default()
+        });
+        assert!(row.contains("client_secret=acme-oauth-client,private_key=signing-key"));
     }
 
     #[test]
@@ -3442,15 +3916,19 @@ binaries: [/usr/bin/curl]
         let _lock = TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _guard = EnvVarGuard::set(
-            "GOOGLE_APPLICATION_CREDENTIALS",
-            "/nonexistent/path/to/adc.json",
-        );
-        let err = read_gcloud_adc().expect_err("missing file should error");
-        assert!(
-            err.to_string().contains("failed to read gcloud ADC file"),
-            "unexpected error: {err}"
-        );
+
+        Environment::new()
+            .set(
+                "GOOGLE_APPLICATION_CREDENTIALS",
+                "/nonexistent/path/to/adc.json",
+            )
+            .run(|| {
+                let err = read_gcloud_adc().expect_err("missing file should error");
+                assert!(
+                    err.to_string().contains("failed to read gcloud ADC file"),
+                    "unexpected error: {err}"
+                );
+            });
     }
 
     #[test]
@@ -3465,19 +3943,23 @@ binaries: [/usr/bin/curl]
             "private_key_id": "key123"
         });
         Write::write_all(&mut tmp.as_file(), json.to_string().as_bytes()).expect("write tempfile");
-        let _guard = EnvVarGuard::set(
-            "GOOGLE_APPLICATION_CREDENTIALS",
-            tmp.path().to_str().expect("tempfile path"),
-        );
-        let err = read_gcloud_adc().expect_err("wrong type should error");
-        // The service_account type gets a targeted message directing the user
-        // to the real Vertex service-account credential flow instead of the
-        // generic authorized_user hint.
-        assert!(
-            err.to_string()
-                .contains("GOOGLE_VERTEX_AI_SERVICE_ACCOUNT_TOKEN"),
-            "error should mention the service-account token key, got: {err}"
-        );
+
+        Environment::new()
+            .set(
+                "GOOGLE_APPLICATION_CREDENTIALS",
+                tmp.path().to_str().expect("tempfile path"),
+            )
+            .run(|| {
+                let err = read_gcloud_adc().expect_err("wrong type should error");
+                // The service_account type gets a targeted message directing the user
+                // to the real Vertex service-account credential flow instead of the
+                // generic authorized_user hint.
+                assert!(
+                    err.to_string()
+                        .contains("GOOGLE_VERTEX_AI_SERVICE_ACCOUNT_TOKEN"),
+                    "error should mention the service-account token key, got: {err}"
+                );
+            });
     }
 
     #[test]
@@ -3493,15 +3975,19 @@ binaries: [/usr/bin/curl]
             "refresh_token": "test-refresh-token"
         });
         Write::write_all(&mut tmp.as_file(), json.to_string().as_bytes()).expect("write tempfile");
-        let _guard = EnvVarGuard::set(
-            "GOOGLE_APPLICATION_CREDENTIALS",
-            tmp.path().to_str().expect("tempfile path"),
-        );
-        let (client_id, client_secret, refresh_token) =
-            read_gcloud_adc().expect("valid ADC should parse");
-        assert_eq!(client_id, "test-client-id.apps.googleusercontent.com");
-        assert_eq!(client_secret, "test-client-secret");
-        assert_eq!(refresh_token, "test-refresh-token");
+
+        Environment::new()
+            .set(
+                "GOOGLE_APPLICATION_CREDENTIALS",
+                tmp.path().to_str().expect("tempfile path"),
+            )
+            .run(|| {
+                let (client_id, client_secret, refresh_token) =
+                    read_gcloud_adc().expect("valid ADC should parse");
+                assert_eq!(client_id, "test-client-id.apps.googleusercontent.com");
+                assert_eq!(client_secret, "test-client-secret");
+                assert_eq!(refresh_token, "test-refresh-token");
+            });
     }
 
     #[test]
@@ -3518,15 +4004,17 @@ binaries: [/usr/bin/curl]
             "refresh_token": "cloudsdk-refresh-token"
         });
         fs::write(&adc_path, json.to_string()).expect("write adc file");
-        let _adc_guard = EnvVarGuard::unset("GOOGLE_APPLICATION_CREDENTIALS");
-        let _cloudsdk_guard =
-            EnvVarGuard::set("CLOUDSDK_CONFIG", dir.path().to_str().expect("config path"));
 
-        let (client_id, client_secret, refresh_token) =
-            read_gcloud_adc().expect("valid CLOUDSDK_CONFIG ADC should parse");
-        assert_eq!(client_id, "cloudsdk-client-id.apps.googleusercontent.com");
-        assert_eq!(client_secret, "cloudsdk-client-secret");
-        assert_eq!(refresh_token, "cloudsdk-refresh-token");
+        Environment::new()
+            .remove("GOOGLE_APPLICATION_CREDENTIALS")
+            .set("CLOUDSDK_CONFIG", dir.path().to_str().expect("config path"))
+            .run(|| {
+                let (client_id, client_secret, refresh_token) =
+                    read_gcloud_adc().expect("valid CLOUDSDK_CONFIG ADC should parse");
+                assert_eq!(client_id, "cloudsdk-client-id.apps.googleusercontent.com");
+                assert_eq!(client_secret, "cloudsdk-client-secret");
+                assert_eq!(refresh_token, "cloudsdk-refresh-token");
+            });
     }
 
     #[test]
@@ -3537,25 +4025,29 @@ binaries: [/usr/bin/curl]
         let tmp = tempfile::NamedTempFile::new().expect("tempfile");
         Write::write_all(&mut tmp.as_file(), b"not valid json at all {{{{")
             .expect("write tempfile");
-        let _guard = EnvVarGuard::set(
-            "GOOGLE_APPLICATION_CREDENTIALS",
-            tmp.path().to_str().expect("tempfile path"),
-        );
-        let result = read_gcloud_adc();
-        assert!(
-            result.is_err(),
-            "malformed JSON should produce an error, got: {result:?}"
-        );
-        let err = result.unwrap_err();
-        let msg = format!("{err}");
-        assert!(
-            msg.contains("parse")
-                || msg.contains("JSON")
-                || msg.contains("json")
-                || msg.contains("invalid")
-                || msg.contains("failed"),
-            "error message should mention parse/JSON failure, got: {msg}"
-        );
+
+        Environment::new()
+            .set(
+                "GOOGLE_APPLICATION_CREDENTIALS",
+                tmp.path().to_str().expect("tempfile path"),
+            )
+            .run(|| {
+                let result = read_gcloud_adc();
+                assert!(
+                    result.is_err(),
+                    "malformed JSON should produce an error, got: {result:?}"
+                );
+                let err = result.unwrap_err();
+                let msg = format!("{err}");
+                assert!(
+                    msg.contains("parse")
+                        || msg.contains("JSON")
+                        || msg.contains("json")
+                        || msg.contains("invalid")
+                        || msg.contains("failed"),
+                    "error message should mention parse/JSON failure, got: {msg}"
+                );
+            });
     }
 
     #[test]

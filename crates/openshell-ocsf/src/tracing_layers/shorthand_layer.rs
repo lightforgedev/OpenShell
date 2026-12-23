@@ -7,7 +7,7 @@ use std::io::Write;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
-use chrono::Utc;
+use jiff::Timestamp;
 use tracing::Subscriber;
 use tracing_subscriber::Layer;
 use tracing_subscriber::layer::Context;
@@ -76,7 +76,7 @@ where
     fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
         let meta = event.metadata();
 
-        let ts = Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ");
+        let ts = Timestamp::now();
 
         if meta.target() == OCSF_TARGET {
             // This is an OCSF event — clone from thread-local (non-consuming)
@@ -88,7 +88,7 @@ where
                 }
                 let line = ocsf_event.format_shorthand();
                 if let Ok(mut w) = self.writer.lock() {
-                    let _ = writeln!(w, "{ts} OCSF {line}");
+                    let _ = write_record(&mut *w, format!("{ts:.3} OCSF {line}"));
                 }
             }
         } else if self.include_non_ocsf {
@@ -104,9 +104,13 @@ where
             event.record(&mut MessageVisitor {
                 message: &mut message,
                 fields: &mut fields,
+                include_fields: meta.fields().field("openshell_lifecycle").is_some(),
             });
             if let Ok(mut w) = self.writer.lock() {
-                let _ = writeln!(w, "{ts} {level} {target}: {message}{fields}");
+                let _ = write_record(
+                    &mut *w,
+                    format!("{ts:.3} {level} {target}: {message}{fields}"),
+                );
             }
         }
     }
@@ -127,7 +131,8 @@ pub fn severity_rank(severity: SeverityId) -> u8 {
     }
 }
 
-/// Structured fields the non-OCSF fallback may render. These are the
+/// Structured fields the non-OCSF fallback may render when a callsite opts in
+/// with `openshell_lifecycle`. These are the
 /// supervisor-lifecycle diagnostics (codes, phases, identities, generations
 /// and a cause that call sites redact before logging). Any other field is
 /// dropped: fields are opt-in, never opt-out.
@@ -156,12 +161,13 @@ const MAX_FALLBACK_FIELD_BYTES: usize = 512;
 struct MessageVisitor<'a> {
     message: &'a mut String,
     fields: &'a mut String,
+    include_fields: bool,
 }
 
 impl MessageVisitor<'_> {
     fn push_field(&mut self, name: &str, value: &dyn std::fmt::Display) {
         use std::fmt::Write as _;
-        if !FALLBACK_FIELD_ALLOW_LIST.contains(&name) {
+        if !self.include_fields || !FALLBACK_FIELD_ALLOW_LIST.contains(&name) {
             return;
         }
         let mut rendered = value
@@ -185,6 +191,15 @@ impl MessageVisitor<'_> {
         }
         let _ = write!(self.fields, " {name}={rendered}");
     }
+}
+/// Preserve one physical line for the entire rendered record, including its
+/// target and any event fields. JSON serialization handles its own escaping.
+fn write_record(writer: &mut impl Write, mut line: String) -> std::io::Result<()> {
+    if line.contains(['\r', '\n']) {
+        line = line.replace('\r', "\\r").replace('\n', "\\n");
+    }
+    line.push('\n');
+    writer.write_all(line.as_bytes())
 }
 
 impl tracing::field::Visit for MessageVisitor<'_> {
@@ -263,11 +278,10 @@ mod tests {
 
         let output = buffer.lock().unwrap();
         let line = String::from_utf8_lossy(&output);
-        // Should start with a timestamp like 2026-04-01T...
-        assert!(
-            line.contains('T') && line.contains('Z'),
-            "Expected timestamp in output, got: {line}"
-        );
+        let timestamp = line.split_once(' ').unwrap().0;
+        timestamp.parse::<Timestamp>().unwrap();
+        assert_eq!(timestamp.len(), 24);
+        assert!(timestamp.ends_with('Z'));
         assert!(
             line.contains("test message"),
             "Expected message, got: {line}"
@@ -293,6 +307,7 @@ mod tests {
     fn test_non_ocsf_fallback_includes_allow_listed_lifecycle_fields() {
         let line = render_fallback(|| {
             tracing::warn!(
+                openshell_lifecycle = true,
                 code = "CK_supervisor_attach_rejected",
                 phase = "attach",
                 sandbox_id = "sb-1",
@@ -321,6 +336,7 @@ mod tests {
         ];
         let line = render_fallback(|| {
             tracing::info!(
+                openshell_lifecycle = true,
                 command = ?command,
                 token = "tok-test-secret-value",
                 error = "upstream said password=hunter2",
@@ -349,7 +365,7 @@ mod tests {
         let injected = "first line\n2026-01-01T00:00:00Z INFO forged: line\r";
         let long = "x".repeat(4096);
         let line = render_fallback(|| {
-            tracing::warn!(cause = %injected, reason = %long, "Lifecycle failure");
+            tracing::warn!(openshell_lifecycle = true, cause = %injected, reason = %long, "Lifecycle failure");
         });
         assert_eq!(
             line.matches('\n').count(),
@@ -391,6 +407,7 @@ mod tests {
                     profiles: vec![],
                     uid: None,
                     log_source: None,
+                    correlation_uid: None,
                 },
             );
             base.set_message(format!("severity={}", severity.label()));
@@ -437,6 +454,7 @@ mod tests {
                     profiles: vec![],
                     uid: None,
                     log_source: None,
+                    correlation_uid: None,
                 },
             );
             base.set_message(format!("severity={}", severity.label()));

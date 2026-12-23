@@ -19,14 +19,14 @@ endpoints, and executable paths an agent may use.
 
 This example runs OpenCode
 against OpenRouter. Review the
-[example profile](https://github.com/NVIDIA/OpenShell/blob/main/providers/openrouter.yaml),
+[example profile](https://github.com/ai-openshell/openshell/blob/main/providers/openrouter.yaml),
 which allows `/usr/local/bin/opencode` to reach `openrouter.ai`, then import
 it and [create a provider](/how-it-works/providers/overview#create-a-provider)
 that stores its credentials.
 
 ```shell
 openshell profile import \
-  --url https://raw.githubusercontent.com/NVIDIA/OpenShell/main/providers/openrouter.yaml
+  --url https://raw.githubusercontent.com/ai-openshell/openshell/main/providers/openrouter.yaml
 
 openshell provider create \
   --name openrouter \
@@ -93,6 +93,17 @@ openshell rule reject my-agent \
   --chunk-id <chunk-id> \
   --reason "Not needed for this task."
 ```
+
+Approving a proposal rechecks the other pending proposals against the updated
+policy, so you can list them again and approve them one after another. To
+approve every pending proposal in one step, run:
+
+```shell
+openshell rule approve-all my-agent
+```
+
+`rule approve-all` skips proposals with a security flag unless you add
+`--include-security-flagged`, and it reports how many it skipped.
 
 Approved rules hot-reload into the running sandbox without a restart, so the
 agent can retry the request. To let the agent propose its own narrower rules,

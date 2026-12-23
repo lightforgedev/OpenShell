@@ -6,9 +6,10 @@
 # The dynamically linked GNU supervisor binary is staged under
 # deploy/docker/.build/prebuilt-binaries/<arch>/.
 
-# Keep the GNU C/C++ runtime and CA roots without a shell or unused native TLS libraries.
-# The default variant preserves UID 0 and /; compute drivers set the runtime UID.
-FROM gcr.io/distroless/cc-debian13@sha256:e1f5543d45a2cd7c02a5b43dda5f0ff30729b4832113759d01ed39b0b152cddb AS supervisor
+# Keep the GNU runtime and CA roots without a shell or unused native TLS libraries.
+# Compute drivers override the image's non-root default with the runtime identity.
+ARG SUPERVISOR_BASE_IMAGE=gcr.io/distroless/base-nossl-debian13@sha256:aab9cf53da97798026be648b5437aedac7ea65ef03cdc43b2a5f362e07f4f603
+FROM ${SUPERVISOR_BASE_IMAGE} AS supervisor
 
 ARG TARGETARCH
 
@@ -16,5 +17,9 @@ COPY --chmod=0555 deploy/docker/.build/prebuilt-binaries/${TARGETARCH}/openshell
 
 # Fail the image build when the staged GNU binary's runtime closure is incomplete.
 RUN ["/openshell-supervisor", "--version"]
+USER 65534:65534
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+    CMD ["/openshell-supervisor", "health", "--socket", "/run/openshell/health.sock"]
 
 ENTRYPOINT ["/openshell-supervisor"]

@@ -15,6 +15,19 @@ gateway-name resolution.
   surface doesn't yet cover (providers, policy, logs, settings, SSH,
   forwarding).
 
+## Raw configuration message migration
+
+`SandboxConfigSnapshot` and `GetSandboxConfigResponse` now include the repeated
+`service_routes` field. This is an additive protobuf wire change; ordinary RPC
+callers can continue reading responses. It describes the supervisor's declared
+application ingress allowlist, not service discovery. An empty list installs no
+application routes.
+
+Code constructing complete raw Rust message literals must add
+`service_routes: Vec::new()` or use `..Default::default()` for unspecified fields.
+Exhaustive destructuring patterns must include `service_routes` or end with `..`.
+The curated SDK API is unchanged.
+
 ## Auth and refresh
 
 The curated surface drives OIDC refresh automatically: proactively before a
@@ -30,21 +43,84 @@ the OIDC browser flow itself. Its non-interactive refresh-token exchange also
 accepts scopes that identity providers may require to select the API resource
 for the refreshed access token.
 
+## Sandbox create retries
+
+The plain sandbox-create methods never retry. Opt in per call with
+`create_sandbox_with_retry` or `create_sandbox_from_template_with_retry` on
+both `OpenShellClient` and `WorkspaceScopedClient`, passing
+`CreateRetryOptions`; the default budget is 60 seconds.
+
+Only `MUTATION_LOCK_TIMEOUT` retries. `SdkError::mutation_lock_timeout()`
+matches that reason exactly over `UNAVAILABLE`, so `DATABASE_UNAVAILABLE`, a
+bare `UNAVAILABLE`, and every other failure stay terminal, because a create can
+fail after the gateway persisted it. `retryable()` keeps its auth-only contract
+and does not report lock timeouts. The reason covers two gateway steps: a
+create that loses the pre-record creation guard is rejected before any write
+runs, while one that loses the SSH identity step reports it after the record
+was persisted. That second failure is safe to repeat because the gateway
+compensates the failed record and the next attempt resolves the name through
+the `AlreadyExists` wait below.
+
+Each attempt waits the server's `RetryInfo` delay, or one second when the
+gateway supplies none, doubling that floor per retry up to 10 seconds (a server
+delay above that ceiling stays binding), plus jitter of at most half the delay
+(or half the failed attempt's wait, if longer), so a burst that times out
+together spreads its retries instead of retrying in lockstep. The jitter seed is drawn
+once per retrying call, so clients contending on one name spread their attempts.
+A retrying call makes at most five create attempts, including the first, so it
+cannot keep re-entering the gateway's lock wait on the budget alone. One
+wall-clock budget covers those delays and the `AlreadyExists` cleanup waits
+below. The budget bounds the waits, not the attempt in flight: the attempt that
+starts as the budget runs out can still wait the gateway's 10-second
+mutation-lock budget before answering, so the total can exceed the budget by
+that much. When it runs out, the error names the create attempt count, plus the
+last mutation-lock message when the surfaced failure is not itself a lock
+timeout.
+
+A named create that hits `AlreadyExists` polls the holder in the create's
+workspace. A holder that is being deleted is polled again, backing off from one
+second to a five-second ceiling and jittered like the retry delays; the
+`AlreadyExists` status carries no delay hint of its own. A holder that is still
+being created is polled the same way only when an earlier attempt of the same
+call may have left it, which the client infers from a mutation-lock timeout it
+already observed; a holder another caller is provisioning keeps the name, so
+that conflict surfaces immediately instead of waiting out the budget. Cleanup
+waits and retries also stop once the create attempt cap is spent, because no
+further create could take the name. A holder
+that is not found permits an immediate create retry, up to
+three consecutive times, after which the conflict is surfaced. A live holder,
+including one that was deleting and returns live, is a terminal conflict, and a
+different sandbox ID under the same name surfaces `AlreadyExists` immediately.
+The wait never follows a same-name replacement. A transient `Unavailable` while
+polling the holder is retried while the budget allows; any other poll failure
+surfaces the `AlreadyExists` conflict with the poll error appended. Retries
+leave `request_id` empty so durable request admission cannot replay the recorded
+failure.
+
 ## Transport modes
 
 - Plaintext (local development)
 - Server-authenticated TLS (system roots, or a pinned private CA via `ca_cert`)
+- Mutual TLS via an in-memory `ClientIdentity`
 - OIDC bearer over HTTPS (gateways behind an OAuth2/OIDC IdP)
 - Cloudflare Access tunnel (hosted gateways)
 - Insecure TLS (development/debug; certificate verification disabled)
 
-mTLS (client certificates) is not supported.
+For edge-authenticated gRPC, set `ClientConfig::auth` to
+`Some(AuthConfig::EdgeJwt(token))` and use `OpenShellClient::connect` or
+`transport::build_channel`.
+Callers that previously opened a TCP connection to the `local_addr` returned
+by `edge_tunnel::start_tunnel_proxy` can use
+`edge_tunnel::EdgeTunnel::new(gateway, token)?.connect().await?` to obtain an
+in-process `AsyncRead + AsyncWrite` stream. Each call opens a new WebSocket.
 
 ## Public surface
 
 `OpenShellClient::connect(ClientConfig)` returns a connected client exposing
-`health`, `create_sandbox`, `get_sandbox`, `list_sandboxes`, `list_all_sandboxes`, `delete_sandbox`,
-`create_sandbox_from_template`, `create_sandbox_template`,
+`health`, `create_sandbox`, `create_sandbox_with_retry`, `get_sandbox`,
+`list_sandboxes`, `list_all_sandboxes`, `delete_sandbox`,
+`create_sandbox_from_template`, `create_sandbox_from_template_with_retry`,
+`create_sandbox_template`,
 `get_sandbox_template`, `list_sandbox_templates`, `delete_sandbox_template`,
 `list_sandboxes_all_workspaces`, `list_sandbox_templates_all_workspaces`,
 `wait_ready`, `wait_deleted`, and `exec`. Curated types (`SandboxSpec`,
@@ -55,10 +131,25 @@ integers where practical. Reusable template resources are exposed as
 portable workload shape and driver config. Failures map to a typed `SdkError`
 with a discriminable kind.
 
+`post_mcp(body, workspace)` posts one JSON-RPC message to the gateway's
+experimental `/mcp` endpoint over the client's connection and login, and
+returns the HTTP status and body as an `McpReply`. A token near expiry is
+refreshed first. Only an HTTP 401 is retried, once, after a forced refresh; a
+timeout or server error is not, because a tool call such as `exec` may already
+have run. `openshell mcp serve` is built on it. The curated create and list
+calls do not take a parent yet, so they cannot create or list child sandboxes.
+
 Set `SandboxSpec::service_exposures` to register named or unnamed loopback HTTP
-services during creation. Each `ServiceExposure` contains a service name and a
-target port; an empty name selects the unnamed endpoint. The returned
+services during creation. Each `ServiceExposure` contains a service name, a
+target port, and an authorization mode; an empty name selects the unnamed
+endpoint. Authorization is stripped by default. Select `BearerPassthrough` only
+when the sandbox application validates its own bearer credential. The returned
 `SandboxRef::service_urls` map contains each routed URL under the same name.
+
+`exec` sends the sandbox's owner replica in the `x-openshell-replica` header so
+an edge proxy with replica routing can skip the peer relay. The owner is cached
+for 30 seconds, and a call is retried once without the header if the owner's
+route has no ready endpoints.
 
 Curated calls without a workspace argument explicitly select the `default`
 workspace. Cross-workspace listing uses the separate `*_all_workspaces`
@@ -176,7 +267,7 @@ These helpers use the raw client's authentication slot. They do not perform OIDC
 | Module | Purpose |
 |---|---|
 | `client` | High-level `OpenShellClient` and the curated sandbox surface. |
-| `config` | `ClientConfig`, `AuthConfig`. |
+| `config` | `ClientConfig`, `AuthConfig`, `ClientIdentity`. |
 | `transport` | Channel construction, TLS resolution, request interceptors. |
 | `auth` | `EdgeAuthInterceptor` for bearer-token attachment. |
 | `oidc` | OIDC token handling at the transport layer. |
@@ -193,3 +284,16 @@ These helpers use the raw client's authentication slot. They do not perform OIDC
 - Async-only. Tonic is async-native; callers needing a blocking call can wrap
   with their own runtime.
 - The curated surface will grow as more RPCs graduate from `raw`.
+
+## Connection errors
+
+`SdkError::Tls` covers malformed TLS material and definitive certificate
+rejection during connection establishment, preserving the underlying reason.
+`SdkError::Connect` covers TCP failures and transient handshake interruptions;
+plaintext transports always use connection-error wording. A TLS 1.3 peer can
+report rejection with the first RPC rather than during channel setup. Use
+`SdkError::is_definitive_transport_error()` to inspect either a local TLS error
+or a preserved RPC transport cause. Structured certificate rejections are
+terminal; handshake alerts such as `InternalError`/`HandshakeFailure` and
+corrupted TLS records remain transient. Untyped `InvalidData` remains terminal
+when HTTP/2 has erased the underlying TLS type.

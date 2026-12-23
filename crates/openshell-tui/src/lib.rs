@@ -25,6 +25,7 @@ use openshell_core::auth::EdgeAuthInterceptor;
 use openshell_core::metadata::{ObjectId, ObjectLabels, ObjectName, ObjectWorkspace};
 use openshell_core::proto::open_shell_client::OpenShellClient;
 use openshell_core::proto::{SandboxPhase, SandboxRestartPolicy};
+use openshell_core::ssh_handoff::{SshCleanup, SshTarget};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use tokio::sync::mpsc;
@@ -99,6 +100,28 @@ pub async fn run(
     workspace: &str,
     theme_mode: ThemeMode,
 ) -> Result<()> {
+    run_with_gateway_insecure(
+        channel,
+        interceptor,
+        gateway_name,
+        endpoint,
+        workspace,
+        theme_mode,
+        false,
+    )
+    .await
+}
+
+/// Launch the TUI with the TLS verification setting used to open its initial channel.
+pub async fn run_with_gateway_insecure(
+    channel: Channel,
+    interceptor: EdgeAuthInterceptor,
+    gateway_name: &str,
+    endpoint: &str,
+    workspace: &str,
+    theme_mode: ThemeMode,
+    gateway_insecure: bool,
+) -> Result<()> {
     // Detect theme *before* entering raw/alternate-screen mode.
     // The OSC 11 query temporarily enters raw mode itself; calling it
     // after our own enable_raw_mode() would conflict.
@@ -112,6 +135,7 @@ pub async fn run(
         workspace.to_string(),
         detected_theme,
     );
+    app.gateway_insecure = gateway_insecure;
 
     enable_raw_mode().into_diagnostic()?;
     let mut stdout = io::stdout();
@@ -128,6 +152,8 @@ pub async fn run(
     refresh_global_settings(&mut app).await;
     spawn_list_refresh(&mut app, events.sender());
 
+    let ssh_cleanup = SshCleanup::default();
+    let mut create_tasks = tokio::task::JoinSet::new();
     while app.running {
         terminal
             .draw(|frame| ui::draw(frame, &mut app))
@@ -150,7 +176,12 @@ pub async fn run(
                 }
                 if app.pending_create_sandbox {
                     app.pending_create_sandbox = false;
-                    spawn_create_sandbox(&mut app, events.sender());
+                    spawn_create_sandbox(
+                        &mut app,
+                        events.sender(),
+                        &mut create_tasks,
+                        &ssh_cleanup,
+                    );
                     start_anim_ticker(&mut app, events.sender());
                 }
                 // --- Provider CRUD ---
@@ -195,7 +226,8 @@ pub async fn run(
                 }
                 if app.pending_shell_connect {
                     app.pending_shell_connect = false;
-                    handle_shell_connect(&mut app, &mut terminal, &mut events).await?;
+                    handle_shell_connect(&mut app, &mut terminal, &mut events, &ssh_cleanup)
+                        .await?;
                 }
                 // --- Draft actions ---
                 if app.pending_draft_approve {
@@ -413,7 +445,7 @@ pub async fn run(
                             h.abort();
                         }
                         match result {
-                            Some(Ok((name, create_workspace))) => {
+                            Some(Ok(target)) => {
                                 app.create_form = None;
                                 let ports = std::mem::take(&mut app.pending_forward_ports);
                                 let command = std::mem::take(&mut app.pending_exec_command);
@@ -427,17 +459,17 @@ pub async fn run(
                                         .join(", ");
                                     format!(" (forwarding port(s) {list})")
                                 };
-                                app.status_text = format!("Created sandbox: {name}{port_info}");
+                                app.status_text =
+                                    format!("Created sandbox: {}{port_info}", target.name);
 
                                 // If a command was specified, suspend TUI and exec it.
                                 if !command.is_empty() {
-                                    handle_exec_command(
+                                    run_sandbox_ssh(
                                         &mut app,
                                         &mut terminal,
                                         &mut events,
-                                        &name,
+                                        &target,
                                         &command,
-                                        &create_workspace,
                                     )
                                     .await?;
                                 }
@@ -497,6 +529,8 @@ pub async fn run(
     // Cancel any running background tasks.
     app.cancel_log_stream();
     app.stop_anim();
+    create_tasks.shutdown().await;
+    ssh_cleanup.drain().await;
 
     disable_raw_mode().into_diagnostic()?;
     execute!(
@@ -559,6 +593,7 @@ async fn handle_gateway_switch(app: &mut App, tx: mpsc::UnboundedSender<Event>) 
             app.client = OpenShellClient::with_interceptor(channel, interceptor);
             app.gateway_name = name;
             app.endpoint = endpoint;
+            app.gateway_insecure = false;
             app.reset_sandbox_state();
             refresh_health(app).await;
             refresh_global_settings(app).await;
@@ -898,6 +933,7 @@ async fn fetch_sandbox_detail(app: &mut App) {
             workspace_scope: Some(openshell_core::proto::workspace_selector(
                 app.selected_sandbox_workspace(),
             )),
+            ..Default::default()
         };
 
         match tokio::time::timeout(
@@ -945,117 +981,112 @@ async fn handle_shell_connect(
     app: &mut App,
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     events: &mut EventHandler,
+    cleanup: &SshCleanup,
 ) -> Result<()> {
     let sandbox_name = match app.selected_sandbox_name() {
         Some(n) => n.to_string(),
         None => return Ok(()),
     };
 
-    let workspace = app.selected_sandbox_workspace();
-    let session = {
-        let req = openshell_core::proto::CreateSshSessionRequest {
-            sandbox: sandbox_name.clone(),
-            org_id: String::new(),
-            workspace_scope: Some(openshell_core::proto::workspace_selector(workspace.clone())),
-        };
-        match tokio::time::timeout(Duration::from_secs(5), app.client.create_ssh_session(req)).await
-        {
-            Ok(Ok(resp)) => resp.into_inner(),
-            Ok(Err(e)) => {
-                app.status_text = format!("SSH session failed: {}", e.message());
-                return Ok(());
-            }
-            Err(_) => {
-                app.status_text = "SSH session request timed out".to_string();
-                return Ok(());
-            }
-        }
+    let Some(id) = app.sandbox_ids.get(app.sandbox_selected) else {
+        return Ok(());
     };
-    if let Err(err) = validate_ssh_session_response(&session) {
-        app.status_text = format!("gateway returned invalid SSH session response: {err}");
+    let mut target = SshTarget::new(
+        &app.endpoint,
+        &app.gateway_name,
+        &sandbox_name,
+        &app.selected_sandbox_workspace(),
+        id,
+    );
+    target.cleanup.clone_from(cleanup);
+    target.gateway_insecure = app.gateway_insecure;
+    run_sandbox_ssh(app, terminal, events, &target, &[]).await
+}
+
+async fn run_sandbox_ssh(
+    app: &mut App,
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    events: &mut EventHandler,
+    target: &SshTarget,
+    args: &[String],
+) -> Result<()> {
+    if target.gateway_name != app.gateway_name
+        || target.endpoint != app.endpoint
+        || target.gateway_insecure != app.gateway_insecure
+    {
+        app.status_text = "Gateway changed before SSH startup".into();
         return Ok(());
     }
-
-    // Step 3: Resolve gateway address (handle loopback override).
-    #[allow(clippy::cast_possible_truncation)]
-    let gateway_port_u16 = session.gateway_port as u16;
-    let (gateway_host, gateway_port) =
-        resolve_ssh_gateway(&session.gateway_host, gateway_port_u16, &app.endpoint);
-    let gateway_url = format_gateway_url(&session.gateway_scheme, &gateway_host, gateway_port);
-
-    // Step 4: Build the ProxyCommand using our own binary.
-    let exe = match std::env::current_exe() {
-        Ok(p) => p,
-        Err(e) => {
-            app.status_text = format!("failed to find executable: {e}");
+    let proxy = match tokio::time::timeout(
+        Duration::from_secs(5),
+        target.prepare(app.client.clone(), None),
+    )
+    .await
+    {
+        Ok(Ok(proxy)) => proxy,
+        Ok(Err(error)) => {
+            app.status_text = format!("SSH session failed: {}", first_line(&error));
+            return Ok(());
+        }
+        Err(_) => {
+            app.status_text = "SSH session request timed out".into();
             return Ok(());
         }
     };
-    let proxy_command = build_proxy_command(
-        &exe.to_string_lossy(),
-        &gateway_url,
-        &sandbox_name,
-        &workspace,
-        &session.token,
-        &app.gateway_name,
-    );
-    // Step 5: Build the SSH command.
     let mut command = std::process::Command::new("ssh");
     command
-        .arg("-o")
-        .arg(format!("ProxyCommand={proxy_command}"))
-        .arg("-o")
-        .arg("StrictHostKeyChecking=no")
-        .arg("-o")
-        .arg("UserKnownHostsFile=/dev/null")
-        .arg("-o")
-        .arg("GlobalKnownHostsFile=/dev/null")
-        .arg("-o")
-        .arg("LogLevel=ERROR")
+        .args(sandbox_ssh_args(proxy.command(), "ERROR"))
         .arg("-tt")
         .arg("-o")
         .arg("RequestTTY=force")
         .arg("-o")
         .arg("SetEnv=TERM=xterm-256color")
-        .arg("sandbox")
-        .stdin(std::process::Stdio::inherit())
-        .stdout(std::process::Stdio::inherit())
-        .stderr(std::process::Stdio::inherit());
+        .arg("sandbox");
+    if !args.is_empty() {
+        command.arg(build_exec_command(args));
+    }
+    let unverified_warning = proxy.command().unverified_warning();
+    let result = proxy
+        .run(async {
+            // Cancel log stream and pause event handler before suspending.
+            app.cancel_log_stream();
+            app.cancel_list_refresh();
+            events.pause();
+            // Wait for the reader task to finish its current poll cycle (tick_rate = 2s max).
+            tokio::time::sleep(Duration::from_millis(100)).await;
 
-    // Step 6: Cancel log stream and pause event handler before suspending.
-    app.cancel_log_stream();
-    app.cancel_list_refresh();
-    events.pause();
-    // Wait for the reader task to finish its current poll cycle (tick_rate = 2s max).
-    tokio::time::sleep(Duration::from_millis(100)).await;
+            // Suspend TUI — leave alternate screen, disable raw mode.
+            execute!(
+                terminal.backend_mut(),
+                LeaveAlternateScreen,
+                DisableMouseCapture
+            )
+            .into_diagnostic()?;
+            disable_raw_mode().into_diagnostic()?;
 
-    // Step 7: Suspend TUI — leave alternate screen, disable raw mode.
-    execute!(
-        terminal.backend_mut(),
-        LeaveAlternateScreen,
-        DisableMouseCapture
-    )
-    .into_diagnostic()?;
-    disable_raw_mode().into_diagnostic()?;
-
-    // Step 8: Spawn SSH as child process and wait.
-    let status = tokio::task::spawn_blocking(move || command.status()).await;
-    match &status {
-        Ok(Ok(s)) if !s.success() => {
-            app.status_text = format!("ssh exited with status {s}");
-        }
-        Ok(Err(e)) => {
-            app.status_text = format!("failed to launch ssh: {e}");
-        }
-        Err(e) => {
-            app.status_text = format!("shell task failed: {e}");
-        }
-        _ => {
-            app.status_text = format!("Disconnected from {sandbox_name}");
-        }
+            if let Some(warning) = &unverified_warning {
+                eprintln!("{warning}");
+            }
+            tokio::process::Command::from(command)
+                .kill_on_drop(true)
+                .status()
+                .await
+                .into_diagnostic()
+        })
+        .await;
+    app.status_text = match result {
+        Ok(status) if !status.success() => format!("ssh exited with status {status}"),
+        Ok(_) if args.is_empty() => format!("Disconnected from {}", target.name),
+        Ok(_) => format!("Command finished on {}", target.name),
+        Err(error) => format!("failed to launch ssh: {error}"),
+    };
+    // `ssh` takes the terminal right after the warning above, so repeat it,
+    // first because the status line is cut at the terminal width.
+    if unverified_warning.is_some() {
+        app.status_text.insert_str(0, "SSH host key NOT verified; ");
     }
 
-    // Step 9: Resume and draw the TUI before accepting new terminal input.
+    // Resume and draw the TUI before accepting new terminal input.
     enable_raw_mode().into_diagnostic()?;
     execute!(
         terminal.backend_mut(),
@@ -1074,150 +1105,23 @@ async fn handle_shell_connect(
     Ok(())
 }
 
-/// Suspend the TUI, execute a command on a sandbox via SSH, then resume.
-///
-/// Mirrors `handle_shell_connect` but passes the user's command to SSH
-/// instead of opening an interactive shell.  The TUI is suspended while
-/// the command runs; press Ctrl-C to stop and return to the TUI.
-async fn handle_exec_command(
-    app: &mut App,
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
-    events: &mut EventHandler,
-    sandbox_name: &str,
-    command: &str,
-    workspace: &str,
-) -> Result<()> {
-    let session = {
-        let req = openshell_core::proto::CreateSshSessionRequest {
-            sandbox: sandbox_name.to_string(),
-            org_id: String::new(),
-            workspace_scope: Some(openshell_core::proto::workspace_selector(
-                workspace.to_string(),
-            )),
-        };
-        match tokio::time::timeout(Duration::from_secs(5), app.client.create_ssh_session(req)).await
-        {
-            Ok(Ok(resp)) => resp.into_inner(),
-            Ok(Err(e)) => {
-                app.status_text = format!("exec: SSH session failed: {}", e.message());
-                return Ok(());
-            }
-            Err(_) => {
-                app.status_text = "exec: SSH session timed out".to_string();
-                return Ok(());
-            }
-        }
-    };
-    if let Err(err) = validate_ssh_session_response(&session) {
-        app.status_text = format!("exec: gateway returned invalid SSH session response: {err}");
-        return Ok(());
-    }
+// SSH utility functions are shared via openshell_core::forward.
+use openshell_core::forward::{sandbox_ssh_args, shell_escape};
 
-    // Step 2: Resolve gateway and build ProxyCommand (same as handle_shell_connect).
-    #[allow(clippy::cast_possible_truncation)]
-    let gateway_port_u16 = session.gateway_port as u16;
-    let (gateway_host, gateway_port) =
-        resolve_ssh_gateway(&session.gateway_host, gateway_port_u16, &app.endpoint);
-    let gateway_url = format_gateway_url(&session.gateway_scheme, &gateway_host, gateway_port);
-
-    let exe = match std::env::current_exe() {
-        Ok(p) => p,
-        Err(e) => {
-            app.status_text = format!("exec: failed to find executable: {e}");
-            return Ok(());
-        }
-    };
-    let proxy_command = build_proxy_command(
-        &exe.to_string_lossy(),
-        &gateway_url,
-        sandbox_name,
-        workspace,
-        &session.token,
-        &app.gateway_name,
-    );
-
-    // Step 3: Build SSH command — same flags as handle_shell_connect but with
-    // the user's command appended.  Each word is escaped individually so the
-    // remote shell parses it correctly.
-    let command_str = command
-        .split_whitespace()
-        .map(shell_escape)
-        .collect::<Vec<_>>()
-        .join(" ");
-    let mut ssh = std::process::Command::new("ssh");
-    ssh.arg("-o")
-        .arg(format!("ProxyCommand={proxy_command}"))
-        .arg("-o")
-        .arg("StrictHostKeyChecking=no")
-        .arg("-o")
-        .arg("UserKnownHostsFile=/dev/null")
-        .arg("-o")
-        .arg("GlobalKnownHostsFile=/dev/null")
-        .arg("-o")
-        .arg("LogLevel=ERROR")
-        .arg("-tt")
-        .arg("-o")
-        .arg("RequestTTY=force")
-        .arg("-o")
-        .arg("SetEnv=TERM=xterm-256color")
-        .arg("sandbox")
-        .arg(command_str)
-        .stdin(std::process::Stdio::inherit())
-        .stdout(std::process::Stdio::inherit())
-        .stderr(std::process::Stdio::inherit());
-
-    // Step 4: Suspend TUI.
-    app.cancel_log_stream();
-    app.cancel_list_refresh();
-    events.pause();
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    execute!(
-        terminal.backend_mut(),
-        LeaveAlternateScreen,
-        DisableMouseCapture
-    )
-    .into_diagnostic()?;
-    disable_raw_mode().into_diagnostic()?;
-
-    // Step 5: Run command — blocks until user Ctrl-C's or command exits.
-    let status = tokio::task::spawn_blocking(move || ssh.status()).await;
-    match &status {
-        Ok(Ok(s)) if !s.success() => {
-            app.status_text = format!("command exited with status {s}");
-        }
-        Ok(Err(e)) => {
-            app.status_text = format!("failed to launch command: {e}");
-        }
-        Err(e) => {
-            app.status_text = format!("exec task failed: {e}");
-        }
-        _ => {
-            app.status_text = format!("Command finished on {sandbox_name}");
-        }
-    }
-
-    // Step 6: Resume TUI.
-    enable_raw_mode().into_diagnostic()?;
-    execute!(
-        terminal.backend_mut(),
-        EnterAlternateScreen,
-        EnableMouseCapture
-    )
-    .into_diagnostic()?;
-    terminal.clear().into_diagnostic()?;
-    events.discard_pending();
-    events.resume();
-    spawn_list_refresh(app, events.sender());
-
-    Ok(())
+/// The status line shows one row, so it carries the first line of an error.
+/// `openshell sandbox connect` prints the rest of a host key refusal.
+fn first_line(error: &miette::Report) -> String {
+    let error = error.to_string();
+    error.lines().next().unwrap_or_default().to_string()
 }
 
-// SSH utility functions are shared via openshell_core::forward.
-use openshell_core::forward::{
-    build_proxy_command, format_gateway_url, resolve_ssh_gateway, shell_escape,
-    validate_ssh_session_response,
-};
+fn build_exec_command(command: &[String]) -> String {
+    command
+        .iter()
+        .map(|arg| shell_escape(arg))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 
 /// Convert a `SandboxPolicy` proto into styled ratatui lines for the policy viewer.
 fn render_policy_lines(
@@ -1323,6 +1227,16 @@ fn render_policy_lines(
                 // L7 allow rules.
                 for l7 in &ep.rules {
                     if let Some(allow) = &l7.allow {
+                        if ep.protocol.eq_ignore_ascii_case("mcp") {
+                            render_mcp_rule(
+                                &mut lines,
+                                "Allow",
+                                &allow.method,
+                                allow.params.get("name"),
+                                t,
+                            );
+                            continue;
+                        }
                         let method = if allow.method.is_empty() {
                             "*"
                         } else {
@@ -1339,6 +1253,18 @@ fn render_policy_lines(
                             Span::styled("      Allow: ", t.muted),
                             Span::styled(format!("{method:<6} {target}"), t.text),
                         ]));
+                    }
+                }
+
+                if ep.protocol.eq_ignore_ascii_case("mcp") {
+                    for deny in &ep.deny_rules {
+                        render_mcp_rule(
+                            &mut lines,
+                            "Deny",
+                            &deny.method,
+                            deny.params.get("name"),
+                            t,
+                        );
                     }
                 }
 
@@ -1379,6 +1305,37 @@ fn render_policy_lines(
     lines
 }
 
+fn render_mcp_rule(
+    lines: &mut Vec<ratatui::text::Line<'static>>,
+    action: &str,
+    method: &str,
+    tool: Option<&openshell_core::proto::L7QueryMatcher>,
+    theme: &theme::Theme,
+) {
+    use ratatui::text::{Line, Span};
+
+    let method = if method.is_empty() {
+        if tool.is_some() { "tools/call" } else { "*" }
+    } else {
+        method
+    };
+    lines.push(Line::from(vec![
+        Span::styled(format!("      {action}: "), theme.muted),
+        Span::styled(method.to_string(), theme.text),
+    ]));
+    if let Some(tool) = tool {
+        for name in std::iter::once(&tool.glob)
+            .filter(|name| !name.is_empty())
+            .chain(&tool.any)
+        {
+            lines.push(Line::from(vec![
+                Span::styled("        Tool: ", theme.muted),
+                Span::styled(name.clone(), theme.text),
+            ]));
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Animation helper
 // ---------------------------------------------------------------------------
@@ -1400,23 +1357,29 @@ fn start_anim_ticker(app: &mut App, tx: mpsc::UnboundedSender<Event>) {
 // Create sandbox (simplified — uses pre-selected provider names)
 // ---------------------------------------------------------------------------
 
-fn spawn_create_sandbox(app: &mut App, tx: mpsc::UnboundedSender<Event>) {
+fn spawn_create_sandbox(
+    app: &mut App,
+    tx: mpsc::UnboundedSender<Event>,
+    create_tasks: &mut tokio::task::JoinSet<()>,
+    cleanup: &SshCleanup,
+) {
     let mut client = app.client.clone();
-    let Some((name, image, command, selected_providers, ports)) = app.create_form_data() else {
+    let Some((name, image, selected_providers, ports)) = app.create_form_data() else {
         return;
     };
 
-    // Stash command so we can exec after sandbox creation + Ready.
-    app.pending_exec_command = command;
     // Stash ports so we can include them in the status text.
     app.pending_forward_ports.clone_from(&ports);
 
     let endpoint = app.endpoint.clone();
     let gateway_name = app.gateway_name.clone();
+    let gateway_insecure = app.gateway_insecure;
     let need_ready = !ports.is_empty() || !app.pending_exec_command.is_empty();
     let workspace = app.current_workspace.clone();
 
-    tokio::spawn(async move {
+    while create_tasks.try_join_next().is_some() {}
+    let cleanup = cleanup.clone();
+    create_tasks.spawn(async move {
         let has_custom_image = !image.is_empty();
         let template = if has_custom_image {
             Some(openshell_core::proto::SandboxTemplate {
@@ -1438,6 +1401,7 @@ fn spawn_create_sandbox(app: &mut App, tx: mpsc::UnboundedSender<Event>) {
         };
 
         let req = openshell_core::proto::CreateSandboxRequest {
+            parent: String::new(),
             request_id: String::new(),
             name,
             spec: Some(openshell_core::proto::SandboxSpec {
@@ -1454,19 +1418,9 @@ fn spawn_create_sandbox(app: &mut App, tx: mpsc::UnboundedSender<Event>) {
             service_exposures: Vec::new(),
         };
 
-        let sandbox_name =
+        let created =
             match tokio::time::timeout(Duration::from_secs(30), client.create_sandbox(req)).await {
-                Ok(Ok(resp)) => resp.into_inner().sandbox.map_or_else(
-                    || "unknown".to_string(),
-                    |s| {
-                        let name = s.object_name().to_string();
-                        if name.is_empty() {
-                            "unknown".to_string()
-                        } else {
-                            name
-                        }
-                    },
-                ),
+                Ok(Ok(resp)) => resp.into_inner().sandbox,
                 Ok(Err(e)) => {
                     let _ = tx.send(Event::CreateResult(Err(e.message().to_string())));
                     return;
@@ -1477,60 +1431,70 @@ fn spawn_create_sandbox(app: &mut App, tx: mpsc::UnboundedSender<Event>) {
                 }
             };
 
+        let Some(created) =
+            created.filter(|s| !s.object_id().is_empty() && !s.object_name().is_empty())
+        else {
+            let _ = tx.send(Event::CreateResult(Err(
+                "gateway returned no sandbox identity".into(),
+            )));
+            return;
+        };
+        let mut target = SshTarget::new(
+            &endpoint,
+            &gateway_name,
+            created.object_name(),
+            &workspace,
+            created.object_id(),
+        );
+        target.cleanup = cleanup;
+        target.gateway_insecure = gateway_insecure;
         // If ports or command are set, wait for Ready before finishing.
         if need_ready {
-            let mut attempts = 0;
-            let _sandbox_id = loop {
-                attempts += 1;
-                if attempts > 150 {
-                    let _ = tx.send(Event::CreateResult(Err(
-                        "timed out waiting for sandbox to be ready".to_string(),
-                    )));
-                    return;
-                }
-                tokio::time::sleep(Duration::from_secs(2)).await;
-
-                let req = openshell_core::proto::GetSandboxRequest {
-                    name: sandbox_name.clone(),
-                    workspace_scope: Some(openshell_core::proto::workspace_selector(
-                        workspace.clone(),
-                    )),
-                };
-                // Retry on transient errors.
-                if let Ok(resp) = client.get_sandbox(req).await
-                    && let Some(sandbox) = resp.into_inner().sandbox
-                {
-                    if sandbox.phase() == SandboxPhase::Ready as i32 {
-                        break sandbox.object_id().to_string();
-                    }
-                    if sandbox.phase() == SandboxPhase::Error as i32 {
-                        let _ = tx.send(Event::CreateResult(Err(
-                            "sandbox entered error state".to_string()
-                        )));
-                        return;
-                    }
-                }
-            };
+            if let Err(error) = wait_for_ssh_target(&mut client, &mut target).await {
+                let _ = tx.send(Event::CreateResult(Err(error.to_string())));
+                return;
+            }
 
             // Start port forwards if requested.
             if !ports.is_empty() {
-                let forward_warnings = start_port_forwards(
-                    &mut client,
-                    &endpoint,
-                    &gateway_name,
-                    &sandbox_name,
-                    &workspace,
-                    &ports,
-                )
-                .await;
+                let forward_warnings = start_port_forwards(&target, &client, &ports).await;
                 if !forward_warnings.is_empty() {
                     let _ = tx.send(Event::ForwardWarnings(forward_warnings));
                 }
             }
         }
 
-        let _ = tx.send(Event::CreateResult(Ok((sandbox_name, workspace))));
+        let _ = tx.send(Event::CreateResult(Ok(target)));
     });
+}
+
+async fn wait_for_ssh_target(client: &mut TuiClient, target: &mut SshTarget) -> Result<()> {
+    tokio::time::timeout(Duration::from_mins(5), async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let response = match client.get_sandbox(target.lookup_request()).await {
+                Ok(response) => response,
+                Err(status)
+                    if matches!(
+                        status.code(),
+                        Code::NotFound | Code::Unavailable | Code::DeadlineExceeded | Code::Aborted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(status) => return Err(status).into_diagnostic(),
+            };
+            let phase = target.observe_lookup(&response)?.phase();
+            if phase == SandboxPhase::Ready as i32 {
+                return Ok(());
+            }
+            if phase == SandboxPhase::Error as i32 {
+                return Err(miette::miette!("sandbox entered error state"));
+            }
+        }
+    })
+    .await
+    .map_err(|_| miette::miette!("timed out waiting for sandbox to be ready"))?
 }
 
 /// Start SSH port forwards for a sandbox that is already Ready.
@@ -1538,94 +1502,50 @@ fn spawn_create_sandbox(app: &mut App, tx: mpsc::UnboundedSender<Event>) {
 /// This is called from within the create-sandbox task so the pacman animation
 /// keeps running while forwards are being established.
 async fn start_port_forwards(
-    client: &mut TuiClient,
-    endpoint: &str,
-    gateway_name: &str,
-    sandbox_name: &str,
-    workspace: &str,
+    target: &SshTarget,
+    client: &TuiClient,
     specs: &[openshell_core::forward::ForwardSpec],
 ) -> Vec<String> {
     let mut warnings = Vec::new();
-
-    // Create SSH session.
-    let session = {
-        let req = openshell_core::proto::CreateSshSessionRequest {
-            sandbox: sandbox_name.to_string(),
-            org_id: String::new(),
-            workspace_scope: Some(openshell_core::proto::workspace_selector(
-                workspace.to_string(),
-            )),
-        };
-        match tokio::time::timeout(Duration::from_secs(10), client.create_ssh_session(req)).await {
-            Ok(Ok(resp)) => resp.into_inner(),
-            Ok(Err(e)) => {
-                warnings.push(format!("SSH session failed for forwards: {}", e.message()));
-                return warnings;
+    let sandbox_id = &target.id;
+    for spec in specs {
+        let proxy = match tokio::time::timeout(
+            Duration::from_secs(10),
+            target.prepare(client.clone(), None),
+        )
+        .await
+        {
+            Ok(Ok(proxy)) => proxy,
+            Ok(Err(error)) => {
+                warnings.push(format!(
+                    "SSH session failed for forwards: {}",
+                    first_line(&error)
+                ));
+                break;
             }
             Err(_) => {
-                warnings.push("SSH session timed out for forwards".to_string());
-                return warnings;
+                warnings.push("SSH session timed out for forwards".into());
+                break;
             }
+        };
+        if let Some(warning) = proxy.command().unverified_warning()
+            && !warnings.contains(&warning)
+        {
+            warnings.push(warning);
         }
-    };
-    if let Err(err) = validate_ssh_session_response(&session) {
-        warnings.push(format!(
-            "gateway returned invalid SSH session response for forwards: {err}"
-        ));
-        return warnings;
-    }
-
-    // Resolve gateway address.
-    #[allow(clippy::cast_possible_truncation)]
-    let gateway_port_u16 = session.gateway_port as u16;
-    let (gateway_host, gateway_port) =
-        resolve_ssh_gateway(&session.gateway_host, gateway_port_u16, endpoint);
-    let gateway_url = format_gateway_url(&session.gateway_scheme, &gateway_host, gateway_port);
-
-    // Build ProxyCommand.
-    let exe = match std::env::current_exe() {
-        Ok(p) => p,
-        Err(e) => {
-            warnings.push(format!("failed to find executable for forwards: {e}"));
-            return warnings;
-        }
-    };
-    let proxy_command = build_proxy_command(
-        &exe.to_string_lossy(),
-        &gateway_url,
-        sandbox_name,
-        workspace,
-        &session.token,
-        gateway_name,
-    );
-
-    // Start a forward for each spec.
-    for spec in specs {
         let ssh_forward_arg = spec.ssh_forward_arg();
         let port_val = spec.port;
         let bind_addr = spec.bind_addr.clone();
 
         let mut command = std::process::Command::new("ssh");
         command
-            .arg("-o")
-            .arg(format!("ProxyCommand={proxy_command}"))
-            .arg("-o")
-            .arg("StrictHostKeyChecking=no")
-            .arg("-o")
-            .arg("UserKnownHostsFile=/dev/null")
-            .arg("-o")
-            .arg("GlobalKnownHostsFile=/dev/null")
-            .arg("-o")
-            .arg("LogLevel=ERROR")
+            .args(sandbox_ssh_args(proxy.command(), "ERROR"))
             .arg("-o")
             .arg("ConnectTimeout=15")
             .arg("-N")
             .arg("-f")
             .arg("-o")
-            .arg(format!(
-                "SetEnv=OPENSHELL_FORWARD_SANDBOX_ID={}",
-                session.sandbox_id
-            ))
+            .arg(format!("SetEnv=OPENSHELL_FORWARD_SANDBOX_ID={sandbox_id}"))
             .arg("-L")
             .arg(&ssh_forward_arg)
             .arg("sandbox")
@@ -1633,56 +1553,42 @@ async fn start_port_forwards(
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
 
-        let sid = session.sandbox_id.clone();
-        let name = sandbox_name.to_string();
-
-        // Use spawn (not status) so we don't block if SSH hangs during auth.
-        // SSH with -f forks to background after auth, but if auth stalls the
-        // parent process blocks indefinitely.  We use spawn + wait_with_timeout
-        // to avoid freezing the create flow.
-        let result = tokio::task::spawn_blocking(move || {
-            match command.spawn() {
-                Ok(mut child) => {
-                    // Wait up to 20 seconds for SSH to authenticate and fork.
-                    let deadline = std::time::Instant::now() + Duration::from_secs(20);
-                    loop {
-                        match child.try_wait() {
-                            Ok(Some(status)) => return Ok(status.success()),
-                            Ok(None) => {
-                                if std::time::Instant::now() >= deadline {
-                                    let _ = child.kill();
-                                    return Err("timed out".to_string());
-                                }
-                                std::thread::sleep(Duration::from_millis(200));
-                            }
-                            Err(e) => return Err(e.to_string()),
-                        }
-                    }
-                }
-                Err(e) => Err(e.to_string()),
-            }
-        })
-        .await;
+        let result = proxy
+            .run(async move {
+                let mut child = tokio::process::Command::from(command)
+                    .kill_on_drop(true)
+                    .spawn()
+                    .into_diagnostic()?;
+                let status = tokio::time::timeout(Duration::from_secs(20), child.wait())
+                    .await
+                    .into_diagnostic()?
+                    .into_diagnostic()?;
+                Ok(status.success())
+            })
+            .await;
 
         match result {
-            Ok(Ok(true)) => {
-                if let Some(pid) =
-                    openshell_core::forward::find_ssh_forward_pid(workspace, &name, &sid, port_val)
-                {
+            Ok(true) => {
+                if let Some(pid) = openshell_core::forward::find_ssh_forward_pid(
+                    &target.workspace,
+                    &target.name,
+                    sandbox_id,
+                    port_val,
+                ) {
                     let _ = openshell_core::forward::write_forward_pid(
-                        workspace, &name, port_val, pid, &sid, &bind_addr,
+                        &target.workspace,
+                        &target.name,
+                        port_val,
+                        pid,
+                        sandbox_id,
+                        &bind_addr,
                     );
                 }
             }
-            Ok(Ok(false)) => {
+            Ok(false) => {
                 warnings.push(format!("SSH forward exited with error for port {port_val}"));
             }
-            Ok(Err(e)) => {
-                warnings.push(format!("forward failed for port {port_val}: {e}"));
-            }
-            Err(e) => {
-                warnings.push(format!("forward task panicked for port {port_val}: {e}"));
-            }
+            Err(e) => warnings.push(format!("forward failed for port {port_val}: {e}")),
         }
     }
 
@@ -2243,6 +2149,7 @@ async fn fetch_providers(
     let mut page_token = String::new();
     loop {
         let req = openshell_core::proto::ListProvidersRequest {
+            label_selector: String::new(),
             page_size: 100,
             page_token,
             workspace_scope: Some(list_workspace_scope(&current_workspace, all_workspaces)),
@@ -2681,6 +2588,7 @@ async fn fetch_sandboxes(
             page_size: 100,
             page_token,
             label_selector: String::new(),
+            parent: String::new(),
             workspace_scope: Some(list_workspace_scope(&current_workspace, all_workspaces)),
         };
         let result = tokio::time::timeout(Duration::from_secs(5), client.list_sandboxes(req)).await;
@@ -2723,7 +2631,12 @@ fn sandbox_notes_for_view(
         } else {
             "compute cleanup pending"
         };
-        let mut notes = format!("Provisioning timed out; {cleanup}");
+        let mut notes =
+            if record.preparation_deadline.is_some() && record.admission_start_time.is_none() {
+                format!("Image preparation timed out; {cleanup}")
+            } else {
+                format!("Provisioning timed out; {cleanup}")
+            };
         if !forwards.is_empty() {
             notes.push_str("; ");
             notes.push_str(&forwards);
@@ -2912,6 +2825,7 @@ async fn refresh_sandbox_policy(app: &mut App) {
     let policy_req = openshell_core::proto::GetSandboxConfigRequest {
         name: sandbox_name,
         workspace_scope: Some(openshell_core::proto::workspace_selector(workspace.clone())),
+        ..Default::default()
     };
 
     match tokio::time::timeout(
@@ -3104,6 +3018,8 @@ fn phase_label(phase: i32) -> String {
         x if x == SandboxPhase::Stopped as i32 => "Stopped",
         x if x == SandboxPhase::Starting as i32 => "Starting",
         x if x == SandboxPhase::Completed as i32 => "Completed",
+        x if x == SandboxPhase::Suspending as i32 => "Suspending",
+        x if x == SandboxPhase::Suspended as i32 => "Suspended",
         _ => "Unknown",
     }
     .to_string()
@@ -3130,6 +3046,46 @@ fn format_age(epoch_ms: i64) -> String {
         format!("{}h {}m", diff / 3600, (diff % 3600) / 60)
     } else {
         format!("{}d {}h", diff / 86400, (diff % 86400) / 3600)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod exec_command_tests {
+    use super::build_exec_command;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    fn run_command(command: &str, stdin: &[u8]) -> std::process::Output {
+        let args = shell_words::split(command).unwrap();
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", &build_exec_command(&args)])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(stdin).unwrap();
+        child.wait_with_output().unwrap()
+    }
+
+    #[test]
+    fn quoted_script_runs_and_reads_stdin() {
+        let output = run_command(r#"/bin/sh -c "echo GOOD; read x; echo $x""#, b"entered\n");
+        assert!(output.status.success(), "{:?}", output.stderr);
+        assert_eq!(output.stdout, b"GOOD\nentered\n");
+    }
+
+    #[test]
+    fn arguments_remain_literal_at_remote_shell_boundary() {
+        let output = run_command(
+            r#"printf '%s\n' 'hello world' "" "it's" a\ b $HOME '$(echo BAD)' ';' '|' '>' '*.txt'"#,
+            b"",
+        );
+        assert!(output.status.success(), "{:?}", output.stderr);
+        assert_eq!(
+            output.stdout,
+            b"hello world\n\nit's\na b\n$HOME\n$(echo BAD)\n;\n|\n>\n*.txt\n"
+        );
     }
 }
 
@@ -3166,6 +3122,12 @@ mod phase_label_tests {
         assert_eq!(phase_label(SandboxPhase::Stopped as i32), "Stopped");
         assert_eq!(phase_label(SandboxPhase::Starting as i32), "Starting");
         assert_eq!(phase_label(SandboxPhase::Completed as i32), "Completed");
+    }
+
+    #[test]
+    fn phase_label_covers_suspend_and_resume_lifecycle() {
+        assert_eq!(phase_label(SandboxPhase::Suspending as i32), "Suspending");
+        assert_eq!(phase_label(SandboxPhase::Suspended as i32), "Suspended");
     }
 }
 
@@ -3344,6 +3306,26 @@ mod sandbox_notes_tests {
     }
 
     #[test]
+    fn preparation_timeout_notes_identify_the_expired_phase() {
+        let sandbox = Sandbox {
+            status: Some(SandboxStatus {
+                provisioning: Some(openshell_core::proto::SandboxProvisioning {
+                    preparation_deadline: openshell_core::time::timestamp_from_millis(1_800_000)
+                        .ok(),
+                    timeout_time: openshell_core::time::timestamp_from_millis(1_800_000).ok(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            sandbox_notes(&sandbox, String::new()),
+            "Image preparation timed out; compute cleanup pending"
+        );
+    }
+
+    #[test]
     fn configuration_rejection_precedes_forwards_and_clears_after_repair() {
         let condition = SandboxCondition {
             r#type: "ConfigurationReady".into(),
@@ -3384,5 +3366,175 @@ mod sandbox_notes_tests {
         assert_eq!(sandbox_notes(&sandbox, "fwd:8080".into()), "fwd:8080");
         sandbox.status = None;
         assert_eq!(sandbox_notes(&sandbox, String::new()), "");
+    }
+}
+
+#[cfg(test)]
+mod policy_render_tests {
+    use super::*;
+
+    fn policy_lines(yaml: &str) -> Vec<ratatui::text::Line<'static>> {
+        let policy = openshell_policy::parse_sandbox_policy(yaml).expect("valid policy");
+        render_policy_lines(&policy, &theme::Theme::dark())
+    }
+
+    #[test]
+    fn mcp_tool_allowlist_is_visible_one_tool_per_line() {
+        let lines = policy_lines(
+            r"
+version: 1
+network_policies:
+  review:
+    endpoints:
+      - host: host.openshell.internal
+        port: 32443
+        protocol: mcp
+        enforcement: enforce
+        rules:
+          - allow:
+              method: tools/call
+              tool:
+                any:
+                  - local_gh_issue_view
+                  - local_gh_pr_checks
+                  - local_gh_pr_details
+                  - local_gh_pr_diff
+                  - local_gh_pr_list
+                  - local_gh_pr_view
+                  - local_gh_repo_view
+                  - local_gh_run_failed_logs
+                  - local_gh_run_view
+                  - local_gh_source_blob
+                  - local_gh_source_tree
+                  - local_gh_version
+",
+        );
+        let tools: Vec<_> = lines
+            .iter()
+            .map(ToString::to_string)
+            .filter_map(|line| line.strip_prefix("        Tool: ").map(str::to_string))
+            .collect();
+        assert_eq!(
+            tools,
+            [
+                "local_gh_issue_view",
+                "local_gh_pr_checks",
+                "local_gh_pr_details",
+                "local_gh_pr_diff",
+                "local_gh_pr_list",
+                "local_gh_pr_view",
+                "local_gh_repo_view",
+                "local_gh_run_failed_logs",
+                "local_gh_run_view",
+                "local_gh_source_blob",
+                "local_gh_source_tree",
+                "local_gh_version",
+            ]
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.to_string() == "      Allow: tools/call")
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.to_string().contains("tools/call *"))
+        );
+
+        let mut buffer = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 60, 30));
+        ratatui::widgets::Widget::render(
+            ratatui::widgets::Paragraph::new(lines),
+            buffer.area,
+            &mut buffer,
+        );
+        for tool in tools {
+            assert!(buffer.content.chunks(60).any(|row| {
+                row.iter()
+                    .map(ratatui::buffer::Cell::symbol)
+                    .collect::<String>()
+                    .contains(&tool)
+            }));
+        }
+    }
+
+    #[test]
+    fn mcp_methods_and_allow_deny_selectors_preserve_their_scope() {
+        let lines = policy_lines(
+            r"
+version: 1
+network_policies:
+  review:
+    endpoints:
+      - host: mcp.example.com
+        port: 443
+        protocol: mcp
+        mcp:
+          allow_all_known_mcp_methods: true
+        rules:
+          - allow:
+              method: tools/list
+          - allow:
+              tool: read_source
+          - allow:
+              method: tools/call
+              params:
+                name:
+                  any: [read_*, list_*]
+        deny_rules:
+          - tool: read_private
+          - method: tools/call
+            params:
+              name:
+                any: [read_secret_*, list_private]
+          - method: resources/read
+  profile:
+    endpoints:
+      - host: profile.example.com
+        port: 443
+        protocol: mcp
+        mcp:
+          allow_all_known_mcp_methods: true
+        rules:
+          - allow: {}
+        deny_rules:
+          - {}
+  rest:
+    endpoints:
+      - host: api.example.com
+        port: 443
+        protocol: rest
+        rules:
+          - allow: {method: GET, path: /repos/**}
+",
+        );
+        let text: Vec<_> = lines.iter().map(ToString::to_string).collect();
+        assert!(text.iter().any(|line| line == "      Allow: *"));
+        assert!(text.iter().any(|line| line == "      Deny: *"));
+        let mcp_start = text
+            .iter()
+            .position(|line| line == "      Allow: tools/list")
+            .unwrap();
+        assert_eq!(
+            &text[mcp_start..mcp_start + 12],
+            [
+                "      Allow: tools/list",
+                "      Allow: tools/call",
+                "        Tool: read_source",
+                "      Allow: tools/call",
+                "        Tool: read_*",
+                "        Tool: list_*",
+                "      Deny: tools/call",
+                "        Tool: read_private",
+                "      Deny: tools/call",
+                "        Tool: read_secret_*",
+                "        Tool: list_private",
+                "      Deny: resources/read",
+            ]
+        );
+        assert!(
+            text.iter()
+                .any(|line| line == "      Allow: GET    /repos/**")
+        );
     }
 }

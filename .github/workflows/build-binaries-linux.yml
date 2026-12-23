@@ -1,0 +1,206 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+name: Build Linux Binaries
+
+on:
+  workflow_call:
+    inputs:
+      cargo-version:
+        required: true
+        type: string
+      supervisor-image-tag:
+        required: false
+        type: string
+        default: ""
+      checkout-ref:
+        required: false
+        type: string
+        default: ""
+      experimental:
+        description: Enable the gateway and supervisor experimental feature flag
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      CACHIX_AUTH_TOKEN:
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  EXTRA_CARGO_FLAGS: ""
+
+jobs:
+  cli:
+    name: openshell (${{ matrix.triple }})
+    env:
+      PACKAGE: openshell-cli
+      BINARY: openshell
+    strategy:
+      matrix:
+        include:
+          - triple: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+          - triple: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps: &build_steps
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.checkout-ref || github.sha }}
+      - uses: ./.github/actions/setup-nix
+        with:
+          prepare-shell: "true"
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+      - uses: ./.github/actions/build-rust-binary
+        with:
+          package: ${{ env.PACKAGE }}
+          binary: ${{ env.BINARY }}
+          triple: ${{ matrix.triple }}
+          cargo-version: ${{ inputs.cargo-version }}
+          supervisor-image-tag: ${{ inputs.supervisor-image-tag }}
+          extra-cargo-flags: ${{ env.EXTRA_CARGO_FLAGS }}
+
+  prover:
+    name: openshell-prover (${{ matrix.triple }})
+    env:
+      PACKAGE: openshell-prover-cli
+      BINARY: openshell-prover
+    strategy:
+      matrix:
+        include:
+          - triple: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+          - triple: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps: *build_steps
+
+  gateway:
+    name: openshell-gateway (${{ matrix.triple }})
+    env:
+      PACKAGE: openshell-gateway
+      BINARY: openshell-gateway
+      EXTRA_CARGO_FLAGS: ${{ inputs.experimental && '--features experimental' || '' }}
+    strategy:
+      matrix:
+        include:
+          - triple: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+          - triple: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps: *build_steps
+
+  # The experimental gateway analyzes Cedar policies with the cvc5 solver,
+  # which ships in its image. The solver depends only on the architecture, so
+  # it builds beside the gateway rather than in its job, and is cached until
+  # build-cvc5.sh changes.
+  cvc5:
+    name: cvc5 (${{ matrix.triple }})
+    if: inputs.experimental
+    strategy:
+      matrix:
+        include:
+          - triple: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+            arch: amd64
+          - triple: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.checkout-ref || github.sha }}
+      - name: Restore cvc5
+        id: cvc5-cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: cvc5.tar
+          key: cvc5-${{ matrix.triple }}-${{ hashFiles('tasks/scripts/build-cvc5.sh') }}
+      - name: Build cvc5
+        if: steps.cvc5-cache.outputs.cache-hit != 'true'
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: tasks/scripts/build-cvc5.sh "${ARCH}" cvc5.tar
+      - name: Upload cvc5
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: cvc5-${{ matrix.triple }}
+          path: cvc5.tar
+          compression-level: 0
+          retention-days: 5
+          if-no-files-found: error
+
+  service-router-envoy:
+    name: Envoy service router module (${{ matrix.arch }})
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.checkout-ref || github.sha }}
+      - uses: ./.github/actions/setup-nix
+        with:
+          prepare-shell: "true"
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+      - uses: ./.github/actions/setup-rust
+        if: hashFiles('crates/openshell-service-router-envoy/Cargo.toml') != ''
+        with:
+          cache-key: service-router-envoy-v1
+          workspaces: crates/openshell-service-router-envoy -> target
+      - uses: ./.github/actions/build-service-router-envoy
+        if: hashFiles('crates/openshell-service-router-envoy/Cargo.toml') != ''
+        with:
+          arch: ${{ matrix.arch }}
+          cargo-version: ${{ inputs.cargo-version }}
+
+  runtimes:
+    name: ${{ matrix.binary }} (${{ matrix.triple }})
+    env:
+      PACKAGE: ${{ matrix.package }}
+      BINARY: ${{ matrix.binary }}
+      # Only supervisor entries define the experimental feature flag.
+      EXTRA_CARGO_FLAGS: ${{ matrix.package == 'openshell-supervisor' && inputs.experimental && '--features experimental' || '' }}
+    strategy:
+      matrix:
+        include:
+          - package: openshell-sandbox
+            binary: openshell-sandbox
+            triple: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+          - package: openshell-sandbox
+            binary: openshell-sandbox
+            triple: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+          - package: openshell-supervisor
+            binary: openshell-supervisor
+            triple: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+          - package: openshell-supervisor
+            binary: openshell-supervisor
+            triple: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps: *build_steps

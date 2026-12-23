@@ -3,7 +3,7 @@
 
 //! Builder for HTTP Activity [4002] events.
 
-use crate::builders::EventContext;
+use crate::builders::ContextRef;
 use crate::enums::{ActionId, ActivityId, DispositionId, SeverityId, StatusId};
 use crate::events::base_event::BaseEventData;
 use crate::events::{HttpActivityEvent, OcsfEvent};
@@ -11,7 +11,7 @@ use crate::objects::{Actor, Endpoint, FirewallRule, HttpRequest, HttpResponse};
 
 /// Builder for HTTP Activity [4002] events.
 pub struct HttpActivityBuilder<'a, Context = MissingHttpContext> {
-    ctx: &'a EventContext,
+    ctx: ContextRef<'a>,
     activity: ActivityId,
     action: Option<ActionId>,
     disposition: Option<DispositionId>,
@@ -42,23 +42,14 @@ impl<'a> HttpActivityBuilder<'a, MissingHttpContext> {
     /// be built.
     ///
     /// ```compile_fail
-    /// use openshell_ocsf::{EventContext, HttpActivityBuilder};
+    /// use openshell_ocsf::HttpActivityBuilder;
     ///
-    /// let ctx = EventContext {
-    ///     sandbox_id: String::new(),
-    ///     sandbox_name: String::new(),
-    ///     container_image: String::new(),
-    ///     hostname: String::new(),
-    ///     product_version: String::new(),
-    ///     proxy_ip: "127.0.0.1".parse().unwrap(),
-    ///     proxy_port: 3128,
-    /// };
-    /// HttpActivityBuilder::new(&ctx).build();
+    /// HttpActivityBuilder::new(openshell_ocsf::ctx::ctx()).build();
     /// ```
     #[must_use]
-    pub fn new(ctx: &'a EventContext) -> Self {
+    pub fn new(ctx: impl Into<ContextRef<'a>>) -> Self {
         Self {
-            ctx,
+            ctx: ctx.into(),
             activity: ActivityId::Unknown,
             action: None,
             disposition: None,
@@ -164,26 +155,8 @@ impl<'a, Context> HttpActivityBuilder<'a, Context> {
     }
 
     #[must_use]
-    pub fn activity(mut self, id: ActivityId) -> Self {
-        self.activity = id;
-        self
-    }
-
-    #[must_use]
-    pub fn action(mut self, id: ActionId) -> Self {
-        self.action = Some(id);
-        self
-    }
-
-    #[must_use]
-    pub fn disposition(mut self, id: DispositionId) -> Self {
-        self.disposition = Some(id);
-        self
-    }
-
-    #[must_use]
     pub fn actor_process(mut self, process: crate::objects::Process) -> Self {
-        self.actor = Some(Actor { process });
+        self.actor = Some(Actor::process(process));
         self
     }
 
@@ -199,24 +172,35 @@ impl<'a, Context> HttpActivityBuilder<'a, Context> {
         self
     }
 
+    /// Set the firewall rule and the policy generation that evaluated it.
+    ///
+    /// Use this for allow and deny decisions so the event names the exact
+    /// policy generation, not only the rule name.
     #[must_use]
-    pub fn severity(mut self, id: SeverityId) -> Self {
-        self.severity = id;
+    pub fn firewall_rule_at_generation(
+        mut self,
+        name: &str,
+        rule_type: &str,
+        generation: u64,
+    ) -> Self {
+        self.firewall_rule =
+            Some(FirewallRule::new(name, rule_type).with_policy_generation(generation));
         self
     }
 
+    /// Set a prepared firewall rule, such as one built with
+    /// [`FirewallRule::with_policy_generation`] for a decision or without a
+    /// generation for a rejection made before policy evaluation.
     #[must_use]
-    pub fn status(mut self, id: StatusId) -> Self {
-        self.status = Some(id);
-        self
-    }
-
-    #[must_use]
-    pub fn message(mut self, msg: impl Into<String>) -> Self {
-        self.message = Some(msg.into());
+    pub fn firewall_rule_value(mut self, rule: FirewallRule) -> Self {
+        self.firewall_rule = Some(rule);
         self
     }
 }
+
+impl_activity_setter!(HttpActivityBuilder<Context>);
+impl_action_disposition_setters!(HttpActivityBuilder<Context>);
+impl_builder_setters!(HttpActivityBuilder<Context>);
 
 impl HttpActivityBuilder<'_, HasHttpContext> {
     #[must_use]
@@ -242,6 +226,8 @@ impl HttpActivityBuilder<'_, HasHttpContext> {
         self.ctx
             .apply_common_fields(&mut base, self.status, self.message);
 
+        let mut actor = self.actor;
+        self.ctx.attribute_actor(&mut actor);
         OcsfEvent::HttpActivity(HttpActivityEvent {
             base,
             http_request: self.http_request,
@@ -249,12 +235,11 @@ impl HttpActivityBuilder<'_, HasHttpContext> {
             src_endpoint: self.src_endpoint,
             dst_endpoint: self.dst_endpoint,
             proxy_endpoint: Some(self.ctx.proxy_endpoint()),
-            actor: self.actor,
+            actor,
             firewall_rule: self.firewall_rule,
             action: self.action,
             disposition: self.disposition,
             observation_point_id: Some(2),
-            is_src_dst_assignment_known: Some(true),
         })
     }
 }
@@ -313,5 +298,28 @@ mod tests {
         assert_eq!(json["unmapped"]["attempt"], 2);
         assert_eq!(json["unmapped"]["cached"], true);
         assert_eq!(json["action_id"], 2); // Denied
+    }
+
+    #[test]
+    fn test_http_decision_records_policy_generation() {
+        let ctx = test_sandbox_context();
+        let event = HttpActivityBuilder::new(&ctx)
+            .activity(ActivityId::Other)
+            .action(ActionId::Allowed)
+            .disposition(DispositionId::Allowed)
+            .severity(SeverityId::Informational)
+            .dst_endpoint(Endpoint::from_domain("api.github.com", 443))
+            .http_request(HttpRequest::new(
+                "GET",
+                Url::new("https", "api.github.com", "/zen", 443),
+            ))
+            .firewall_rule_at_generation("github_api", "l7", 12)
+            .build();
+
+        let json = event.to_json().unwrap();
+        assert_eq!(json["firewall_rule"]["name"], "github_api");
+        assert_eq!(json["firewall_rule"]["version"], "12");
+        openshell_ocsf_validate::validate_event(&json)
+            .unwrap_or_else(|e| panic!("firewall_rule.version must stay schema-valid: {e}"));
     }
 }

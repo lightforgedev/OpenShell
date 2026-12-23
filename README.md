@@ -8,11 +8,16 @@
 
 <!-- markdownlint-enable MD033 MD041 -->
 
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/NVIDIA/OpenShell/blob/main/LICENSE)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/ai-openshell/openshell/blob/main/LICENSE)
 [![PyPI](https://img.shields.io/badge/PyPI-openshell-orange?logo=pypi)](https://pypi.org/project/openshell/)
 [![Security Policy](https://img.shields.io/badge/Security-Report%20a%20Vulnerability-red)](SECURITY.md)
 [![Documentation](https://img.shields.io/badge/docs-latest-brightgreen)](https://docs.nvidia.com/openshell/latest/index.html)
 [![Project Status](https://img.shields.io/badge/status-alpha-orange)](https://docs.nvidia.com/openshell/latest/about/release-notes.html)
+
+> [!NOTE]
+> OpenShell is now part of the CNCF! Development has moved to [ai-openshell/openshell](https://github.com/ai-openshell/openshell). Use this repository for code, issues, and pull requests.
+
+<!-- Separate the two GitHub alert blocks. -->
 
 > [!IMPORTANT]
 > **OpenShell 0.1.0 is coming soon.** [Track progress in the 0.1.0 milestone](https://github.com/NVIDIA/OpenShell/milestone/10), [read the prerelease documentation](https://docs.nvidia.com/openshell/dev/index.html), or [install a prerelease](#prerelease-and-development-builds).
@@ -25,37 +30,8 @@ OpenShell is built agent-first. It ships public agent skills for using and opera
 
 ### Prerequisites
 
-- **A supported host** — Linux, macOS (Apple Silicon), or Windows with WSL 2 (experimental).
-- **A local runtime** — Docker, Podman, or host virtualization enabled for MicroVM-backed sandboxes.
-
-### Install
-
-**Local installation:**
-
-```bash
-curl -LsSf https://raw.githubusercontent.com/NVIDIA/OpenShell/main/install.sh | sh
-```
-
-The installer installs the latest stable release by default. See [Prerelease and development builds](#prerelease-and-development-builds) to install an upcoming release or the latest commit on `main`.
-
-**Kubernetes installation:**
-
-> **Experimental** — the Kubernetes deployment path is under active development. Expect rough edges and breaking changes.
-
-Deploy the OpenShell gateway into a Kubernetes cluster from the OCI chart published to GHCR:
-
-```bash
-helm install openshell oci://ghcr.io/nvidia/openshell/helm-chart \
-  --set supervisor.sandboxRuntime.networkPolicyEnforced=true
-```
-
-See [`deploy/helm/openshell/README.md`](deploy/helm/openshell/README.md) for available versions, dev tag conventions, and configuration.
-
-For deploying OpenShell on OpenShift, see [`deploy/helm/openshell/README.md#install-on-openshift`](deploy/helm/openshell/README.md#install-on-openshift).
-
-### Create a sandbox
-
-```bash
+```shell
+curl -LsSf https://raw.githubusercontent.com/ai-openshell/openshell/main/install.sh | sh
 openshell sandbox create --name demo
 ```
 
@@ -63,8 +39,25 @@ The gateway defaults to `nvcr.io/nvidia/base/ubuntu:24.04`, a minimal Ubuntu
 Noble workload. To run an agent, build or select an OCI image that contains the
 agent and pass its explicit reference:
 
-```bash
-openshell sandbox create --from registry.example.com/agents/my-agent:1.0 -- my-agent
+For native Windows support through Microsoft MXC, see the [Windows build and runtime guide](https://github.com/ai-openshell/openshell/blob/windows/WINDOWS.md) for setup and current limitations.
+
+## Explore Further
+
+- [Sandboxes](https://docs.nvidia.com/openshell/latest/how-it-works/sandboxes/overview): images, runtimes, GPUs, and lifecycle.
+- [Policies](https://docs.nvidia.com/openshell/latest/how-it-works/policies/overview): filesystem, network, and process rules, with the [advisor](https://docs.nvidia.com/openshell/latest/how-it-works/policies/advisor) and [prover](https://docs.nvidia.com/openshell/latest/how-it-works/policies/prover) for reviewing changes.
+- [Providers](https://docs.nvidia.com/openshell/latest/how-it-works/providers/overview): credentials that work only at approved endpoints, including [inference](https://docs.nvidia.com/openshell/latest/how-it-works/inference).
+- [Gateways](https://docs.nvidia.com/openshell/latest/how-it-works/gateways/overview): the control plane for sandboxes, policy, and access.
+- [Kubernetes](https://docs.nvidia.com/openshell/latest/kubernetes/setup): deploy the gateway with Helm. Your CNI must enforce `NetworkPolicy`.
+- [Extensibility](https://docs.nvidia.com/openshell/latest/extensibility/overview): middleware, interceptors, and compute drivers.
+- [Tutorials](https://docs.nvidia.com/openshell/latest/tutorials/first-network-policy): step-by-step policy and agent walkthroughs.
+- [Prerelease and development builds](https://docs.nvidia.com/openshell/latest/about/installation#prerelease-and-development-builds): try an upcoming release or the latest commit on `main`.
+
+## Agent Skills
+
+Install the public OpenShell skills for your coding agent:
+
+```shell
+npx skills add ai-openshell/openshell
 ```
 
 Attach the providers and policy required by that workload.
@@ -104,7 +97,12 @@ bash examples/sandbox-policy-quickstart/demo.sh
 
 OpenShell provides client SDKs for Python, TypeScript, Go, and Rust. SDK packages connect applications to an OpenShell gateway; they do not install the `openshell` CLI. Use the SDK and gateway from the same OpenShell release when possible.
 
-### Python
+| Language | Install | Docs |
+|---|---|---|
+| Python | `uv add openshell` | [ai-openshell/sdk-python](https://github.com/ai-openshell/sdk-python) |
+| TypeScript | `npm install @ai-openshell/sdk` | [ai-openshell/sdk-typescript](https://github.com/ai-openshell/sdk-typescript) |
+| Go | `go get github.com/ai-openshell/sdk-go@vX.Y.Z` | [ai-openshell/sdk-go](https://github.com/ai-openshell/sdk-go) |
+| Rust | `cargo add openshell-sdk --git https://github.com/ai-openshell/openshell --tag <release-tag>` | [Installation and usage](docs/sdk/rust.mdx) |
 
 The [Python SDK](python/openshell/) is published to [PyPI](https://pypi.org/project/openshell/):
 
@@ -309,63 +307,13 @@ Agent implementation is human-directed: a user may request a phase directly, or 
 
 ## Getting Help
 
-- **Questions and discussion:** [GitHub Discussions](https://github.com/NVIDIA/OpenShell/discussions)
-- **Bug reports:** [GitHub Issues](https://github.com/NVIDIA/OpenShell/issues) — use the bug report template
-- **Security vulnerabilities:** See [SECURITY.md](SECURITY.md) — do not use GitHub Issues
-- **Agent-assisted help:** Install the public OpenShell skills with `npx skills add NVIDIA/OpenShell`
+- **Questions and discussion:** [GitHub Discussions](https://github.com/ai-openshell/openshell/discussions)
+- **Bug reports and feature requests:** [GitHub Issues](https://github.com/ai-openshell/openshell/issues), using the issue templates
+- **Security vulnerabilities:** follow [SECURITY.md](SECURITY.md). Do not open a GitHub issue.
+- **Roadmap:** [OpenShell Roadmap](https://github.com/orgs/NVIDIA/projects/233) and the [RFC board](https://github.com/orgs/NVIDIA/projects/233/views/6)
+- **Try it in the cloud:** [Brev Launchable](https://brev.nvidia.com/launchable/deploy/now?launchableID=env-3Ap3tL55zq4a8kew1AuW0FpSLsg)
 
-## Learn More
-
-- [Full Documentation](https://docs.nvidia.com/openshell/latest/index.html) — overview, architecture, tutorials, and reference
-- [Quickstart](https://docs.nvidia.com/openshell/latest/get-started/quickstart) — detailed install and first sandbox walkthrough
-- [GitHub Sandbox Tutorial](https://docs.nvidia.com/openshell/latest/get-started/tutorials/github-sandbox) — end-to-end scoped GitHub repo access
-- [Architecture](https://github.com/NVIDIA/OpenShell/tree/main/architecture) — detailed architecture docs and design decisions
-- [Roadmap](https://github.com/orgs/NVIDIA/projects/233) — planned work and project priorities
-- [RFC Board](https://github.com/orgs/NVIDIA/projects/233/views/6) — RFC proposals tracked on the OpenShell Roadmap with the `rfc` label
-- [Support Matrix](https://docs.nvidia.com/openshell/latest/reference/support-matrix) — platforms, versions, and kernel requirements
-- [Brev Launchable](https://brev.nvidia.com/launchable/deploy/now?launchableID=env-3Ap3tL55zq4a8kew1AuW0FpSLsg) — try OpenShell on cloud compute without local setup
-- [Agent Instructions](AGENTS.md) — system prompt and workflow documentation for agent contributors
-
-## Prerelease and development builds
-
-Use a prerelease candidate to evaluate an upcoming release, or use the rolling development build to test the latest commit on `main`. These builds may change before the next stable release. The matching documentation is published in the [development channel](https://docs.nvidia.com/openshell/dev/index.html).
-
-Prerelease packages are retained as GitHub Actions artifacts for 90 days and require an authenticated [GitHub CLI](https://cli.github.com/) session. The `pre` alias installs the latest prerelease:
-
-```shell
-gh auth login
-curl -LsSf https://raw.githubusercontent.com/NVIDIA/OpenShell/main/install.sh | \
-  OPENSHELL_VERSION=pre sh
-```
-
-The installer downloads only the artifact for the current platform and rejects expired candidates during discovery. Installed packages retain the candidate's exact version, such as `0.1.0-pre.3`. Prerelease tags do not create entries on the GitHub Releases page.
-
-The rolling [`dev` release](https://github.com/NVIDIA/OpenShell/releases/tag/dev) does not require GitHub authentication:
-
-```shell
-curl -LsSf https://raw.githubusercontent.com/NVIDIA/OpenShell/main/install.sh | \
-  OPENSHELL_VERSION=dev sh
-```
-
-For Kubernetes, select the corresponding Helm chart version. Helm chart versions omit the leading `v` from release tags:
-
-```shell
-# Pin an exact candidate
-helm upgrade --install openshell \
-  oci://ghcr.io/nvidia/openshell/helm-chart \
-  --version 0.1.0-pre.3
-
-# Rolling development build
-helm upgrade --install openshell \
-  oci://ghcr.io/nvidia/openshell/helm-chart \
-  --version 0.0.0-dev
-```
-
-Prerelease charts use exact `<version>-pre.N` versions. Development charts are also published as immutable `0.0.0-dev.<commit-sha>` versions when you need to pin a specific commit. See the [Helm chart documentation](deploy/helm/openshell/README.md#available-versions) for version and configuration details.
-
-## Contributing
-
-OpenShell is built agent-first. Issues should include a user story, problem statement, impact, and acceptance criteria. The impact should explain the consequences of the current behavior and why existing workarounds are insufficient. Feature requests also require a workflow-level proposed design and alternatives; bug reports add reproduction steps, environment details, and relevant logs. Once work is authorized through the project workflow or a direct request, contributors should use the skills in `.agents/skills/` to investigate the current code and behavior, implement the change, and verify it. If an issue contains earlier diagnostics, verify them rather than relying on them. See [CONTRIBUTING.md](CONTRIBUTING.md) for the full agent skills table, contribution workflow, and development setup.
+OpenShell is built agent-first: it is developed with the same agent-driven workflows it enables. See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup and the contribution workflow, and [AGENTS.md](AGENTS.md) for repository coding conventions.
 
 ## Telemetry
 
@@ -410,4 +358,4 @@ This software automatically retrieves, accesses or interacts with external mater
 
 ## License
 
-This project is licensed under the [Apache License 2.0](https://github.com/NVIDIA/OpenShell/blob/main/LICENSE).
+This project is licensed under the [Apache License 2.0](https://github.com/ai-openshell/openshell/blob/main/LICENSE).

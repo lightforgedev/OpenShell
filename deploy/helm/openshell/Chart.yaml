@@ -2,12 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
 apiVersion: v2
-# Chart name determines the OCI image name: ghcr.io/nvidia/openshell/helm-chart:<version>
-name: helm-chart
+# Chart name determines the OCI artifact name: quay.io/ai-openshell/charts/openshell:<version>
+name: openshell
 description: runtime environment for autonomous agents
 type: application
 # version and appVersion are patched to the release semver by CI before helm package.
 # appVersion doubles as the default image tag (image.tag defaults to appVersion when
-# empty), so a released chart automatically pulls matching gateway, sandbox, and supervisor images.
+# empty), so a released chart pulls matching gateway, sandbox, supervisor, and proxy images.
 version: 0.0.0
 appVersion: "0.0.0"

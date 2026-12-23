@@ -13,32 +13,261 @@ permissions:
   packages: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
-  pr_metadata:
-    name: Resolve PR metadata
+  service-router-changes:
+    name: Detect service router changes
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      changed: ${{ steps.changes.outputs.changed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: changes
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != pull_request ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          test -n "$BASE_SHA"
+          changed=$(git diff --name-only "$BASE_SHA...HEAD" -- \
+            crates/openshell-service-router-envoy/ crates/openshell-sdk/ \
+            crates/openshell-core/ crates/openshell-crypto/ crates/openshell-extension-core/ \
+            crates/openshell-policy-schema/ crates/openshell-spiffe/ \
+            proto/ Cargo.toml Cargo.lock deny.toml .cargo/ .config/nextest.toml \
+            flake.nix flake.lock nix/ mise.toml mise.lock rust-toolchain.toml \
+            'deploy/docker/Dockerfile.service-router-envoy*' tasks/scripts/ \
+            .github/actions/ .github/workflows/branch-checks.yml \
+            .github/workflows/rust-cache.yml .github/workflows/build-binaries-linux.yml \
+            .github/workflows/build-images.yml)
+          if [ -n "$changed" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  service-router-envoy:
+    name: Envoy service router image (${{ matrix.arch }})
+    needs: service-router-changes
+    if: needs.service-router-changes.outputs.changed == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-nix
+        with:
+          prepare-shell: "true"
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: service-router-envoy-v1
+          workspaces: crates/openshell-service-router-envoy -> target
+      - name: Check router
+        shell: nix develop -c bash -euo pipefail {0}
+        run: |
+          cargo fmt --manifest-path crates/openshell-service-router-envoy/Cargo.toml --all -- --check
+          cargo clippy --locked --manifest-path crates/openshell-service-router-envoy/Cargo.toml --all-targets -- -D warnings
+          cargo test --locked --manifest-path crates/openshell-service-router-envoy/Cargo.toml --lib
+          cargo deny --manifest-path crates/openshell-service-router-envoy/Cargo.toml --config deny.toml check licenses bans sources
+      - uses: ./.github/actions/build-service-router-envoy
+        with:
+          arch: ${{ matrix.arch }}
+          upload-artifact: "false"
+      - name: Build image
+        shell: nix develop -c bash -euo pipefail {0}
+        env:
+          CONTAINER_ENGINE: docker
+          DOCKER_BUILDER: default
+          DOCKER_PLATFORM: linux/${{ matrix.arch }}
+          IMAGE_TAG: ci
+        run: mise run build:docker:service-router-envoy
+      - name: Test real Envoy image
+        shell: nix develop -c bash -euo pipefail {0}
+        env:
+          OPENSHELL_SERVICE_ROUTER_ENVOY_TEST_IMAGE: openshell/service-router-envoy:ci
+        run: cargo test --locked --manifest-path crates/openshell-service-router-envoy/Cargo.toml --test envoy -- --ignored --nocapture
+
+  reviewer-roster:
+    name: Reviewer Roster
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate reviewer collaborator membership
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: python3 tasks/scripts/check_reviewer_collaborators.py --repo "$GH_REPO"
+
+  compatibility-review:
+    name: Compatibility Review (advisory)
+    # Temporarily disabled until the review is fixed.
+    if: ${{ success() && false }}
     permissions:
       contents: read
       pull-requests: read
+    uses: ./.github/workflows/codex-compatibility.yml
+    with:
+      candidate_ref: ${{ github.sha }}
+      source_sha: ${{ github.sha }}
+      base_ref: >-
+        ${{ github.event.merge_group.base_sha
+            || github.event.pull_request.base.sha
+            || format('refs/remotes/origin/{0}', github.event.repository.default_branch) }}
+      pr_number: ${{ github.event.pull_request.number || 0 }}
+    secrets:
+      CODEX_SECURITY_API_KEY: ${{ secrets.CODEX_SECURITY_API_KEY }}
+
+  compatibility-comment:
+    name: Comment on detected breaking changes
+    needs: compatibility-review
+    # Temporarily disabled with the compatibility review.
+    if: >-
+      ${{ !cancelled() && github.event_name == 'pull_request'
+          && needs.compatibility-review.outputs.has_findings == 'true'
+          && needs.compatibility-review.outputs.report_artifact != '' && false }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions:
+      actions: read
+      pull-requests: write
+    steps:
+      - name: Download compatibility report
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          artifact-ids: ${{ needs.compatibility-review.outputs.report_artifact }}
+          path: compatibility-report
+
+      - name: Post new or materially updated findings
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+        with:
+          script: |
+            const fs = require('node:fs');
+            const report = JSON.parse(fs.readFileSync('compatibility-report/report.json', 'utf8'));
+            if (!report.review?.findings?.some(finding => !finding.previous_report_url)) return;
+            const number = Number(process.env.PR_NUMBER);
+            const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: number });
+            if (pr.state !== 'open' || pr.head.sha !== process.env.SOURCE_SHA) {
+              core.notice('Skipping a comment for a closed PR or an outdated head.');
+              return;
+            }
+            const markdown = fs.readFileSync('compatibility-report/comment.md', 'utf8');
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}/attempts/${process.env.GITHUB_RUN_ATTEMPT}`;
+            await github.rest.issues.createComment({
+              ...context.repo,
+              issue_number: number,
+              body: `${markdown}\n[Branch check run](${runUrl})`,
+            });
+
+  protobuf-compatibility:
+    name: Protobuf Compatibility
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: ./.github/actions/check-protobuf-compatibility
+        with:
+          ref: >-
+            ${{ github.event_name == 'workflow_dispatch'
+                && format('refs/remotes/origin/{0}', github.event.repository.default_branch)
+                || github.event.merge_group.base_sha
+                || github.event.pull_request.base.sha }}
+
+  monitoring-changes:
+    name: Detect monitoring mixin changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
-      should_run: ${{ steps.gate.outputs.should_run }}
+      changed: ${{ steps.changes.outputs.changed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check mixin paths
+        id: changes
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = workflow_dispatch ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "$BASE_SHA" ]; then
+            echo "::error::Missing base SHA for monitoring mixin change detection." >&2
+            exit 1
+          fi
+          changed=$(git diff --name-only "${BASE_SHA}...HEAD" -- deploy/openshell-mixin/)
+          if [ -n "$changed" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  monitoring:
+    name: Monitoring Mixin
+    needs: monitoring-changes
+    if: needs.monitoring-changes.outputs.changed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    container:
+      image: ghcr.io/ai-openshell/openshell/ci:82e753ba3ffdfb40c118e7cb416ced7f350381d5@sha256:d816f3b4b2de675928e2ecfd26ec6b937be35fe9986542c87d440bc3de5a29de
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - id: gate
-        uses: ./.github/actions/pr-gate
+      - name: Install monitoring prerequisites
+        run: mise install --locked go@1.26.7 python uv
+
+      - name: Check monitoring mixin
+        env:
+          # Activate Go while mise 2026.9.9 installs the go: task tools.
+          MISE_GO_VERSION: "1.26.7"
+        run: mise run monitoring:check
 
   mise-lockfile:
     name: mise Lockfile
-    needs: pr_metadata
-    if: needs.pr_metadata.outputs.should_run == 'true'
-    runs-on: linux-amd64-cpu8
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     container:
-      image: ghcr.io/nvidia/openshell/ci:37072ee81cd7b294c714bfa5ecc829b6927b3d70
+      image: ghcr.io/ai-openshell/openshell/ci:82e753ba3ffdfb40c118e7cb416ced7f350381d5@sha256:d816f3b4b2de675928e2ecfd26ec6b937be35fe9986542c87d440bc3de5a29de
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
@@ -58,29 +287,35 @@ jobs:
 
   license-headers:
     name: License Headers
-    needs: pr_metadata
-    if: needs.pr_metadata.outputs.should_run == 'true'
-    runs-on: linux-amd64-cpu8
-    timeout-minutes: 30
-    container:
-      image: ghcr.io/nvidia/openshell/ci:37072ee81cd7b294c714bfa5ecc829b6927b3d70
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
-      - name: Install tools
-        run: mise install --locked
-
+      # Keep include and exclude in step with scripts/update_license_headers.py.
       - name: Check license headers
-        run: mise run license:check
+        uses: ai-openshell/workflows/spdx-check@8f4d5a0f393e5c30ad4d09810357a062031c4fc4
+        with:
+          include: >-
+            *.rs *.proto *.py *.sh *.toml *.yaml *.yml *.rego
+            *.ts *.tsx *.mts *.cts *.mjs *.css *.in *.service *.tpl
+            Dockerfile* */Dockerfile* scripts/bin/openshell
+            scripts/keycloak-realm.json
+            sdk/conformance/oauth-client-credentials.json
+            sdk/conformance/oidc-token-bundle.json
+          exclude: >-
+            target/* plans/* architecture/plans/*
+            .cache/* .venv/*
+            .github/* .agents/* .claude/* :(glob)**/node_modules/**
+            .gitlab-ci.yml */.gitlab-ci.yml
+          base: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
 
   cargo-deny:
     name: Cargo Deny
-    needs: pr_metadata
-    if: needs.pr_metadata.outputs.should_run == 'true'
-    runs-on: linux-amd64-cpu8
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     defaults:
       run:
@@ -88,157 +323,118 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
+      - uses: ./.github/actions/setup-nix
         with:
-          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          prepare-shell: "true"
+          shell-installable: .#devShells.x86_64-linux.default
 
-      - uses: cachix/cachix-action@5f2d7c5294214f71b873db4b969586b980625e71 # v17
-        with:
-          name: openshell
-          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+      - name: Install pinned cargo-deny
+        run: mise install --locked github:EmbarkStudios/cargo-deny
+
+      # Enter mise inside the Nix shell so Nix's cargo-deny cannot shadow the pin.
+      # mise sets RUSTC_WRAPPER=sccache, but this metadata-only job does not
+      # install sccache. Clear wrappers after mise applies its environment.
+      - name: Verify crypto dependency guardrail
+        run: mise exec github:EmbarkStudios/cargo-deny -- env RUSTC_WRAPPER= RUSTC_WORKSPACE_WRAPPER= uv run --no-project python tasks/scripts/test-crypto-dependency-policy.py
 
       - name: Check dependencies
-        run: cargo deny check licenses bans sources
+        run: mise exec github:EmbarkStudios/cargo-deny -- env RUSTC_WRAPPER= RUSTC_WORKSPACE_WRAPPER= cargo deny check licenses bans sources
 
   rust-format:
     name: Rust format
-    needs: pr_metadata
-    if: needs.pr_metadata.outputs.should_run == 'true'
-    runs-on: linux-amd64-cpu8
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: ./.github/actions/setup-nix
         with:
+          prepare-shell: "true"
           cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
 
       - name: Format
         shell: nix develop -c bash -euo pipefail {0}
         run: |
           cargo fmt --all -- --check
-          cargo fmt --manifest-path e2e/rust/Cargo.toml --all -- --check
+          cargo fmt --manifest-path crates/openshell-service-router-envoy/Cargo.toml --all -- --check
           cargo fmt --manifest-path examples/governance-interceptor/Cargo.toml --all -- --check
           cargo fmt --manifest-path examples/supervisor-middleware-content-guard/Cargo.toml --all -- --check
+          cargo fmt --manifest-path examples/isolation-backend-v8/Cargo.toml --all -- --check
+          cargo fmt --manifest-path tests/testkit/Cargo.toml --all -- --check
+          cargo fmt --manifest-path tests/tmachine/Cargo.toml --all -- --check
+          cargo fmt --manifest-path tests/runner/Cargo.toml --all -- --check
+          cargo fmt --manifest-path tests/suites/conformance/Cargo.toml --all -- --check
+          cargo fmt --manifest-path tests/suites/continuity/Cargo.toml --all -- --check
+          cargo fmt --manifest-path tests/suites/destructive/Cargo.toml --all -- --check
+          cargo fmt --manifest-path tests/suites/drivers/kubernetes/Cargo.toml --all -- --check
+          cargo fmt --manifest-path tests/suites/features/Cargo.toml --all -- --check
+          cargo fmt --manifest-path tests/support/Cargo.toml --all -- --check
 
   cargo-lockfiles:
     name: Cargo lockfiles
-    needs: pr_metadata
-    if: needs.pr_metadata.outputs.should_run == 'true'
-    runs-on: linux-amd64-cpu8
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: ./.github/actions/setup-nix
         with:
+          prepare-shell: "true"
           cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
 
       - name: Verify Cargo lockfiles
         shell: nix develop -c bash -euo pipefail {0}
-        run: tasks/scripts/check-cargo-lockfiles.sh
-
-  rust-lint:
-    name: Rust lint (${{ matrix.system }})
-    needs: pr_metadata
-    if: needs.pr_metadata.outputs.should_run == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: linux-amd64-cpu8
-            system: x86_64-linux
-          - runner: linux-arm64-cpu8
-            system: aarch64-linux
-          - runner: macos-15-xlarge
-            system: aarch64-darwin
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: ./.github/actions/setup-nix
-        with:
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-
-      - uses: ./.github/actions/setup-rust
-        with:
-          cache-key: rust-checks-v2
-          save-cache: "false"
-
-      - name: Lint
-        shell: nix develop -c bash -euo pipefail {0}
         run: |
-          cargo clippy --locked --workspace --all-targets -- -D warnings
-          cargo clippy --locked --manifest-path e2e/rust/Cargo.toml --all-targets -- -D warnings
-          cargo clippy --locked --manifest-path examples/governance-interceptor/Cargo.toml --all-targets -- -D warnings
-          cargo clippy --locked --manifest-path examples/supervisor-middleware-content-guard/Cargo.toml --all-targets -- -D warnings
+          tasks/scripts/check-cargo-lockfiles.sh
+          uv run tasks/scripts/check_cargo_lockfile_alignment.py
 
-  rust-test:
-    name: Rust test (${{ matrix.system }})
-    needs: pr_metadata
-    if: needs.pr_metadata.outputs.should_run == 'true'
+  rust-checks:
+    name: Rust ${{ matrix.suite.label }} (${{ matrix.platform.system }})
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: linux-amd64-cpu8
+        suite:
+          - label: build modes
+            checks: [build_modes, platform_build]
+          - label: lint
+            checks: [lint]
+          - label: test
+            checks: [test]
+        platform:
+          - runner: openshell-hosted-amd64-16
             system: x86_64-linux
-          - runner: linux-arm64-cpu8
+          - runner: openshell-hosted-arm64-16
             system: aarch64-linux
-          - runner: macos-15-xlarge
-            system: aarch64-darwin
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+        # Add the consolidated macOS row only on manual dispatch, so merge groups
+        # never wait for scarce macOS runners.
+        include: >-
+          ${{ fromJSON(github.event_name == 'workflow_dispatch'
+            && '[{
+              "platform": {"runner":"macos-15-xlarge","system":"aarch64-darwin"},
+              "suite": {"label":"checks","checks":["platform_build","lint","test"]},
+              "timeout_minutes": 90,
+              "test_threads": "10"
+            }]'
+            || '[]') }}
+    runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: ${{ matrix.timeout_minutes || 45 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/setup-nix
         with:
+          prepare-shell: "true"
           cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
 
       - uses: ./.github/actions/setup-rust
         with:
           cache-key: rust-checks-v2
-          save-cache: "true"
-
-      - name: Test
-        shell: nix develop -c bash -euo pipefail {0}
-        env:
-          OPENSHELL_TELEMETRY_ENABLED: "false"
-        run: |
-          cargo nextest run --locked --profile ci --workspace --features openshell-server/test-support
-          cargo nextest run --locked --config-file .config/nextest.toml --profile ci --manifest-path examples/supervisor-middleware-content-guard/Cargo.toml
-
-  rust-build-modes:
-    name: Rust build modes (${{ matrix.system }})
-    needs: pr_metadata
-    if: needs.pr_metadata.outputs.should_run == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: linux-amd64-cpu8
-            system: x86_64-linux
-          - runner: linux-arm64-cpu8
-            system: aarch64-linux
-          - runner: macos-15-xlarge
-            system: aarch64-darwin
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: ./.github/actions/setup-nix
-        with:
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-
-      - uses: ./.github/actions/setup-rust
-        with:
-          cache-key: rust-checks-v2
-          save-cache: "false"
 
       - name: Verify build modes
+        if: contains(matrix.suite.checks, 'build_modes')
         shell: nix develop -c bash -euo pipefail {0}
         run: |
           cargo build --locked -p openshell-gateway --bin openshell-gateway
@@ -247,9 +443,16 @@ jobs:
           tasks/scripts/verify-telemetry-compiled-out.sh absent target/debug/openshell-gateway
           cargo build --locked -p openshell-supervisor --bin openshell-supervisor --no-default-features --features defaults-without-telemetry
           tasks/scripts/verify-telemetry-compiled-out.sh absent target/debug/openshell-supervisor
-          cargo check --locked -p openshell-supervisor --all-targets --no-default-features --features system-ca-roots
+
+      # The telemetry checks above test Cargo features, which both Linux rows
+      # cover. The steps below depend on the platform, so macOS runs them too.
+      - name: Verify system CA roots build
+        if: contains(matrix.suite.checks, 'platform_build')
+        shell: nix develop -c bash -euo pipefail {0}
+        run: cargo check --locked -p openshell-supervisor --all-targets --no-default-features --features system-ca-roots
 
       - name: Verify system CA roots dependency boundary
+        if: contains(matrix.suite.checks, 'platform_build')
         shell: nix develop -c bash -euo pipefail {0}
         run: |
           cargo tree --locked -p openshell-supervisor --prefix none --no-default-features --features system-ca-roots > /tmp/openshell-supervisor-dependencies.txt
@@ -260,6 +463,7 @@ jobs:
           fi
 
       - name: Verify standalone prover dependency boundary
+        if: contains(matrix.suite.checks, 'platform_build')
         shell: nix develop -c bash -euo pipefail {0}
         run: |
           cargo tree --locked -p openshell-prover-cli --edges normal --prefix none > /tmp/openshell-prover-dependencies.txt
@@ -269,23 +473,147 @@ jobs:
             exit 1
           fi
 
+      - name: Lint
+        if: contains(matrix.suite.checks, 'lint')
+        shell: nix develop -c bash -euo pipefail {0}
+        env:
+          # Share the root target directory across sub-workspaces without changing the setup-rust cache key.
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: |
+          cargo clippy --locked --workspace --all-targets --features experimental -- -D warnings
+          cargo clippy --locked --manifest-path examples/governance-interceptor/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path examples/supervisor-middleware-content-guard/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path examples/isolation-backend-v8/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path tests/testkit/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path tests/tmachine/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path tests/runner/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path tests/suites/conformance/Cargo.toml --workspace --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path tests/suites/continuity/Cargo.toml --workspace --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path tests/suites/destructive/Cargo.toml --workspace --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path tests/suites/drivers/kubernetes/Cargo.toml --workspace --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path tests/suites/features/Cargo.toml --workspace --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path tests/support/Cargo.toml --all-targets -- -D warnings
+
+      - name: Verify crypto backend independence
+        if: contains(matrix.suite.checks, 'test')
+        shell: nix develop -c bash -euo pipefail {0}
+        run: |
+          cargo tree --locked -p openshell-crypto --no-default-features --edges normal,build,dev --target all --prefix none > /tmp/openshell-crypto-dependencies.txt
+          if grep -Eq '^(ring|aws-lc-rs|aws-lc-sys|aws-lc-fips-sys) v' /tmp/openshell-crypto-dependencies.txt; then
+            echo "ERROR: backend-free crypto build includes Ring or AWS-LC" >&2
+            cat /tmp/openshell-crypto-dependencies.txt >&2
+            exit 1
+          fi
+          cargo test --locked -p openshell-crypto --no-default-features --test independent_backend
+
+      - name: Verify OpenSSL backend
+        if: contains(matrix.suite.checks, 'test')
+        shell: nix develop .#crypto -c bash -euo pipefail {0}
+        env:
+          OPENSSL_NO_VENDOR: "1"
+          OPENSSL_STATIC: "0"
+        run: |
+          cargo tree --locked -p openshell-crypto --no-default-features --features openssl --edges normal,build,dev --target all --prefix none > /tmp/openshell-openssl-dependencies.txt
+          if grep -Eq '^(ring|aws-lc-rs|aws-lc-sys|aws-lc-fips-sys|openssl-src) v' /tmp/openshell-openssl-dependencies.txt; then
+            echo "ERROR: OpenSSL-only crypto build includes another backend or vendored OpenSSL" >&2
+            cat /tmp/openshell-openssl-dependencies.txt >&2
+            exit 1
+          fi
+          cargo clippy --locked -p openshell-crypto --no-default-features --features openssl --all-targets -- -D warnings
+          cargo test --locked -p openshell-crypto --no-default-features --features openssl
+          for feature in tls-tonic tls-kube tls-sqlx; do
+            cargo check --locked -p openshell-crypto --no-default-features --features "openssl,$feature"
+          done
+          cargo clippy --locked -p openshell-crypto --features openssl --all-targets -- -D warnings
+          cargo test --locked -p openshell-crypto --features openssl
+
+      - name: Verify dynamic OpenSSL linkage on Linux
+        if: contains(matrix.suite.checks, 'test') && runner.os == 'Linux'
+        shell: nix develop .#crypto -c bash -euo pipefail {0}
+        env:
+          OPENSSL_NO_VENDOR: "1"
+          OPENSSL_STATIC: "0"
+        run: |
+          cargo test --locked -p openshell-crypto --no-default-features --features openssl --test openssl_tls --no-run --message-format=json > "$RUNNER_TEMP/openssl-artifacts.jsonl"
+          executable=$(uv run --no-project python -c 'import json, sys; artifacts = [json.loads(line) for line in sys.stdin]; paths = [a["executable"] for a in artifacts if a.get("reason") == "compiler-artifact" and a.get("target", {}).get("name") == "openssl_tls" and a.get("executable")]; assert len(paths) == 1, paths; print(paths[0])' < "$RUNNER_TEMP/openssl-artifacts.jsonl")
+          ldd "$executable" > "$RUNNER_TEMP/openssl-linkage.txt"
+          cat "$RUNNER_TEMP/openssl-linkage.txt"
+          for library in libssl libcrypto; do
+            if ! grep -Eq "^[[:space:]]*$library\\.so[^[:space:]]* => /" "$RUNNER_TEMP/openssl-linkage.txt"; then
+              echo "ERROR: $library did not resolve to a dynamic library" >&2
+              exit 1
+            fi
+          done
+
+      - name: Test
+        if: contains(matrix.suite.checks, 'test')
+        shell: nix develop -c bash -euo pipefail {0}
+        env:
+          # Share the root target directory across sub-workspaces without changing the setup-rust cache key.
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+          OPENSHELL_TELEMETRY_ENABLED: "false"
+          # Most tests wait on I/O and timers, so the 5-vCPU macOS runner
+          # finishes sooner with more threads than CPUs.
+          NEXTEST_TEST_THREADS: ${{ matrix.test_threads || 'num-cpus' }}
+        run: |
+          cargo nextest run --locked --profile ci --workspace --features openshell-server/test-support,experimental
+          cargo nextest run --locked --config-file .config/nextest.toml --profile ci --manifest-path examples/supervisor-middleware-content-guard/Cargo.toml
+          cargo nextest run --locked --config-file .config/nextest.toml --profile ci --manifest-path tests/testkit/Cargo.toml
+          cargo nextest run --locked --config-file .config/nextest.toml --profile ci --manifest-path tests/tmachine/Cargo.toml
+          cargo nextest run --locked --config-file .config/nextest.toml --profile ci --manifest-path tests/runner/Cargo.toml
+          cargo nextest run --locked --config-file .config/nextest.toml --profile ci --manifest-path tests/support/Cargo.toml
+          tasks/scripts/check-conformance-program.sh
+
+      - name: Check tmachine layers and flake module
+        if: contains(matrix.suite.checks, 'test')
+        env:
+          SYSTEM: ${{ matrix.platform.system }}
+        run: |
+          checks=(".#checks.${SYSTEM}.tmachine-layers" ".#checks.${SYSTEM}.tmachine-flake-module")
+          nix build --no-link "${checks[@]}" || nix build --no-link "${checks[@]}"
+
+  rust-postgres-test:
+    name: Rust PostgreSQL tests
+    # Bare runner: the test script starts a disposable PostgreSQL container
+    # with the host's Docker.
+    runs-on: openshell-hosted-amd64-16
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-nix
+        with:
+          prepare-shell: "true"
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: rust-checks-v2
+
+      - name: Test
+        shell: nix develop -c bash -euo pipefail {0}
+        env:
+          CONTAINER_ENGINE: docker
+          OPENSHELL_TELEMETRY_ENABLED: "false"
+        run: tasks/scripts/run-postgres-tests.sh --locked --profile ci
+
   rust-feature-alias:
     name: Rust feature alias
-    needs: pr_metadata
-    if: needs.pr_metadata.outputs.should_run == 'true'
-    runs-on: linux-amd64-cpu8
+    runs-on: openshell-hosted-amd64-16
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: ./.github/actions/setup-nix
         with:
+          prepare-shell: "true"
           cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
 
       - uses: ./.github/actions/setup-rust
         with:
           cache-key: rust-checks-v2
-          save-cache: "false"
 
       - name: Verify defaults-without-telemetry feature alias
         shell: nix develop -c bash -euo pipefail {0}
@@ -295,67 +623,41 @@ jobs:
 
   rust-gateway-core-features:
     name: Rust gateway core features
-    needs: pr_metadata
-    if: needs.pr_metadata.outputs.should_run == 'true'
-    runs-on: linux-amd64-cpu8
+    runs-on: openshell-hosted-amd64-16
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: ./.github/actions/setup-nix
         with:
+          prepare-shell: "true"
           cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
 
       - uses: ./.github/actions/setup-rust
         with:
           cache-key: rust-checks-v2
-          save-cache: "false"
 
       - name: Verify core gateway compute-driver feature sets
         shell: nix develop -c bash -euo pipefail {0}
         run: |
           cargo nextest run --locked --profile ci -p openshell-gateway --all-targets --no-default-features
-          cargo nextest run --locked --profile ci -p openshell-gateway --all-targets --no-default-features --features compute-driver-docker
+          cargo nextest run --locked --profile ci -p openshell-gateway --all-targets --no-default-features --features driver-launcher
           cargo nextest run --locked --profile ci -p openshell-gateway --all-targets --no-default-features --features compute-driver-kubernetes
-          cargo nextest run --locked --profile ci -p openshell-gateway --all-targets --no-default-features --features compute-driver-podman
 
-  rust-gateway-extended-features:
-    name: Rust gateway extended features
-    needs: pr_metadata
-    if: needs.pr_metadata.outputs.should_run == 'true'
-    runs-on: linux-amd64-cpu8
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: ./.github/actions/setup-nix
-        with:
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-
-      - uses: ./.github/actions/setup-rust
-        with:
-          cache-key: rust-checks-v2
-          save-cache: "false"
-
-      - name: Verify extended gateway compute-driver feature sets
+      - name: Verify driver-free gateway boundary
         shell: nix develop -c bash -euo pipefail {0}
-        run: |
-          cargo nextest run --locked --profile ci -p openshell-gateway --all-targets --no-default-features --features compute-driver-vm
-          cargo nextest run --locked --profile ci -p openshell-gateway --all-targets --no-default-features --features compute-driver-mxc
-          cargo nextest run --locked --profile ci -p openshell-gateway --all-targets --no-default-features --features compute-driver-docker,compute-driver-vm
+        run: tasks/scripts/verify-no-compute-drivers.sh
 
   python:
     name: Python (${{ matrix.runner }})
-    needs: pr_metadata
-    if: needs.pr_metadata.outputs.should_run == 'true'
     strategy:
       fail-fast: false
       matrix:
-        runner: [linux-amd64-cpu8, linux-arm64-cpu8]
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     container:
-      image: ghcr.io/nvidia/openshell/ci:37072ee81cd7b294c714bfa5ecc829b6927b3d70
+      image: ghcr.io/ai-openshell/openshell/ci:82e753ba3ffdfb40c118e7cb416ced7f350381d5@sha256:d816f3b4b2de675928e2ecfd26ec6b937be35fe9986542c87d440bc3de5a29de
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
@@ -377,41 +679,24 @@ jobs:
       - name: Typecheck
         run: mise run python:typecheck
 
-      - name: Test
-        run: mise run test:python
+      - name: Test Python scripts
+        run: mise run test:python-scripts
 
-      - name: Test local gateway configuration helpers
-        run: |
-          bash tasks/scripts/test-gateway-pull-policy.sh
-          bash tasks/scripts/test-gateway-config.sh
-  go:
-    name: Go SDK
-    needs: pr_metadata
-    if: needs.pr_metadata.outputs.should_run == 'true'
-    runs-on: linux-amd64-cpu8
-    timeout-minutes: 30
-    container:
-      image: ghcr.io/nvidia/openshell/ci:37072ee81cd7b294c714bfa5ecc829b6927b3d70
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Test release qualification summary
+        run: mise run test:qualification-summary
 
-      - name: Install tools
-        run: mise install --locked
+      - name: Test review readiness and stale closure provenance
+        run: "mise run test:review-readiness ::: test:stale-closure"
 
-      - name: Lint, build, test, proto-check
-        run: mise run go:ci
+      - name: Test labeling agent
+        run: mise run test:labeling-agent
 
   markdown:
     name: Markdown
-    needs: pr_metadata
-    if: needs.pr_metadata.outputs.should_run == 'true'
-    runs-on: linux-amd64-cpu8
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     container:
-      image: ghcr.io/nvidia/openshell/ci:37072ee81cd7b294c714bfa5ecc829b6927b3d70
+      image: ghcr.io/ai-openshell/openshell/ci:82e753ba3ffdfb40c118e7cb416ced7f350381d5@sha256:d816f3b4b2de675928e2ecfd26ec6b937be35fe9986542c87d440bc3de5a29de
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
@@ -424,32 +709,16 @@ jobs:
       - name: Lint
         run: mise run markdown:lint
 
-  sdk-typescript:
-    name: TypeScript SDK
-    needs: pr_metadata
-    if: needs.pr_metadata.outputs.should_run == 'true'
-    runs-on: linux-amd64-cpu8
-    timeout-minutes: 30
-    container:
-      image: ghcr.io/nvidia/openshell/ci:37072ee81cd7b294c714bfa5ecc829b6927b3d70
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
+  install-script:
+    name: install.sh
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install tools
-        run: mise install --locked
+      # The RPM lookup test uses gawk when present; gawk warns on bad escapes.
+      - name: Install gawk
+        run: sudo apt-get install -y --no-install-recommends gawk
 
-      - name: Check TypeScript SDK
-        run: mise run sdk:ts:ci
-
-      # Exercise the full release publish path (version stamp, dist-tag,
-      # prepublishOnly, tarball) without uploading. Uses the off-tag dev
-      # version, which validates the prerelease dist-tag branch too.
-      - name: Verify publishable artifact (dry-run)
-        env:
-          OPENSHELL_NPM_PUBLISH_ARGS: --dry-run
-        run: |
-          OPENSHELL_NPM_VERSION="$(uv run python tasks/scripts/release.py get-version --npm)" \
-            mise run sdk:ts:publish
+      - name: Test install.sh
+        run: tasks/scripts/test-install-sh.sh

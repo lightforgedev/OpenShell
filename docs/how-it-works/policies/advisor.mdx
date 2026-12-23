@@ -121,6 +121,10 @@ agent's reason, and the results of the risk checks:
 openshell rule get <sandbox-name> --status pending
 ```
 
+The `Endpoints` line lists each endpoint's ports. For inspected protocols, it
+also shows the enforcement mode. The default, `audit`, logs violations and
+allows the request. `enforce` blocks requests that violate the endpoint's rules.
+A transport-level endpoint (`L4` or `tcp`) sets no HTTP method or path filter of its own.
 Approve a proposal when its rule grants only the access you intend. Use the ID
 from the proposal's `Chunk` line:
 
@@ -137,9 +141,16 @@ openshell rule reject <sandbox-name> \
   --reason "Scope this to docs/ paths only."
 ```
 
-If the sandbox's policy or providers change after a proposal is submitted,
-OpenShell rechecks the proposal and asks you to review it again before you can
-approve it. While a global policy is active, OpenShell cannot approve proposals,
+When you approve, remove, or undo a rule, OpenShell rechecks the other pending
+proposals against the updated policy before it responds, so `rule get` shows
+the risk check results your next approval uses and you can approve proposals one
+after another. Other policy updates recheck pending proposals in the
+background. Each change rechecks up to 32 of the newest pending proposals.
+
+If a proposal's inputs changed after you listed it, for example because the
+sandbox's providers changed, `rule approve` rechecks it and stops. Review the
+updated proposal with `openshell rule get <sandbox-name> --status pending`,
+then approve it again. While a global policy is active, OpenShell cannot approve proposals,
 including automatically. You can also review proposals in the terminal UI with
 `openshell term`, but it rejects proposals without a reason.
 
@@ -203,6 +214,9 @@ A proposal with any prover finding or flagged destination needs your review,
 even in automatic mode. When you reject a proposal, the agent receives the
 findings with your reason, so it can narrow its next attempt.
 
+If either policy cannot be analyzed, the proposal shows `validation unavailable`
+and cannot be approved until validation succeeds.
+
 ## What Agents Can Propose
 
 An agent proposes endpoints and binaries. An endpoint can include an access
@@ -212,7 +226,7 @@ the task needs:
 
 ```json
 {
-  "intent_summary": "Allow gh to update documentation in NVIDIA/OpenShell.",
+  "intent_summary": "Allow gh to update documentation in ai-openshell/openshell.",
   "operations": [
     {
       "addRule": {
@@ -229,7 +243,7 @@ the task needs:
                 {
                   "allow": {
                     "method": "PUT",
-                    "path": "/repos/NVIDIA/OpenShell/contents/docs/**"
+                    "path": "/repos/ai-openshell/openshell/contents/docs/**"
                   }
                 }
               ]
@@ -246,6 +260,9 @@ the task needs:
   ]
 }
 ```
+
+`openshell rule get` displays `intent_summary` on the `Rationale` line, with
+embedded newlines shown as `\n` and tabs as `\t`.
 
 Agents cannot propose `protocol: tcp` or `tls: skip`, because OpenShell cannot
 inspect that traffic. The API also has no fields for GraphQL operation rules,
@@ -300,8 +317,10 @@ openshell logs <sandbox-name> --since 10m
 Look for the denied request (`HTTP:<method> ... DENIED`) or blocked connection
 (`NET:OPEN ... DENIED`), then `CONFIG:PROPOSED`, `CONFIG:APPROVED` or
 `CONFIG:REJECTED`, `CONFIG:LOADED`, and the retried request. `CONFIG:PROPOSED`
-appears only for proposals from the agent, and `CONFIG:REJECTED` appears only
-if the agent was waiting for the decision. An automatic approval's
+appears only for proposals from the agent. The sandbox log shows
+`CONFIG:REJECTED` only if the agent was waiting for the decision. The gateway log
+(`--source gateway`) always records it, with `chunk_id`, `rejection_reason`, and
+`actor`. An automatic approval's
 `CONFIG:APPROVED` entry includes `auto:true`, the proposal's `source`
 (`agent_authored`, or `mechanistic` for OpenShell's own drafts), and
 `resolved_from`, which shows where the approval mode setting came from.

@@ -3,15 +3,17 @@
 
 //! Shared gRPC tracing adapters.
 
-use futures::Stream;
+use std::future::Future;
+use std::pin::Pin;
+
+use futures::{FutureExt as _, Stream};
 use http::Request;
-use opentelemetry::propagation::TextMapPropagator as _;
-use opentelemetry::trace::TraceContextExt as _;
-use opentelemetry_sdk::propagation::TraceContextPropagator;
 use tower_http::classify::GrpcFailureClass;
 use tower_http::trace::{GrpcMakeClassifier, MakeSpan, OnEos, OnFailure, OnResponse, TraceLayer};
-use tracing::Span;
-use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+use tracing::{Instrument as _, Span};
+
+/// A boxed gRPC response stream.
+pub type BoxGrpcStream<T> = Pin<Box<dyn Stream<Item = Result<T, tonic::Status>> + Send + 'static>>;
 
 /// Keeps a gRPC server span alive for a response stream and records its outcome.
 pub struct TracedGrpcStream<S> {
@@ -38,13 +40,12 @@ where
     type Item = Result<T, tonic::Status>;
 
     fn poll_next(
-        self: std::pin::Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
         let this = self.get_mut();
-        let span = this.span.clone();
-        let _entered = span.enter();
-        let result = std::pin::Pin::new(&mut this.inner).poll_next(cx);
+        let _entered = this.span.enter();
+        let result = Pin::new(&mut this.inner).poll_next(cx);
         if !this.finished {
             match &result {
                 std::task::Poll::Ready(Some(Err(status))) => {
@@ -62,7 +63,103 @@ where
     }
 }
 
-pub const COMPUTE_DRIVER_RPC_SERVICE: &str = "openshell.compute.v1.ComputeDriver";
+/// Opens a client span for one outbound gRPC call named `operation`.
+///
+/// The span declares the status fields [`record_grpc_status`] fills in.
+#[must_use]
+pub fn client_rpc_span(operation: &'static str) -> Span {
+    tracing::info_span!(
+        "grpc_client_rpc",
+        otel.name = operation,
+        otel.kind = "client",
+        otel.status_code = tracing::field::Empty,
+        rpc.system.name = "grpc",
+        rpc.method = operation,
+        rpc.response.status_code = tracing::field::Empty,
+        error.type = tracing::field::Empty,
+    )
+}
+
+/// Runs a unary call inside `span` and records its gRPC status.
+///
+/// The span's trace context is written into the request metadata, so the
+/// callee's server span is a child of `span`. Use a span from
+/// [`client_rpc_span`], or one with the same declared fields.
+pub async fn trace_client_unary<Req, Res, Fut>(
+    span: Span,
+    mut request: tonic::Request<Req>,
+    call: impl FnOnce(tonic::Request<Req>) -> Fut,
+) -> Result<tonic::Response<Res>, tonic::Status>
+where
+    Fut: Future<Output = Result<tonic::Response<Res>, tonic::Status>>,
+{
+    crate::propagation::inject_span_context(&span, request.metadata_mut());
+    trace_rpc(span, call(request)).await
+}
+
+/// Starts a streaming call inside `span` and keeps the span open until the
+/// response stream ends, fails, or is dropped.
+///
+/// Propagates trace context like [`trace_client_unary`].
+pub async fn trace_client_stream<Req, Res, S, Fut>(
+    span: Span,
+    mut request: tonic::Request<Req>,
+    call: impl FnOnce(tonic::Request<Req>) -> Fut,
+) -> Result<BoxGrpcStream<Res>, tonic::Status>
+where
+    Res: 'static,
+    S: Stream<Item = Result<Res, tonic::Status>> + Unpin + Send + 'static,
+    Fut: Future<Output = Result<tonic::Response<S>, tonic::Status>>,
+{
+    crate::propagation::inject_span_context(&span, request.metadata_mut());
+    trace_rpc_stream(span, async {
+        call(request).await.map(tonic::Response::into_inner)
+    })
+    .await
+}
+
+/// Runs `future` inside `span` and records its gRPC status.
+///
+/// For callers that build the span and the call themselves, such as ones that
+/// add attributes or have no [`tonic::Request`] to carry trace context.
+pub fn trace_rpc<T>(
+    span: Span,
+    future: impl Future<Output = Result<T, tonic::Status>>,
+) -> impl Future<Output = Result<T, tonic::Status>> {
+    let recorded = span.clone();
+    future.instrument(span).inspect(move |result| {
+        record_grpc_status(
+            &recorded,
+            result
+                .as_ref()
+                .map_or_else(tonic::Status::code, |_| tonic::Code::Ok),
+        );
+    })
+}
+
+/// Starts a streaming call inside `span` and keeps the span open until the
+/// response stream ends, fails, or is dropped. A failure to start the stream
+/// is recorded on `span` at once.
+pub fn trace_rpc_stream<S, T>(
+    span: Span,
+    future: impl Future<Output = Result<S, tonic::Status>>,
+) -> impl Future<Output = Result<BoxGrpcStream<T>, tonic::Status>>
+where
+    S: Stream<Item = Result<T, tonic::Status>> + Unpin + Send + 'static,
+    T: 'static,
+{
+    let recorded = span.clone();
+    future.instrument(span).map(move |result| match result {
+        Ok(stream) => {
+            let stream: BoxGrpcStream<T> = Box::pin(TracedGrpcStream::new(stream, recorded));
+            Ok(stream)
+        }
+        Err(status) => {
+            record_grpc_status(&recorded, status.code());
+            Err(status)
+        }
+    })
+}
 
 /// Low-cardinality semantic-convention identity for a compute-driver RPC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,76 +169,55 @@ pub struct ComputeDriverRpc {
     pub operation: &'static str,
 }
 
-impl ComputeDriverRpc {
-    const fn new(method: &'static str, operation: &'static str) -> Self {
-        Self {
-            service: COMPUTE_DRIVER_RPC_SERVICE,
-            method,
-            operation,
+// Keep the exported RPC identities and the span-name lookup in sync.
+macro_rules! compute_driver_rpcs {
+    ($($vis:vis const $name:ident = $service:literal {
+        $($rpc:ident => $method:literal),+ $(,)?
+    })+) => {
+        $($vis const $name: &str = $service;)+
+
+        /// Typed identities for every RPC in the generated compute-driver service.
+        pub mod rpc {
+            use super::ComputeDriverRpc;
+
+            $($(pub const $rpc: ComputeDriverRpc = ComputeDriverRpc {
+                service: super::$name,
+                method: $method,
+                operation: concat!($service, "/", $method),
+            };)+)+
         }
-    }
+
+        /// Maps the generated compute-driver RPC schema to low-cardinality span names.
+        pub fn compute_driver_rpc_operation(path: &str) -> Option<ComputeDriverRpc> {
+            match path.rsplit('/').next()? {
+                $($($method => Some(rpc::$rpc),)+)+
+                _ => None,
+            }
+        }
+    };
 }
 
-/// Typed identities for every RPC in the generated compute-driver service.
-pub mod rpc {
-    use super::ComputeDriverRpc;
-
-    pub const AUTHENTICATE_SANDBOX: ComputeDriverRpc = ComputeDriverRpc::new(
-        "AuthenticateSandbox",
-        "openshell.compute.v1.ComputeDriver/AuthenticateSandbox",
-    );
-    pub const GET_CAPABILITIES: ComputeDriverRpc = ComputeDriverRpc::new(
-        "GetCapabilities",
-        "openshell.compute.v1.ComputeDriver/GetCapabilities",
-    );
-    pub const VALIDATE_SANDBOX_CREATE: ComputeDriverRpc = ComputeDriverRpc::new(
-        "ValidateSandboxCreate",
-        "openshell.compute.v1.ComputeDriver/ValidateSandboxCreate",
-    );
-    pub const CREATE_SANDBOX: ComputeDriverRpc = ComputeDriverRpc::new(
-        "CreateSandbox",
-        "openshell.compute.v1.ComputeDriver/CreateSandbox",
-    );
-    pub const GET_SANDBOX: ComputeDriverRpc = ComputeDriverRpc::new(
-        "GetSandbox",
-        "openshell.compute.v1.ComputeDriver/GetSandbox",
-    );
-    pub const LIST_SANDBOXES: ComputeDriverRpc = ComputeDriverRpc::new(
-        "ListSandboxes",
-        "openshell.compute.v1.ComputeDriver/ListSandboxes",
-    );
-    pub const STOP_SANDBOX: ComputeDriverRpc = ComputeDriverRpc::new(
-        "StopSandbox",
-        "openshell.compute.v1.ComputeDriver/StopSandbox",
-    );
-    pub const START_SANDBOX: ComputeDriverRpc = ComputeDriverRpc::new(
-        "StartSandbox",
-        "openshell.compute.v1.ComputeDriver/StartSandbox",
-    );
-    pub const DELETE_SANDBOX: ComputeDriverRpc = ComputeDriverRpc::new(
-        "DeleteSandbox",
-        "openshell.compute.v1.ComputeDriver/DeleteSandbox",
-    );
-    pub const WATCH_SANDBOXES: ComputeDriverRpc = ComputeDriverRpc::new(
-        "WatchSandboxes",
-        "openshell.compute.v1.ComputeDriver/WatchSandboxes",
-    );
-    pub const ENSURE_WORKSPACE: ComputeDriverRpc = ComputeDriverRpc::new(
-        "EnsureWorkspace",
-        "openshell.compute.v1.ComputeDriver/EnsureWorkspace",
-    );
-    pub const DELETE_WORKSPACE: ComputeDriverRpc = ComputeDriverRpc::new(
-        "DeleteWorkspace",
-        "openshell.compute.v1.ComputeDriver/DeleteWorkspace",
-    );
-    pub const ATTACH_CONNECTED_FOLDER: ComputeDriverRpc = ComputeDriverRpc::new(
-        "AttachConnectedFolder",
-        "openshell.compute.v1.ComputeDriver/AttachConnectedFolder",
-    );
-    pub const DETACH_CONNECTED_FOLDER: ComputeDriverRpc = ComputeDriverRpc::new(
-        "DetachConnectedFolder",
-        "openshell.compute.v1.ComputeDriver/DetachConnectedFolder",
-    );
+compute_driver_rpcs! {
+    pub const COMPUTE_DRIVER_RPC_SERVICE = "openshell.compute.v1.ComputeDriver" {
+        AUTHENTICATE_SANDBOX => "AuthenticateSandbox",
+        GET_CAPABILITIES => "GetCapabilities",
+        VALIDATE_SANDBOX_CREATE => "ValidateSandboxCreate",
+        CREATE_SANDBOX => "CreateSandbox",
+        GET_SANDBOX => "GetSandbox",
+        LIST_SANDBOXES => "ListSandboxes",
+        STOP_SANDBOX => "StopSandbox",
+        START_SANDBOX => "StartSandbox",
+        SUSPEND_SANDBOX => "SuspendSandbox",
+        DELETE_SANDBOX => "DeleteSandbox",
+        WATCH_SANDBOXES => "WatchSandboxes",
+        ENSURE_WORKSPACE => "EnsureWorkspace",
+        DELETE_WORKSPACE => "DeleteWorkspace",
+        ATTACH_CONNECTED_FOLDER => "AttachConnectedFolder",
+        DETACH_CONNECTED_FOLDER => "DetachConnectedFolder",
+    }
+    const CONFIGURATION_UPDATES_SERVICE = "openshell.compute.v1.ComputeDriverConfigurationUpdates" {
+        UPDATE_SANDBOX_CONFIGURATION => "UpdateSandboxConfiguration",
+    }
 }
 
 /// Trace every inbound compute-driver RPC at the tonic service boundary.
@@ -180,35 +256,8 @@ impl<B> MakeSpan<B> for ComputeDriverRpcSpan {
             rpc.response.status_code = tracing::field::Empty,
             error.type = tracing::field::Empty,
         );
-        let parent = TraceContextPropagator::new().extract_with_context(
-            &opentelemetry::Context::new(),
-            &crate::HeaderMapExtractor::new(request.headers()),
-        );
-        if parent.span().span_context().is_valid() {
-            let _ = span.set_parent(parent);
-        }
+        crate::set_parent_from_headers(&span, request.headers());
         span
-    }
-}
-
-/// Maps the generated compute-driver RPC schema to low-cardinality span names.
-pub fn compute_driver_rpc_operation(path: &str) -> Option<ComputeDriverRpc> {
-    match path.rsplit('/').next() {
-        Some("AuthenticateSandbox") => Some(rpc::AUTHENTICATE_SANDBOX),
-        Some("GetCapabilities") => Some(rpc::GET_CAPABILITIES),
-        Some("ValidateSandboxCreate") => Some(rpc::VALIDATE_SANDBOX_CREATE),
-        Some("CreateSandbox") => Some(rpc::CREATE_SANDBOX),
-        Some("GetSandbox") => Some(rpc::GET_SANDBOX),
-        Some("ListSandboxes") => Some(rpc::LIST_SANDBOXES),
-        Some("StopSandbox") => Some(rpc::STOP_SANDBOX),
-        Some("StartSandbox") => Some(rpc::START_SANDBOX),
-        Some("DeleteSandbox") => Some(rpc::DELETE_SANDBOX),
-        Some("WatchSandboxes") => Some(rpc::WATCH_SANDBOXES),
-        Some("EnsureWorkspace") => Some(rpc::ENSURE_WORKSPACE),
-        Some("DeleteWorkspace") => Some(rpc::DELETE_WORKSPACE),
-        Some("AttachConnectedFolder") => Some(rpc::ATTACH_CONNECTED_FOLDER),
-        Some("DetachConnectedFolder") => Some(rpc::DETACH_CONNECTED_FOLDER),
-        _ => None,
     }
 }
 
@@ -312,7 +361,7 @@ impl OnEos for RecordGrpcStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use opentelemetry_sdk::trace::{InMemorySpanExporterBuilder, SdkTracerProvider};
+    use openshell_otel_test_support::{InMemorySpans, span_attribute};
     use tracing_subscriber::layer::SubscriberExt as _;
 
     #[test]
@@ -322,10 +371,12 @@ mod tests {
             rpc::GET_CAPABILITIES,
             rpc::VALIDATE_SANDBOX_CREATE,
             rpc::CREATE_SANDBOX,
+            rpc::UPDATE_SANDBOX_CONFIGURATION,
             rpc::GET_SANDBOX,
             rpc::LIST_SANDBOXES,
             rpc::STOP_SANDBOX,
             rpc::START_SANDBOX,
+            rpc::SUSPEND_SANDBOX,
             rpc::DELETE_SANDBOX,
             rpc::WATCH_SANDBOXES,
             rpc::ENSURE_WORKSPACE,
@@ -350,11 +401,9 @@ mod tests {
     #[test]
     fn traced_stream_records_an_observed_cancelled_status() {
         let _tracing_lock = crate::test_lock();
-        let exporter = InMemorySpanExporterBuilder::new().build();
-        let provider = SdkTracerProvider::builder()
-            .with_simple_exporter(exporter.clone())
-            .build();
-        let subscriber = tracing_subscriber::registry().with(crate::layer(&provider, "test"));
+        let spans = InMemorySpans::default();
+        let subscriber =
+            tracing_subscriber::registry().with(crate::layer(spans.provider(), "test"));
 
         tracing::subscriber::with_default(subscriber, || {
             let span = tracing::info_span!(
@@ -367,36 +416,30 @@ mod tests {
                 futures::stream::iter([Err::<(), _>(tonic::Status::cancelled("peer cancelled"))]);
             let mut stream = TracedGrpcStream::new(inner, span);
             let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
-            let result = std::pin::Pin::new(&mut stream).poll_next(&mut cx);
+            let result = Pin::new(&mut stream).poll_next(&mut cx);
             assert!(matches!(
                 result,
                 std::task::Poll::Ready(Some(Err(status)))
                     if status.code() == tonic::Code::Cancelled
             ));
         });
-        provider.force_flush().unwrap();
-
-        let spans = exporter.get_finished_spans().unwrap();
-        assert_eq!(spans.len(), 1);
+        let span = spans.only_finished();
         assert!(matches!(
-            spans[0].status,
+            span.status,
             opentelemetry::trace::Status::Error { .. }
         ));
-        assert!(spans[0].attributes.iter().any(|attribute| {
-            attribute.key.as_str() == "rpc.response.status_code"
-                && attribute.value.to_string() == "CANCELLED"
-        }));
-        provider.shutdown().unwrap();
+        assert_eq!(
+            span_attribute(&span, "rpc.response.status_code").as_deref(),
+            Some("CANCELLED")
+        );
     }
 
     #[test]
     fn grpc_status_records_and_marks_non_ok_trailer_status() {
         let _tracing_lock = crate::test_lock();
-        let exporter = InMemorySpanExporterBuilder::new().build();
-        let provider = SdkTracerProvider::builder()
-            .with_simple_exporter(exporter.clone())
-            .build();
-        let subscriber = tracing_subscriber::registry().with(crate::layer(&provider, "test"));
+        let spans = InMemorySpans::default();
+        let subscriber =
+            tracing_subscriber::registry().with(crate::layer(spans.provider(), "test"));
         let mut trailers = http::HeaderMap::new();
         trailers.insert("grpc-status", http::HeaderValue::from_static("13"));
 
@@ -409,32 +452,27 @@ mod tests {
             );
             RecordGrpcStatus.on_eos(Some(&trailers), std::time::Duration::ZERO, &span);
         });
-        provider.force_flush().unwrap();
-
-        let spans = exporter.get_finished_spans().unwrap();
-        assert_eq!(spans.len(), 1);
+        let span = spans.only_finished();
         assert!(matches!(
-            spans[0].status,
+            span.status,
             opentelemetry::trace::Status::Error { .. }
         ));
-        assert!(spans[0].attributes.iter().any(|attribute| {
-            attribute.key.as_str() == "rpc.response.status_code"
-                && attribute.value.to_string() == "INTERNAL"
-        }));
-        assert!(spans[0].attributes.iter().any(|attribute| {
-            attribute.key.as_str() == "error.type" && attribute.value.to_string() == "INTERNAL"
-        }));
-        provider.shutdown().unwrap();
+        assert_eq!(
+            span_attribute(&span, "rpc.response.status_code").as_deref(),
+            Some("INTERNAL")
+        );
+        assert_eq!(
+            span_attribute(&span, "error.type").as_deref(),
+            Some("INTERNAL")
+        );
     }
 
     #[test]
     fn grpc_status_records_ok_without_marking_an_error() {
         let _tracing_lock = crate::test_lock();
-        let exporter = InMemorySpanExporterBuilder::new().build();
-        let provider = SdkTracerProvider::builder()
-            .with_simple_exporter(exporter.clone())
-            .build();
-        let subscriber = tracing_subscriber::registry().with(crate::layer(&provider, "test"));
+        let spans = InMemorySpans::default();
+        let subscriber =
+            tracing_subscriber::registry().with(crate::layer(spans.provider(), "test"));
 
         tracing::subscriber::with_default(subscriber, || {
             let span = tracing::info_span!(
@@ -445,35 +483,21 @@ mod tests {
             );
             record_grpc_status(&span, tonic::Code::Ok);
         });
-        provider.force_flush().unwrap();
-
-        let spans = exporter.get_finished_spans().unwrap();
-        assert_eq!(spans.len(), 1);
-        assert!(matches!(
-            spans[0].status,
-            opentelemetry::trace::Status::Unset
-        ));
-        assert!(spans[0].attributes.iter().any(|attribute| {
-            attribute.key.as_str() == "rpc.response.status_code"
-                && attribute.value.to_string() == "OK"
-        }));
-        assert!(
-            spans[0]
-                .attributes
-                .iter()
-                .all(|attribute| attribute.key.as_str() != "error.type")
+        let span = spans.only_finished();
+        assert_eq!(span.status, opentelemetry::trace::Status::Unset);
+        assert_eq!(
+            span_attribute(&span, "rpc.response.status_code").as_deref(),
+            Some("OK")
         );
-        provider.shutdown().unwrap();
+        assert_eq!(span_attribute(&span, "error.type"), None);
     }
 
     #[test]
     fn grpc_status_records_header_status_without_eos_overwrite() {
         let _tracing_lock = crate::test_lock();
-        let exporter = InMemorySpanExporterBuilder::new().build();
-        let provider = SdkTracerProvider::builder()
-            .with_simple_exporter(exporter.clone())
-            .build();
-        let subscriber = tracing_subscriber::registry().with(crate::layer(&provider, "test"));
+        let spans = InMemorySpans::default();
+        let subscriber =
+            tracing_subscriber::registry().with(crate::layer(spans.provider(), "test"));
         let response = http::Response::builder()
             .header("grpc-status", "13")
             .body(())
@@ -488,18 +512,14 @@ mod tests {
             RecordGrpcStatus.on_response(&response, std::time::Duration::ZERO, &span);
             RecordGrpcStatus.on_eos(None, std::time::Duration::ZERO, &span);
         });
-        provider.force_flush().unwrap();
-
-        let spans = exporter.get_finished_spans().unwrap();
-        assert_eq!(spans.len(), 1);
+        let span = spans.only_finished();
         assert!(matches!(
-            spans[0].status,
+            span.status,
             opentelemetry::trace::Status::Error { .. }
         ));
-        assert!(spans[0].attributes.iter().any(|attribute| {
-            attribute.key.as_str() == "rpc.response.status_code"
-                && attribute.value.to_string() == "INTERNAL"
-        }));
-        provider.shutdown().unwrap();
+        assert_eq!(
+            span_attribute(&span, "rpc.response.status_code").as_deref(),
+            Some("INTERNAL")
+        );
     }
 }

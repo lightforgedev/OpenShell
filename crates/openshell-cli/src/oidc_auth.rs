@@ -20,6 +20,7 @@ use oauth2::{
     RedirectUrl, Scope, TokenResponse, TokenUrl,
 };
 use openshell_bootstrap::oidc_token::OidcTokenBundle;
+use openshell_core::token_endpoint::parse_auth_url;
 use openshell_sdk::oidc::RefreshTokenInput;
 use serde::Deserialize;
 use std::convert::Infallible;
@@ -30,6 +31,7 @@ use tokio::sync::oneshot;
 use tracing::debug;
 
 const AUTH_TIMEOUT: Duration = Duration::from_mins(2);
+const CLIENT_SECRET_ENV: &str = "OPENSHELL_OIDC_CLIENT_SECRET";
 
 /// OIDC discovery document (subset of fields we need).
 #[derive(Debug, Deserialize)]
@@ -64,6 +66,10 @@ struct DeviceTokenErrorResponse {
     error_description: String,
 }
 
+fn parse_oidc_url(raw: &str, field: &str) -> Result<reqwest::Url> {
+    parse_auth_url(raw).map_err(|reason| miette::miette!("OIDC {field} {reason}"))
+}
+
 /// Discover OIDC endpoints from the issuer's well-known configuration.
 ///
 /// Validates that the discovery document's `issuer` field matches the
@@ -73,7 +79,7 @@ async fn discover(issuer: &str, _insecure: bool) -> Result<OidcDiscovery> {
     let url = format!("{normalized_issuer}/.well-known/openid-configuration");
     let client = http_client();
     let resp: OidcDiscovery = client
-        .get(&url)
+        .get(parse_oidc_url(&url, "issuer URL")?)
         .send()
         .await
         .into_diagnostic()?
@@ -89,11 +95,12 @@ async fn discover(issuer: &str, _insecure: bool) -> Result<OidcDiscovery> {
             discovered_issuer
         ));
     }
+    parse_oidc_url(&resp.token_endpoint, "token endpoint")?;
     Ok(resp)
 }
 
 fn http_client() -> reqwest::Client {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    openshell_crypto::tls::ensure_default_provider();
     reqwest::ClientBuilder::new()
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -170,6 +177,20 @@ fn device_token_form(
     ]
 }
 
+/// Build the OIDC redirect URI for a bound callback listener.
+///
+/// The URI derives from the listener's bound address (see
+/// [`crate::callback::callback_host`]): IPv4 binds and the default bind use
+/// `http://127.0.0.1:<port>/callback`, while IPv6 binds use the bracketed
+/// literal (`http://[::1]:<port>/callback`), matching RFC 8252 loopback
+/// redirects. Identity providers that allowlist `http://127.0.0.1:*` for
+/// native apps should also allowlist `http://[::1]:*`.
+fn callback_redirect_uri(listener: &TcpListener) -> Result<String> {
+    let local_addr = listener.local_addr().into_diagnostic()?;
+    let host = crate::callback::callback_host(local_addr);
+    Ok(format!("http://{host}:{}/callback", local_addr.port()))
+}
+
 /// Run the OIDC Authorization Code + PKCE browser flow.
 ///
 /// Opens the user's browser to the Keycloak login page and waits for
@@ -184,12 +205,96 @@ pub async fn oidc_browser_auth_flow(
 ) -> Result<OidcTokenBundle> {
     let discovery = discover(issuer, insecure).await?;
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.into_diagnostic()?;
-    let port = listener.local_addr().into_diagnostic()?.port();
-    let redirect_uri = format!("http://127.0.0.1:{port}/callback");
+    let tokens = browser_auth(
+        discovery,
+        client_id,
+        build_scopes(scopes),
+        insecure,
+        interactive_authorization_params(audience, force_fresh_login),
+        BrowserAuthCommand::GatewayLogin,
+    )
+    .await?;
+    Ok(bundle_from_oauth2_response(&tokens, issuer, client_id))
+}
+
+/// Authorize a public client for a provider without accessing the gateway login cache.
+pub(crate) async fn provider_browser_auth(
+    issuer: &str,
+    client_id: &str,
+    scopes: &[String],
+    profile_token_url: &str,
+) -> Result<String> {
+    use openshell_core::token_endpoint::normalize_token_endpoint;
+
+    let endpoint = |url, field| {
+        normalize_token_endpoint(url).map_err(|reason| miette::miette!("OIDC {field} {reason}"))
+    };
+    endpoint(issuer, "issuer")?;
+    let discovery = discover(issuer, false).await?;
+    let mut authorization_url =
+        parse_oidc_url(&discovery.authorization_endpoint, "authorization endpoint")?;
+    // An authorization endpoint may include fixed query parameters (RFC 6749 §3.1).
+    authorization_url.set_query(None);
+    endpoint(authorization_url.as_str(), "authorization endpoint")?;
+    if endpoint(&discovery.token_endpoint, "discovered token endpoint")?
+        != endpoint(profile_token_url, "profile refresh token endpoint")?
+    {
+        return Err(miette::miette!(
+            "the issuer's discovered token endpoint does not match the profile refresh token URL"
+        ));
+    }
+    let tokens = browser_auth(
+        discovery,
+        client_id,
+        scopes.iter().cloned().map(Scope::new).collect(),
+        false,
+        Vec::new(),
+        BrowserAuthCommand::ProviderRefreshAuthorize,
+    )
+    .await?;
+    tokens.refresh_token()
+        .filter(|token| !token.secret().trim().is_empty())
+        .map(|token| token.secret().clone())
+        .ok_or_else(|| miette::miette!("the issuer returned no refresh token. Check the client's scopes and consent settings and authorize again"))
+}
+
+enum BrowserAuthCommand {
+    GatewayLogin,
+    ProviderRefreshAuthorize,
+}
+
+impl BrowserAuthCommand {
+    fn timeout_error(&self) -> miette::Report {
+        let seconds = AUTH_TIMEOUT.as_secs();
+        match self {
+            Self::GatewayLogin => miette::miette!(
+                "OIDC authentication timed out after {seconds} seconds.\n\
+                 Try again with: openshell gateway login"
+            ),
+            Self::ProviderRefreshAuthorize => miette::miette!(
+                "Browser authorization timed out after {seconds} seconds.\n\
+                 Run 'openshell provider refresh authorize' again with the same arguments."
+            ),
+        }
+    }
+}
+
+async fn browser_auth(
+    discovery: OidcDiscovery,
+    client_id: &str,
+    scopes: Vec<Scope>,
+    _insecure: bool,
+    params: Vec<(&str, String)>,
+    command: BrowserAuthCommand,
+) -> Result<BasicTokenResponse> {
+    let listener = crate::callback::bind_callback_listener().await?;
+    let redirect_uri = callback_redirect_uri(&listener)?;
 
     let client = BasicClient::new(ClientId::new(client_id.to_string()))
-        .set_auth_uri(AuthUrl::new(discovery.authorization_endpoint).into_diagnostic()?)
+        .set_auth_uri(AuthUrl::from_url(parse_oidc_url(
+            &discovery.authorization_endpoint,
+            "authorization endpoint",
+        )?))
         .set_token_uri(TokenUrl::new(discovery.token_endpoint).into_diagnostic()?)
         .set_redirect_uri(RedirectUrl::new(redirect_uri).into_diagnostic()?);
 
@@ -199,15 +304,12 @@ pub async fn oidc_browser_auth_flow(
         .authorize_url(CsrfToken::new_random)
         .set_pkce_challenge(pkce_challenge);
 
-    for scope in build_scopes(scopes) {
+    for scope in scopes {
         auth_request = auth_request.add_scope(scope);
     }
 
     let (mut auth_url, csrf_token) = auth_request.url();
 
-    // After `gateway logout`, ask the IdP for a fresh login prompt so the user
-    // can switch browser identity. Ordinary repeated logins may reuse SSO.
-    let params = interactive_authorization_params(audience, force_fresh_login);
     {
         let mut query = auth_url.query_pairs_mut();
         for (key, value) in &params {
@@ -215,7 +317,7 @@ pub async fn oidc_browser_auth_flow(
         }
     }
 
-    let (tx, rx) = oneshot::channel::<String>();
+    let (tx, rx) = oneshot::channel();
     let expected_state = csrf_token.secret().clone();
 
     let server_handle = tokio::spawn(run_oidc_callback_server(listener, tx, expected_state));
@@ -231,39 +333,25 @@ pub async fn oidc_browser_auth_flow(
         eprintln!("  Browser opened. Waiting for authentication...");
     }
 
-    let code = tokio::select! {
-        result = rx => {
-            result.map_err(|_| miette::miette!("OIDC callback channel closed unexpectedly"))?
-        }
-        () = tokio::time::sleep(AUTH_TIMEOUT) => {
-            return Err(miette::miette!(
-                "OIDC authentication timed out after {} seconds.\n\
-                 Try again with: openshell gateway login",
-                AUTH_TIMEOUT.as_secs()
-            ));
-        }
-    };
-
+    let result = tokio::time::timeout(AUTH_TIMEOUT, rx).await;
     server_handle.abort();
+    let code = result.map_err(|_| command.timeout_error())?.map_err(|_| {
+        miette::miette!("Browser authorization was cancelled or the callback was invalid")
+    })??;
 
     let http = http_client();
-    let token_response = client
+    client
         .exchange_code(AuthorizationCode::new(code))
         .set_pkce_verifier(pkce_verifier)
         .request_async(&http)
         .await
-        .map_err(|e| miette::miette!("token exchange failed: {e}"))?;
-
-    Ok(bundle_from_oauth2_response(
-        &token_response,
-        issuer,
-        client_id,
-    ))
+        .map_err(|e| miette::miette!("token exchange failed: {e}"))
 }
 
 /// Run the OIDC Client Credentials flow (for CI/automation).
 ///
-/// Reads `OPENSHELL_OIDC_CLIENT_SECRET` from the environment.
+/// Reads `OPENSHELL_OIDC_CLIENT_SECRET` from the environment. The secret is
+/// never stored; the returned bundle is marked so it can be renewed later.
 pub async fn oidc_client_credentials_flow(
     issuer: &str,
     client_id: &str,
@@ -271,9 +359,9 @@ pub async fn oidc_client_credentials_flow(
     scopes: Option<&str>,
     insecure: bool,
 ) -> Result<OidcTokenBundle> {
-    let client_secret = std::env::var("OPENSHELL_OIDC_CLIENT_SECRET").map_err(|_| {
+    let client_secret = std::env::var(CLIENT_SECRET_ENV).map_err(|_| {
         miette::miette!(
-            "OPENSHELL_OIDC_CLIENT_SECRET environment variable is required for client credentials flow"
+            "{CLIENT_SECRET_ENV} environment variable is required for client credentials flow"
         )
     })?;
 
@@ -298,11 +386,10 @@ pub async fn oidc_client_credentials_flow(
         .await
         .map_err(|e| miette::miette!("client credentials token exchange failed: {e}"))?;
 
-    Ok(bundle_from_oauth2_response(
-        &token_response,
-        issuer,
-        client_id,
-    ))
+    Ok(OidcTokenBundle {
+        client_credentials: true,
+        ..bundle_from_oauth2_response(&token_response, issuer, client_id)
+    })
 }
 
 /// Run the OIDC Device Authorization Grant flow (RFC 8628).
@@ -325,6 +412,9 @@ pub async fn oidc_device_code_flow(
              Enable the device authorization grant on this client, or use client credentials for headless automation."
         )
     })?;
+
+    let device_auth_endpoint =
+        parse_oidc_url(device_auth_endpoint, "device authorization endpoint")?;
 
     // Step 1: Request device and user codes
     let http = http_client();
@@ -468,7 +558,7 @@ pub async fn oidc_device_code_flow(
 ///
 /// Preserves the existing refresh token if the server does not return a new
 /// one (per OAuth 2.0 spec, the refresh response may omit `refresh_token`).
-pub async fn oidc_refresh_token(
+async fn oidc_refresh_token(
     bundle: &OidcTokenBundle,
     scopes: Option<&str>,
     insecure: bool,
@@ -509,7 +599,37 @@ fn bundle_from_refresh_output(
         expires_at,
         issuer: previous.issuer.clone(),
         client_id: previous.client_id.clone(),
+        client_credentials: previous.client_credentials,
     }
+}
+
+/// Renew a stored OIDC token.
+///
+/// Uses the refresh token when there is one. A client credentials token has
+/// none, so it is renewed by repeating that grant, which needs
+/// `OPENSHELL_OIDC_CLIENT_SECRET` in the environment.
+pub async fn oidc_renew_token(
+    bundle: &OidcTokenBundle,
+    audience: Option<&str>,
+    scopes: Option<&str>,
+    insecure: bool,
+) -> Result<OidcTokenBundle> {
+    if bundle.refresh_token.is_some() || !bundle.client_credentials {
+        return oidc_refresh_token(bundle, scopes, insecure).await;
+    }
+    if std::env::var_os(CLIENT_SECRET_ENV).is_none() {
+        return Err(miette::miette!(
+            "token was issued via client credentials; set {CLIENT_SECRET_ENV} to renew it, or run: openshell gateway login"
+        ));
+    }
+    oidc_client_credentials_flow(
+        &bundle.issuer,
+        &bundle.client_id,
+        audience,
+        scopes,
+        insecure,
+    )
+    .await
 }
 
 /// Ensure we have a valid OIDC token bundle for the given gateway, refreshing if needed.
@@ -533,10 +653,14 @@ pub async fn ensure_valid_oidc_token_bundle(
         gateway = gateway_name,
         "OIDC token expired, attempting refresh"
     );
-    let scopes = openshell_bootstrap::load_gateway_metadata(gateway_name)
-        .ok()
-        .and_then(|metadata| metadata.oidc_scopes);
-    let refreshed = oidc_refresh_token(&bundle, scopes.as_deref(), insecure).await?;
+    let metadata = openshell_bootstrap::load_gateway_metadata(gateway_name).ok();
+    let refreshed = oidc_renew_token(
+        &bundle,
+        metadata.as_ref().and_then(|m| m.oidc_audience.as_deref()),
+        metadata.as_ref().and_then(|m| m.oidc_scopes.as_deref()),
+        insecure,
+    )
+    .await?;
     openshell_bootstrap::oidc_token::store_oidc_token(gateway_name, &refreshed)?;
     Ok(refreshed)
 }
@@ -568,6 +692,7 @@ fn bundle_from_oauth2_response(
         expires_at: resp.expires_in().map(|ei| now + ei.as_secs()),
         issuer: issuer.to_string(),
         client_id: client_id.to_string(),
+        client_credentials: false,
     }
 }
 
@@ -610,11 +735,11 @@ fn percent_decode(s: &str) -> String {
 /// Callback server state.
 struct CallbackState {
     expected_state: String,
-    tx: Mutex<Option<oneshot::Sender<String>>>,
+    tx: Mutex<Option<oneshot::Sender<Result<String>>>>,
 }
 
 impl CallbackState {
-    fn take_sender(&self) -> Option<oneshot::Sender<String>> {
+    fn take_sender(&self) -> Option<oneshot::Sender<Result<String>>> {
         self.tx
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -627,7 +752,7 @@ impl CallbackState {
 /// Listens for `GET /callback?code=...&state=...`.
 async fn run_oidc_callback_server(
     listener: TcpListener,
-    tx: oneshot::Sender<String>,
+    tx: oneshot::Sender<Result<String>>,
     expected_state: String,
 ) {
     let state = Arc::new(CallbackState {
@@ -656,8 +781,8 @@ async fn run_oidc_callback_server(
     }
 }
 
-fn handle_oidc_callback(
-    req: hyper::Request<hyper::body::Incoming>,
+fn handle_oidc_callback<B>(
+    req: hyper::Request<B>,
     state: Arc<CallbackState>,
 ) -> Response<Full<Bytes>> {
     if req.method() != Method::GET || !req.uri().path().starts_with("/callback") {
@@ -678,34 +803,35 @@ fn handle_oidc_callback(
         })
         .collect();
 
-    // Check for error response from the IdP.
-    if let Some(error) = params.get("error") {
-        let desc = params.get("error_description").map_or("", String::as_str);
-        debug!(error = %error, description = %desc, "OIDC auth error");
-        let _ = state.take_sender();
-        return html_response(
-            StatusCode::BAD_REQUEST,
-            &format!("Authentication failed: {error}. {desc}"),
-        );
-    }
-
-    let code = match params.get("code") {
-        Some(c) if !c.is_empty() => c,
-        _ => {
-            let _ = state.take_sender();
-            return html_response(StatusCode::BAD_REQUEST, "Missing authorization code.");
-        }
-    };
-
-    let received_state = params.get("state").map_or("", String::as_str);
-    if received_state != state.expected_state {
-        debug!("OIDC state mismatch");
-        let _ = state.take_sender();
+    if params.get("state") != Some(&state.expected_state) {
         return html_response(StatusCode::FORBIDDEN, "State parameter mismatch.");
     }
 
+    if let Some(error) = params.get("error") {
+        if let Some(sender) = state.take_sender() {
+            let diagnostic = if !error.is_empty()
+                && error.len() <= 128
+                && error.bytes().all(|b| b.is_ascii_graphic())
+            {
+                miette::miette!("Identity provider rejected authorization: {error}")
+            } else {
+                miette::miette!("Identity provider rejected authorization")
+            };
+            let _ = sender.send(Err(diagnostic));
+        }
+        return html_response(
+            StatusCode::BAD_REQUEST,
+            "Authorization was declined or failed.",
+        );
+    }
+
+    let Some(code) = params.get("code").filter(|code| !code.is_empty()) else {
+        let _ = state.take_sender();
+        return html_response(StatusCode::BAD_REQUEST, "Missing authorization code.");
+    };
+
     if let Some(sender) = state.take_sender() {
-        let _ = sender.send(code.clone());
+        let _ = sender.send(Ok(code.clone()));
     }
 
     html_response(
@@ -729,6 +855,160 @@ fn html_response(status: StatusCode, message: &str) -> Response<Full<Bytes>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wiremock::matchers::{body_string_contains, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn browser_timeout_messages_include_command_specific_retry_hints() {
+        assert_eq!(
+            BrowserAuthCommand::GatewayLogin.timeout_error().to_string(),
+            "OIDC authentication timed out after 120 seconds.\nTry again with: openshell gateway login"
+        );
+        assert_eq!(
+            BrowserAuthCommand::ProviderRefreshAuthorize
+                .timeout_error()
+                .to_string(),
+            "Browser authorization timed out after 120 seconds.\nRun 'openshell provider refresh authorize' again with the same arguments."
+        );
+    }
+
+    #[tokio::test]
+    async fn callback_reports_provider_error_only_after_state_matches() {
+        use http_body_util::BodyExt;
+
+        for (error, expected_message) in [
+            (
+                "invalid_scope",
+                "Identity provider rejected authorization: invalid_scope",
+            ),
+            (
+                "invalid%0Ascope",
+                "Identity provider rejected authorization",
+            ),
+        ] {
+            let (tx, mut rx) = oneshot::channel();
+            let state = Arc::new(CallbackState {
+                expected_state: "expected".into(),
+                tx: Mutex::new(Some(tx)),
+            });
+            let callback = |nonce| {
+                let request = hyper::Request::get(format!(
+                    "/callback?error={error}&error_description=private&state={nonce}"
+                ))
+                .body(())
+                .unwrap();
+                handle_oidc_callback(request, Arc::clone(&state))
+            };
+            assert_eq!(callback("wrong").status(), StatusCode::FORBIDDEN);
+            assert_eq!(
+                rx.try_recv().unwrap_err(),
+                oneshot::error::TryRecvError::Empty
+            );
+            let response = callback("expected");
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let html = std::str::from_utf8(&body).unwrap();
+            assert!(html.contains("Authorization was declined or failed."));
+            assert!(!html.contains("invalid"));
+            assert!(!html.contains("private"));
+            assert_eq!(rx.await.unwrap().unwrap_err().to_string(), expected_message);
+        }
+    }
+
+    fn expired_bundle(issuer: &str, client_credentials: bool) -> OidcTokenBundle {
+        OidcTokenBundle {
+            access_token: "expired-access".to_string(),
+            refresh_token: None,
+            expires_at: Some(0),
+            issuer: issuer.to_string(),
+            client_id: "client-id".to_string(),
+            client_credentials,
+        }
+    }
+
+    #[test]
+    fn expired_client_credentials_bundle_renews_without_refresh_token() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let renewed = temp_env::with_var(CLIENT_SECRET_ENV, Some("s3cret"), || {
+            rt.block_on(async {
+                let server = MockServer::start().await;
+                let issuer = server.uri();
+                Mock::given(method("GET"))
+                    .and(path("/.well-known/openid-configuration"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "issuer": issuer,
+                        "authorization_endpoint": format!("{issuer}/authorize"),
+                        "token_endpoint": format!("{issuer}/token"),
+                    })))
+                    .mount(&server)
+                    .await;
+                Mock::given(method("POST"))
+                    .and(path("/token"))
+                    .and(body_string_contains("grant_type=client_credentials"))
+                    .and(body_string_contains("client_id=client-id"))
+                    .and(body_string_contains("client_secret=s3cret"))
+                    .and(body_string_contains("audience=openshell-api"))
+                    .and(body_string_contains("scope=custom"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "access_token": "renewed-access",
+                        "token_type": "bearer",
+                        "expires_in": 300,
+                    })))
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+
+                oidc_renew_token(
+                    &expired_bundle(&issuer, true),
+                    Some("openshell-api"),
+                    Some("custom"),
+                    false,
+                )
+                .await
+                .unwrap()
+            })
+        });
+
+        assert_eq!(renewed.access_token, "renewed-access");
+        assert!(renewed.client_credentials);
+        assert!(renewed.refresh_token.is_none());
+        assert!(renewed.expires_at.is_some_and(|at| at > 0));
+        assert!(!serde_json::to_string(&renewed).unwrap().contains("s3cret"));
+    }
+
+    #[test]
+    fn client_credentials_renewal_without_secret_names_the_secret() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let err = temp_env::with_var_unset(CLIENT_SECRET_ENV, || {
+            rt.block_on(oidc_renew_token(
+                &expired_bundle("https://issuer.example", true),
+                None,
+                None,
+                false,
+            ))
+            .unwrap_err()
+        });
+
+        let message = err.to_string();
+        assert!(message.contains(CLIENT_SECRET_ENV), "{message}");
+        assert!(!message.contains("no refresh token"), "{message}");
+    }
+
+    #[test]
+    fn interactive_bundle_without_refresh_token_keeps_refresh_error() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let err = temp_env::with_var(CLIENT_SECRET_ENV, Some("s3cret"), || {
+            rt.block_on(oidc_renew_token(
+                &expired_bundle("https://issuer.example", false),
+                None,
+                None,
+                false,
+            ))
+            .unwrap_err()
+        });
+
+        assert!(err.to_string().contains("no refresh token"), "{err}");
+    }
 
     #[test]
     fn http_client_secure_rejects_self_signed() {
@@ -739,6 +1019,64 @@ mod tests {
         // should exist and function for valid endpoints.
         let result = rt.block_on(async { client.get("https://127.0.0.1:1").send().await });
         assert!(result.is_err(), "connection to closed port should fail");
+    }
+
+    #[tokio::test]
+    async fn provider_authorization_rejects_mismatched_refresh_endpoint_before_sign_in() {
+        let server = MockServer::start().await;
+        let issuer = server.uri();
+        Mock::given(method("GET"))
+            .and(path("/.well-known/openid-configuration"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issuer": issuer,
+                "authorization_endpoint": format!("{issuer}/authorize"),
+                "token_endpoint": format!("{issuer}/token"),
+            })))
+            .mount(&server)
+            .await;
+        let error = provider_browser_auth(&issuer, "client", &[], &format!("{issuer}/different"))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("does not match"));
+    }
+
+    #[tokio::test]
+    async fn device_flow_refuses_ambiguous_endpoints_before_requesting_codes() {
+        let server = MockServer::start().await;
+        let issuer = server.uri();
+        let invalid = format!("{issuer}/private^endpoint");
+        for (token, device, field) in [
+            (invalid.as_str(), issuer.as_str(), "token endpoint"),
+            (
+                issuer.as_str(),
+                invalid.as_str(),
+                "device authorization endpoint",
+            ),
+        ] {
+            server.reset().await;
+            Mock::given(method("GET"))
+                .and(path("/.well-known/openid-configuration"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "issuer": issuer,
+                    "authorization_endpoint": issuer,
+                    "token_endpoint": token,
+                    "device_authorization_endpoint": device,
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let error = oidc_device_code_flow(&issuer, "cli", None, None, false)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(field) && error.contains("literal caret"),
+                "{error}"
+            );
+            assert!(!error.contains("private^endpoint"), "{error}");
+            assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        }
     }
 
     #[test]
@@ -886,6 +1224,7 @@ mod tests {
             expires_at: Some(0),
             issuer: "https://issuer.example".to_string(),
             client_id: "client-id".to_string(),
+            client_credentials: false,
         };
 
         let refreshed =
@@ -1022,5 +1361,123 @@ mod tests {
         let result =
             bundle_from_device_token_response(&response, "https://issuer.example", "test-client");
         assert!(result.is_err());
+    }
+
+    // ---------------------------------------------------------------
+    // Browser-flow callback listener binding
+    // ---------------------------------------------------------------
+
+    use crate::callback::{CALLBACK_BIND_ADDRESS_ENV, CALLBACK_PORT_ENV};
+    use crate::test_utils::Environment;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    /// Bind an ephemeral loopback listener, return its (now freed) port.
+    async fn free_loopback_port() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("probe bind");
+        listener.local_addr().expect("probe addr").port()
+    }
+
+    /// Read the fixed port under test back from the environment (the
+    /// `Environment` harness re-enters the test in a child process with the
+    /// variables applied).
+    fn expected_fixed_port() -> u16 {
+        std::env::var(CALLBACK_PORT_ENV)
+            .expect("callback port env")
+            .parse()
+            .expect("callback port env parses")
+    }
+
+    #[tokio::test]
+    async fn browser_flow_binds_ephemeral_loopback_by_default() {
+        Environment::new()
+            .remove(CALLBACK_PORT_ENV)
+            .remove(CALLBACK_BIND_ADDRESS_ENV)
+            .run_async(async {
+                let listener = crate::callback::bind_callback_listener()
+                    .await
+                    .expect("default bind");
+                let addr = listener.local_addr().expect("local addr");
+
+                assert_eq!(addr.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+                assert_ne!(addr.port(), 0);
+                let uri = callback_redirect_uri(&listener).expect("redirect uri");
+                assert_eq!(uri, format!("http://127.0.0.1:{}/callback", addr.port()));
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn browser_flow_honors_fixed_port_and_wildcard_bind() {
+        let port = free_loopback_port().await;
+        Environment::new()
+            .set(CALLBACK_PORT_ENV, port.to_string())
+            .set(CALLBACK_BIND_ADDRESS_ENV, "0.0.0.0")
+            .run_async(async {
+                let expected = expected_fixed_port();
+                let listener = crate::callback::bind_callback_listener()
+                    .await
+                    .expect("fixed-port bind");
+                let addr = listener.local_addr().expect("local addr");
+
+                assert_eq!(addr.ip(), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+                assert_eq!(addr.port(), expected);
+                // The redirect URI stays on 127.0.0.1 for an IPv4 wildcard
+                // bind so the identity-provider allowlist keeps matching.
+                let uri = callback_redirect_uri(&listener).expect("redirect uri");
+                assert_eq!(uri, format!("http://127.0.0.1:{expected}/callback"));
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn browser_flow_redirect_uri_follows_ipv6_bind() {
+        Environment::new()
+            .remove(CALLBACK_PORT_ENV)
+            .set(CALLBACK_BIND_ADDRESS_ENV, "::1")
+            .run_async(async {
+                let listener = crate::callback::bind_callback_listener()
+                    .await
+                    .expect("ipv6 bind");
+                let addr = listener.local_addr().expect("local addr");
+
+                assert_eq!(addr.ip(), IpAddr::V6(Ipv6Addr::LOCALHOST));
+                // RFC 8252 loopback redirect with the bracketed IPv6 literal,
+                // so the browser actually reaches the ::1-bound listener.
+                let uri = callback_redirect_uri(&listener).expect("redirect uri");
+                assert_eq!(uri, format!("http://[::1]:{}/callback", addr.port()));
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn browser_flow_redirect_uri_uses_ipv6_loopback_for_wildcard_v6_bind() {
+        Environment::new()
+            .remove(CALLBACK_PORT_ENV)
+            .set(CALLBACK_BIND_ADDRESS_ENV, "::")
+            .run_async(async {
+                let listener = crate::callback::bind_callback_listener()
+                    .await
+                    .expect("wildcard ipv6 bind");
+                let addr = listener.local_addr().expect("local addr");
+
+                assert_eq!(addr.ip(), IpAddr::V6(Ipv6Addr::UNSPECIFIED));
+                let uri = callback_redirect_uri(&listener).expect("redirect uri");
+                assert_eq!(uri, format!("http://[::1]:{}/callback", addr.port()));
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn browser_flow_rejects_invalid_callback_port() {
+        Environment::new()
+            .set(CALLBACK_PORT_ENV, "99999")
+            .run_async(async {
+                let err = crate::callback::bind_callback_listener()
+                    .await
+                    .expect_err("invalid port must fail");
+                let msg = format!("{err:#}");
+                assert!(msg.contains(CALLBACK_PORT_ENV), "message: {msg}");
+            })
+            .await;
     }
 }

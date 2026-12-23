@@ -11,11 +11,11 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-# Share vendored-schema assertions with producer regression tests.
+# Share OCSF event capture and a sandbox test context with producer tests.
 test-support = []
 
 [dependencies]
-chrono = { version = "0.4", features = ["serde"] }
+jiff = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_repr = "0.1"
@@ -24,6 +24,7 @@ uuid = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
+openshell-ocsf-validate = { path = "../openshell-ocsf-validate" }
 tracing-subscriber = { workspace = true, features = ["env-filter", "json"] }
 
 [lints]

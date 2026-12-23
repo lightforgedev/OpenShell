@@ -7,7 +7,7 @@ Edit README.md.gotmpl and values.yaml, then run `mise run helm:docs`.
 
 > **Experimental** - the Kubernetes deployment path is under active development. Expect rough edges and breaking changes.
 
-This chart deploys the OpenShell gateway into a Kubernetes cluster. It is published as an OCI artifact to GHCR at `oci://ghcr.io/nvidia/openshell/helm-chart`.
+This chart deploys the OpenShell gateway into a Kubernetes cluster. It is published as an OCI artifact to Quay at `oci://quay.io/ai-openshell/charts/openshell`.
 
 By default, this chart also creates the namespace-scoped resources needed by
 sandboxes. For a shared-gateway deployment, install it with
@@ -16,6 +16,23 @@ sandboxes. For a shared-gateway deployment, install it with
 namespace. The gateway and workspace releases can then be upgraded and removed
 independently. Use Kubernetes `operator` workspace mode when one gateway serves
 multiple pre-provisioned workspace namespaces.
+
+## Certificate hook metadata
+
+Use `pkiInitJob.podLabels` and `pkiInitJob.podAnnotations` to add metadata to the
+Pod templates of the `<fullname>-certgen` and `<fullname>-certgen-backend-ca`
+Jobs. These settings apply to both hooks when enabled and do not affect gateway
+or sandbox Pods. Chart-owned Pod labels take precedence when custom keys
+conflict.
+
+For example, disable Istio sidecar injection for the hook Pods in an injected
+namespace:
+
+```yaml
+pkiInitJob:
+  podAnnotations:
+    sidecar.istio.io/inject: "false"
+```
 
 ## Cluster-scoped vs namespaced objects
 
@@ -35,7 +52,7 @@ A cluster-admin applies the cluster-scoped objects once per gateway
 ServiceAccount, rendered from the same values the release uses:
 
 ```shell
-helm template openshell oci://ghcr.io/nvidia/openshell/helm-chart --version <version> \
+helm template openshell oci://quay.io/ai-openshell/charts/openshell --version <version> \
   --namespace openshell -f my-values.yaml \
   --set rbac.create=true \
   --set rbac.clusterScoped.create=true \
@@ -49,7 +66,7 @@ objects omitted, using [`ci/values-namespace-admin.yaml`](ci/values-namespace-ad
 or the equivalent `--set`:
 
 ```shell
-helm upgrade --install openshell oci://ghcr.io/nvidia/openshell/helm-chart --version <version> \
+helm upgrade --install openshell oci://quay.io/ai-openshell/charts/openshell --version <version> \
   --namespace openshell -f my-values.yaml \
   --set rbac.clusterScoped.create=false
 ```
@@ -82,7 +99,7 @@ With `rbac.create=false` the cluster-admin applies the namespaced RBAC too,
 adding it to the same render:
 
 ```shell
-helm template openshell oci://ghcr.io/nvidia/openshell/helm-chart --version <version> \
+helm template openshell oci://quay.io/ai-openshell/charts/openshell --version <version> \
   --namespace openshell -f my-values.yaml \
   --set rbac.create=true \
   --set rbac.clusterScoped.create=true \
@@ -147,10 +164,21 @@ supported Sandbox API (`agents.x-k8s.io/v1beta1` or
 `agentSandbox.preflight.enabled=false` for offline `helm template` rendering,
 where Helm cannot discover cluster APIs.
 
+Run `kubectl get storageclass` before installing. For dynamic provisioning
+without a default, set `server.dataStorageClass` (gateway StatefulSet) and
+`server.workspaceStorageClass` (sandbox workspaces).
+
+`storageClass.preflight.enabled=true` checks gateway storage on fresh StatefulSet
+installs with no gateway class set. The Helm identity needs cluster-scoped
+`list storageclasses` permission. A denied lookup stops Helm rendering. If
+that permission is unavailable, set `server.dataStorageClass` explicitly or
+disable the preflight. If a reinstall reuses retained gateway PVCs, set
+`storageClass.preflight.enabled=false`. Preview with `helm template --dry-run=server`.
+
 ## Install on Kubernetes
 
 ```shell
-helm install openshell oci://ghcr.io/nvidia/openshell/helm-chart --version <version>
+helm install openshell oci://quay.io/ai-openshell/charts/openshell --version <version>
 ```
 
 ## Install on OpenShift
@@ -162,14 +190,14 @@ See the full [OpenShift install guide](https://docs.nvidia.com/openshell/latest/
 oc create ns openshell
 
 # Deploy openshell with overrides to allow SCC assignment of fsGroup and runAsUser for the gateway
-helm install openshell oci://ghcr.io/nvidia/openshell/helm-chart --version <version> -n openshell \
+helm install openshell oci://quay.io/ai-openshell/charts/openshell --version <version> -n openshell \
   --set server.disableTls=true \
   --set podSecurityContext.fsGroup=null \
   --set securityContext.runAsUser=null
 ```
 
 On OpenShift 4.22+, end-to-end TLS is supported via `BackendTLSPolicy`. See the
-[OpenShift install guide](https://docs.nvidia.com/openshell/latest/kubernetes/openshift#end-to-end-tls-openshift-422) for details.
+[OpenShift install guide](https://docs.nvidia.com/openshell/latest/kubernetes/openshift#end-to-end-tls-using-gateway-api-and-backendtlspolicy-openshift-422) for details.
 
 ## Available versions
 
@@ -190,8 +218,281 @@ See [`values.yaml`](values.yaml) for source defaults. Selected overlays:
 - [`ci/values-cert-manager.yaml`](ci/values-cert-manager.yaml) - cert-manager integration
 - [`ci/values-keycloak.yaml`](ci/values-keycloak.yaml) - Keycloak OIDC integration
 - [`ci/values-high-availability.yaml`](ci/values-high-availability.yaml) - CI overlay for multi-replica external PostgreSQL testing
+- [`ci/values-autoscaling.yaml`](ci/values-autoscaling.yaml) - CI overlay for rendering the optional gateway HorizontalPodAutoscaler
+- [`ci/values-supervisor-autoscaling.yaml`](ci/values-supervisor-autoscaling.yaml) - CI overlay for rendering the optional shared supervisor memory HorizontalPodAutoscaler
 - [`ci/values-spire.yaml`](ci/values-spire.yaml) - SPIFFE/SPIRE provider token grants
 - [`ci/values-spire-stack.yaml`](ci/values-spire-stack.yaml) - SPIRE hardened chart values for local development
+
+### Sandbox service routing
+
+Gateway-mediated sandbox service routing is disabled by default in this Kubernetes
+chart to avoid an unintended alternate application access path. Control-plane API
+access is unchanged.
+
+For service ingress directly through supervisors, enable
+`[openshell.supervisor.app_listener].enabled` and pair it with an ingress solution
+that routes requests to the app listener on the supervisor owning each sandbox:
+
+```yaml
+gatewayConfig:
+  openshell.gateway:
+    enable_gateway_service_routing: false
+  openshell.supervisor.app_listener:
+    enabled: true
+    port: 9443
+    base_url: https://services.example.com
+  openshell.drivers.kubernetes.sandbox_runtime.app_listener:
+    tls_secret_name: openshell-app-tls
+```
+
+Provision `openshell-app-tls` with a certificate for `*.services.example.com`.
+Pair the listener with a TLS-passthrough proxy or a compatible Kubernetes
+ingress/Gateway API integration. The integration consumes service discovery to
+map each advertised hostname to the current owning supervisor's IP and configured
+app-listener port, preserving the application hostname as Host and TLS SNI.
+Configure DNS and NetworkPolicy for that path. Enabling the listener alone does
+not provision DNS or external ingress routes, and the chart does not enable it
+automatically.
+
+To use gateway-mediated service routing instead, explicitly enable forwarding;
+that path does not require the app listener:
+
+```yaml
+gatewayConfig:
+  openshell.gateway:
+    enable_gateway_service_routing: true
+```
+
+Existing Helm installations that rely on gateway service URLs must set this
+explicitly before upgrading. Missing saved values receive the disabled chart
+default; explicit choices are preserved. If neither routing mode is enabled,
+startup logs warn that sandbox service routing is disabled.
+
+The core runtime continues to default gateway routing to enabled, preserving
+Docker, Podman, and VM deployments outside this chart. Gateway service
+authentication remains independently opt-in.
+
+### API TLS passthrough
+
+To preserve client-certificate authentication through a Kubernetes Gateway, use
+TLS passthrough for API ingress. The OpenShell gateway terminates TLS and must
+serve a certificate covering the configured hostnames:
+
+```yaml
+grpcRoute:
+  enabled: true
+  hostnames: [openshell.example.com]
+  gateway:
+    create: true
+    name: openshell-ingress
+    className: eg
+    listener:
+      protocol: TLS
+      port: 443
+```
+
+This creates a TLS passthrough Gateway and a TLSRoute to the OpenShell Service.
+For an existing Gateway, use `create: false`, its name and namespace, and
+`sectionName` for its TLS passthrough listener; keep `listener.protocol: TLS` to
+select TLSRoute. Requires TLSRoute support, `server.disableTls=false`, and
+explicit hostnames. Do not enable `grpcRoute.backendTLSPolicy` or
+`grpcRoute.replicaRouting`: ingress cannot inspect encrypted request headers.
+TLS credentials and authentication settings remain on the OpenShell gateway.
+HTTP and HTTPS listener modes continue to use GRPCRoute.
+
+### Envoy application proxy
+
+See the [service router guide](https://docs.nvidia.com/openshell/latest/how-it-works/gateways/service-router)
+for certificate provisioning, Gateway API setup, and verification.
+
+Enable the discovery-driven proxy alongside the dedicated or shared supervisor application
+listener. The gateway, supervisor, sandbox, and proxy images must use matching
+versions. Provision the application TLS Secret with a wildcard certificate for
+the `base_url` domain before installing:
+
+```yaml
+gatewayConfig:
+  openshell.drivers.kubernetes:
+    supervisor_topology: gateway
+  openshell.supervisor.app_listener:
+    enabled: true
+    port: 9443
+    base_url: https://services.example.com
+  openshell.drivers.kubernetes.sandbox_runtime.app_listener:
+    tls_secret_name: openshell-app-tls
+proxy:
+  enabled: true
+  discovery:
+    clientTlsSecretName: openshell-proxy-client-tls
+    workspaces: [default]
+  gateway:
+    enabled: true
+    create: true
+    className: envoy
+```
+
+Omit `supervisor_topology` to use one dedicated supervisor per sandbox, as in
+[`ci/values-proxy-dedicated.yaml`](ci/values-proxy-dedicated.yaml). The proxy uses
+the same discovery API and application URLs for both topologies. Dedicated
+supervisors register their driver-verified Pod IP after binding the app listener;
+registration does not change their launch credentials or renewal.
+The chart grants proxy access in the configured sandbox namespace. For dedicated
+supervisors in managed or operator workspace namespaces, also allow ingress from
+the proxy Pods in those namespaces' NetworkPolicies on the application port.
+
+Install a Gateway API implementation with TLS passthrough and the TLSRoute CRD
+(Standard v1.5 or later, or an older experimental bundle serving `v1alpha2`),
+and set `className` to its GatewayClass. The chart creates a separate application
+Gateway and a wildcard TLSRoute pointing to one proxy Service. To attach to an
+existing Gateway, set `create: false`, `name`, optional `namespace`, and
+`sectionName` to its TLS passthrough listener. That Gateway must allow routes from
+the release namespace. Configure `*.services.example.com` DNS to its public
+address. The chart does not install a Gateway controller or create DNS records.
+For chart-created Gateways, `proxy.gateway.infrastructure` and
+`grpcRoute.gateway.infrastructure` pass through the standard Gateway API
+`spec.infrastructure` field. Use `parametersRef` to select platform-managed
+provider configuration for settings such as static IPs and source ranges; the
+chart does not create the referenced resource.
+The listener port defaults to the port in `app_listener.base_url`, or 443 when
+omitted. Set `proxy.gateway.port` only when external port mapping requires a
+different listener port; it does not change advertised URLs or the backend
+Service port. The chart prefers TLSRoute `v1`, falling back to `v1alpha2` only
+when cluster API discovery advertises that version alone. Offline rendering
+defaults to `v1`; pass `--api-versions gateway.networking.k8s.io/v1alpha2/TLSRoute`
+to render for an older cluster.
+
+```mermaid
+flowchart LR
+    Client[Application client] --> Gateway[Kubernetes Gateway: TLS passthrough]
+    Gateway -->|TLSRoute| Proxy[Envoy discovery proxy Service]
+    Proxy -->|Application TLS| Supervisor[Owning supervisor app listener]
+    Supervisor --> App[Sandbox service]
+    Control[OpenShell gateway] -. Authenticated discovery .-> Proxy
+```
+
+Application TLS terminates on supervisors; the proxy uses exact discovery SNI
+hostnames and does not process application HTTP. Application or ingress-provider
+authentication remains the operator's responsibility. Gateway-mediated routing
+keeps its independent chart default of disabled. The NetworkPolicies allow proxy
+discovery and supervisor app-port access. Restrict `proxy.networkPolicy.ingressFrom`
+to your Gateway implementation's data-plane pods when needed; its default accepts
+application traffic from cluster namespaces. Use `extraEgress` for a custom
+discovery endpoint or collector outside the chart's gateway/supervisor Pods.
+
+`proxy.discovery.workspaces` selects one or several workspaces. Set it to `[]`
+with `allWorkspaces: true` to include all current and future workspaces. These
+are consumer filters. The chart enables
+`openshell.gateway.mtls_auth.discovery_enabled`; the discovery identity may read
+snapshots and watches across the installation, with no user, operator, or
+application authority. Each replica uses one watch per selected workspace, or
+one all-workspaces watch. Size `gatewayConfig.openshell.gateway.auth.discovery`
+watch budgets for the consumer count.
+
+Supply `proxy.discovery.clientTlsSecretName`, containing `tls.crt` and `tls.key`
+for a client-authentication certificate with `OU=discovery`, signed by the
+gateway's trusted client CA. Issue and renew it using the existing
+[operator certificate process](https://docs.nvidia.com/openshell/latest/kubernetes/managing-certificates#issue-an-operator-client-certificate),
+replacing the operator OU with discovery. For cert-manager, apply the standalone
+Certificate manifest before installing the release; it can wait for the chart's
+CA Issuer to become ready. With another issuer, provision a matching trusted
+client CA using the chart's existing TLS configuration.
+
+The chart mounts the supplied Secret without `subPath`. The proxy reloads
+certificate/key files when its bounded discovery watch reconnects. Certificate
+issuance and renewal belong to cert-manager or another external issuer; the
+chart creates no discovery issuer, renewal Jobs, fingerprint grants, or extra
+gateway trust bundle. Proxy Pods have no Kubernetes API token or RBAC binding.
+
+Set `proxy.autoscaling.enabled=true` to enable the CPU HPA (requires Metrics
+Server). Set `proxy.resources.requests.cpu` explicitly, then size the bounds,
+CPU target, and resources together. Proxy resources are unset by default; the
+values comments suggest initial requests to tune from measurements. Proxy
+replicas have independent discovery caches. `proxy.routing` bounds routes and
+per-host connections; `proxy.maxConnections` bounds total connections per replica.
+`retainStaleRoutes: true` keeps accepted installations during transient discovery
+outages; explicit withdrawal and active authorization failures still revoke them.
+
+The generated bootstrap limits TLS inspection to five seconds and application
+TCP idleness to five minutes. For different timeouts, custom listeners, metrics,
+or other operational settings, provide a ConfigMap
+with an `envoy.yaml` key through `proxy.bootstrapConfigMapName`. Preserve the
+configured application/readiness ports and the credential paths shown in the
+generated bootstrap. Envoy's default admin port stays on loopback and is not
+published by the Service.
+
+### Additional destination CAs
+
+Create an operator-owned ConfigMap with a `ca.crt` key when sandboxes must reach
+TLS destinations signed by a private CA:
+
+```shell
+kubectl create configmap private-destination-ca -n openshell \
+  --from-file=ca.crt=/path/to/ca.crt
+```
+
+Then set the source ConfigMap name:
+
+```yaml
+supervisor:
+  network:
+    additionalCaConfigMapName: private-destination-ca
+```
+
+The chart mounts the source into the gateway and renders
+`[openshell.supervisor.network].additional_ca_bundle`. The gateway validates
+and normalizes the one certificate-only PEM bundle at startup. The Kubernetes
+driver creates a separate managed ConfigMap in each target sandbox namespace
+and mounts it only in the dedicated supervisor Pod at
+`/etc/openshell/tls/additional/ca-bundle.pem`. That supervisor receives the
+path through `--additional-ca-bundle` and folds the bundle into system roots.
+With the shared supervisor topology, the driver creates no ConfigMap; each
+sandbox generation's launch material carries the bundle to the shared
+supervisor.
+The configured roots augment default destination trust. They do not configure
+the corporate proxy, OIDC, or gateway callback mTLS trust.
+
+Changing only the source ConfigMap does not roll or reload the gateway. Restart
+the gateway, then recreate or restart affected sandboxes to use the new roots.
+Removing `additionalCaConfigMapName` removes the global TOML setting; newly
+created or recreated sandbox pods then have no additional-CA volume or mount.
+Existing running sandbox supervisors retain their startup trust until they are
+restarted or recreated.
+
+The driver creates one immutable, content-addressed ConfigMap generation in
+each target namespace. Names begin with
+`openshell-additional-ca-` and include DNS-safe hashes of the effective
+gateway ID and normalized bundle generation. Existing objects are accepted only
+when their ownership labels, generation annotation, immutability, and exact
+`ca.crt` data match; the driver never patches or updates them.
+
+Kubernetes cannot restrict `create` by `resourceNames`, and `resourceNames`
+cannot express the digest-bearing name prefix needed for `get`. Enabling this
+feature therefore gives the gateway/driver service account namespace-wide
+ConfigMap `get` and `create` permissions in shared mode. In managed/operator
+modes, the chart's ClusterRoleBinding makes those permissions cluster-wide for
+the bound service account. The chart does not grant ConfigMap `list`, `watch`,
+`patch`, `update`, or `delete`. Use a dedicated gateway service account and
+namespace-scoped bindings when this boundary matters. If you render the TOML
+setting outside this Helm value, grant `get` and `create` in every target
+sandbox namespace.
+
+Disabling the setting intentionally does not delete driver-managed generations:
+the gateway has no ConfigMap list/delete permissions, and an older object may
+still be referenced by a running or stopped sandbox. An operator with separate
+list/delete authority can inventory the gateway's generations by label:
+
+```shell
+kubectl -n <sandbox-namespace> get configmap \
+  -l 'openshell.ai/managed-by=openshell,openshell.ai/gateway-id=<effective-gateway-id>'
+```
+
+Before deleting a named generation, verify that no Sandbox resource or pod
+volume in that namespace references it. Delete only the confirmed unreferenced
+name; removing a referenced generation can make a later pod start or reschedule
+fail closed.
+
+A configured CA can authenticate every policy-permitted TLS endpoint with a
+matching certificate chain and hostname. Scope private CAs accordingly.
 
 ### Database backend
 
@@ -202,6 +503,36 @@ database is backed by a per-pod PVC:
 server:
   dbUrl: "sqlite:/var/openshell/openshell.db"
 ```
+
+#### Data PVC storage
+
+Size the gateway data claim, `openshell-data`, and select its StorageClass with
+`server.dataStorageSize` and `server.dataStorageClass`. Omitting both
+requests `1Gi` from the cluster's default StorageClass. Set
+`server.dataStorageClass` on clusters with no default StorageClass,
+otherwise the gateway PVC stays Pending. Both values are ignored under
+`workload.kind=deployment`, which mounts no PVC.
+
+```yaml
+server:
+  dataStorageSize: 20Gi
+  dataStorageClass: fast-ssd
+```
+
+`volumeClaimTemplates` is immutable, so set both at install time. To grow an
+existing claim, expand it in place when its StorageClass allows expansion, then
+recreate the StatefulSet so its template matches:
+
+```shell
+kubectl -n openshell patch pvc openshell-data-openshell-0 \
+  -p '{"spec":{"resources":{"requests":{"storage":"20Gi"}}}}'
+kubectl -n openshell delete statefulset openshell --cascade=orphan
+helm upgrade openshell oci://quay.io/ai-openshell/charts/openshell --version <installed-version> \
+  --reuse-values -n openshell --set server.dataStorageSize=20Gi
+```
+
+A recreated StatefulSet re-adopts existing claims unchanged, so changing
+StorageClass means copying the data to a new claim.
 
 #### External PostgreSQL
 
@@ -221,7 +552,7 @@ kubectl create secret generic my-pg-credentials -n openshell \
 Then install the chart pointing at that Secret:
 
 ```bash
-helm install openshell oci://ghcr.io/nvidia/openshell/helm-chart --version <version> \
+helm install openshell oci://quay.io/ai-openshell/charts/openshell --version <version> \
   -n openshell \
   --set workload.kind=deployment \
   --set server.externalDbSecret=my-pg-credentials
@@ -240,9 +571,37 @@ database. The chart creates a retained Kubernetes Secret with the shared
 key-encryption key and injects that key into every gateway pod, so the same
 default works for single-replica and external database-backed HA deployments.
 
-Use `kubernetes-secrets` or `vault` instead when credentials should live in a
-cluster or external secret backend. Enabling one external credential driver
-disables the default credential-storage key-encryption key Secret and env injection.
+Use `gatewayConfig` to select `kubernetes-secrets` or `vault` when credentials
+should live in a cluster or external secret backend. Selecting an external
+credential driver disables the default credential-storage key-encryption-key
+Secret and environment injection. The map is rendered directly as gateway TOML,
+so it uses the gateway's snake_case field names:
+
+```yaml
+gatewayConfig:
+  openshell.gateway:
+    credential_drivers:
+      - vault
+  openshell.credential_drivers.vault:
+    address: https://vault.vault.svc.cluster.local:8200
+    mount: secret
+    kv_version: "2"
+    auth_method: kubernetes
+    role: openshell-gateway
+```
+
+> `gatewayConfig` must contain only non-secret values. Helm serializes unknown
+> fields generically and cannot determine whether an arbitrary string, such as
+> `api_token`, is confidential. Do not put passwords, tokens, private keys,
+> database URLs, or other secret material in this map. Use Secret-backed
+> environment variables, files, volumes, or gateway credential drivers instead.
+> The chart rejects known unsafe forms such as `database_url`, inline URL
+> credentials, and PEM private keys; it is not a general secret scanner.
+
+For the Kubernetes Secret driver, use
+`openshell.credential_drivers.kubernetes-secrets.namespace` in the same map.
+The chart derives any required RBAC from the selected driver; use a dedicated
+namespace to limit access to OpenShell-managed Secrets.
 
 #### OpenShift
 
@@ -276,6 +635,128 @@ DNS name while connecting directly to the owning pod. Custom TLS Secrets must
 include that Service DNS name in the server certificate and provide the CA and
 client credentials configured by `server.tls`.
 
+Set `autoscaling.enabled=true` to render an `autoscaling/v2`
+HorizontalPodAutoscaler for the gateway workload. The Deployment or
+StatefulSet then omits `spec.replicas`, and the chart applies its
+multi-replica checks to `autoscaling.maxReplicas`. CPU and memory targets
+need a matching `resources.requests` entry, or a `resources.limits` entry,
+which Kubernetes copies into the request. Add custom metrics from a metrics
+adapter with `autoscaling.metrics`. See the
+[High Availability guide](https://docs.nvidia.com/openshell/latest/kubernetes/high-availability)
+for the metrics to scale and alert on.
+
+Enabling autoscaling on an existing release removes `spec.replicas` from the
+workload in that upgrade. Kubernetes can reset the workload to one replica
+until the HPA scales it back to at least `autoscaling.minReplicas`, which
+disconnects supervisor sessions from the other gateway pods; they reconnect to the remaining replica. Enable autoscaling
+when you install the chart, or during a maintenance window. On an existing
+release, upgrade with `--reset-then-reuse-values`, which needs Helm 3.14 or
+later. With an older Helm, save the values with
+`helm get values <release> -o yaml > values.yaml` and upgrade with
+`--reset-values -f values.yaml`. `--reuse-values` keeps the
+previous chart version's defaults, which lack the autoscaling values,
+including the scale-down `behavior`, when that release predates them. For background, refer to
+[Migrating Deployments and StatefulSets to horizontal autoscaling](https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/#migrating-deployments-and-statefulsets-to-horizontal-autoscaling).
+Disabling autoscaling renders `spec.replicas` from `replicaCount` again,
+which defaults to 1, so set `replicaCount` to the replica count you want in
+that upgrade.
+
+Set `supervisor.autoscaling.enabled=true` with the shared supervisor topology
+to autoscale its Deployment independently of the gateway. It uses average
+memory per Pod (`supervisor.autoscaling.targetMemoryAverageValue`, default
+`512Mi`) through the resource metrics API, usually provided by Metrics Server.
+Defaults keep two to four members and remove at most one member every two
+minutes after a five-minute stabilization window. The HPA owns replicas, so
+`supervisor.replicas` is ignored. Enabling it on an existing Deployment has
+the same temporary reset-to-one risk described above; pick up new defaults
+with `--reset-then-reuse-values`. When disabling it, set `supervisor.replicas`
+explicitly. Existing sandboxes stay on their owners when scaling up, and
+memory-based scaling does not guarantee spare capacity for handoff. See the
+[shared supervisor autoscaling guide](https://docs.nvidia.com/openshell/latest/kubernetes/high-availability#autoscale-shared-supervisors-by-memory).
+
+Set `supervisor_topology: node` in `gatewayConfig.openshell.drivers.kubernetes`
+to run one shared supervisor per node as a DaemonSet. See the
+[per-node supervisor guide](https://docs.nvidia.com/openshell/latest/kubernetes/high-availability#run-one-supervisor-per-node).
+
+Select `autoscaling.provider: keda` for gateway CPU/memory scaling in any
+supervisor topology. Gateway capacity scaling defaults to 75% for shared
+supervisors; set `autoscaling.targetCapacityUtilizationPercentage: null` to
+disable that trigger. The chart automatically omits it for dedicated
+supervisors. Dedicated supervisors remain gateway-managed; node DaemonSets follow
+their eligible nodes. Neither gets a supervisor autoscaler.
+For a shared supervisor Deployment, `supervisor.autoscaling.provider: keda`
+combines its resource and capacity targets with membership guarding.
+Install KEDA, Prometheus, and Metrics Server separately.
+Set `keda.prometheus.serverAddress` and preserve the scraper labels
+described in the [KEDA autoscaling guide](https://docs.nvidia.com/openshell/latest/kubernetes/high-availability#autoscale-on-cpu-memory-and-capacity-with-keda).
+The shared supervisor Deployment capacity target also defaults to 75%.
+KEDA owns the HPAs, and the chart omits
+its native HPAs. Scale-down waits for settled OpenShell membership and enough
+live capacity to remove one member, including when shared topologies disable
+the gateway capacity trigger; KEDA policies must remove at most one Pod
+per period. The autoscaling guide describes the required observation interval.
+Scaling follows the cluster's standard HPA tolerance. With the usual 10%
+tolerance, a 75% capacity target starts scale-up above approximately 82.5%.
+
+The default `provider: hpa` remains available without KEDA or Prometheus and
+uses CPU/memory resource metrics only. Both providers support CPU utilization
+and absolute memory targets; gateways also support memory utilization. Set a
+target to null to disable it. When falling back to the native gateway HPA,
+keep supervisor bounds within the minimum gateway count's capacity.
+
+## Secure metrics scraping
+
+Metrics are enabled by default on `service.metricsPort: 9090`. Set
+`metrics.enabled=false` to disable the dedicated listener and its container
+and Service ports while retaining the configured port. This does not disable
+OpenTelemetry export. `service.metricsPort` must remain an integer from 1 to
+65535, even when metrics are disabled.
+
+The dedicated metrics endpoint is plaintext by default for compatibility with
+existing Prometheus deployments. Enable `metrics.tls.enabled` to serve it over
+HTTPS; this requires `metrics.enabled=true`. The initial implementation uses
+operator-provided Kubernetes Secrets; it does not generate metrics PKI or
+create a `ServiceMonitor`.
+
+A metrics TLS Secret that exists with malformed contents leaves the metrics
+listener disabled at startup while the gateway keeps serving; it never falls
+back to plaintext. A Secret that is missing entirely, or a client CA Secret
+without a `ca.crt` key, never reaches the gateway: kubelet fails the
+non-optional volume mounts and the pod does not start (`FailedMount`).
+Correct the Secret and restart the gateway to restore scraping.
+
+```yaml
+metrics:
+  tls:
+    enabled: true
+    # Empty uses server.tls.certSecretName instead.
+    certSecretName: openshell-metrics-server-tls
+    clientCaSecretName: openshell-metrics-scraper-ca
+    requireClientCert: true
+```
+
+The server Secret must provide `tls.crt` and `tls.key`; the scraper CA Secret
+must provide `ca.crt`. When `requireClientCert` is true, the chart rejects a
+render without `clientCaSecretName`. The metrics client CA must be separate
+from the gateway client credentials: sandbox workloads receive them for the
+control plane, and trusting that CA on the metrics listener would grant those
+workloads scraping access. The chart fails the render when
+`metrics.tls.clientCaSecretName` reuses `server.tls.clientCaSecretName` or
+`server.tls.clientTlsSecretName` (the sandbox client Secret; certgen seeds it
+with the gateway CA when the chart manages PKI). The comparison is by Secret
+name only; the chart cannot detect a different Secret holding the same CA.
+
+The metrics server certificate may reuse the gateway server TLS Secret when its
+SANs cover the Service DNS name used by the scraper. The gateway reloads valid
+certificate changes in place and preserves the last known-good configuration on
+an invalid replacement. Logs and OCSF events identify these reloads with
+`listener=metrics`.
+
+Configure your monitoring resource separately. A Prometheus Operator
+`ServiceMonitor` or `PodMonitor` that uses mTLS must reference its client
+certificate, key, and CA from Secrets in the monitoring resource's namespace.
+Do not disable server verification with `insecureSkipVerify`.
+
 ## Secret bootstrap
 
 By default, a pre-install/pre-upgrade hook Job runs `openshell-gateway generate-certs`
@@ -290,14 +771,28 @@ sandbox JWT signing Secret. This precedence applies even if
 external non-cert-manager TLS source manages TLS and you pre-create the sandbox
 JWT signing Secret.
 
+Operator mTLS gives an operator application or user an administrative principal
+for managing the OpenShell gateway across all workspaces. Use a client
+certificate with exact `OU=operator` and client authentication usage, signed by
+a CA trusted by the gateway's configured client CA bundle. Enable authentication through
+`gatewayConfig["openshell.gateway.mtls_auth"].operator_enabled=true`.
+See [mTLS operators](https://docs.nvidia.com/openshell/latest/how-it-works/gateways/authentication#mtls-operators)
+for authentication requirements, or
+[Managing Certificates](https://docs.nvidia.com/openshell/latest/kubernetes/managing-certificates#issue-an-operator-client-certificate)
+for an example using cert-manager to issue and renew the certificate.
+
 ## SPIFFE/SPIRE provider token grants
 
-Set `server.providerTokenGrants.spiffe.enabled=true` to let the gateway and
-sandbox supervisors use SPIFFE JWT-SVIDs for dynamic provider token grants. The
-chart keeps supervisor-to-gateway authentication on gateway-minted sandbox JWTs,
-mounts the SPIFFE CSI socket into the gateway pod, exports
-`OPENSHELL_GATEWAY_SPIFFE_WORKLOAD_API_SOCKET`, and passes the socket path to
-the Kubernetes driver so sandbox pods can mount the same socket.
+Set `gatewayConfig.openshell.drivers.kubernetes.provider_spiffe_workload_api_socket_path`
+to let dedicated sandbox supervisors use SPIFFE JWT-SVIDs for dynamic provider token
+grants. The chart keeps supervisor-to-gateway authentication on gateway-minted
+sandbox JWTs and passes the configured socket path to the Kubernetes driver.
+
+```yaml
+gatewayConfig:
+  openshell.drivers.kubernetes:
+    provider_spiffe_workload_api_socket_path: /spiffe-workload-api/spire-agent.sock
+```
 
 For local development, uncomment the SPIRE Helm releases in `skaffold.yaml` and
 add `ci/values-spire.yaml` to the OpenShell release values files.
@@ -305,6 +800,32 @@ add `ci/values-spire.yaml` to the OpenShell release values files.
 The gateway verifies supervisor JWT-SVIDs with JWT bundles fetched from the
 SPIFFE Workload API, so this path does not require access to the SPIRE OIDC
 discovery endpoint or its TLS CA.
+
+Shared supervisors use the gateway's SPIFFE broker for both topologies.
+To use it with dedicated supervisors, enable gateway TLS, use an HTTPS
+`grpc_endpoint`, remove the supervisor socket setting
+and select `gateway` explicitly. Configuring the broker alone leaves dedicated
+supervisors on the Workload API. Explicit `workload_api` requires the socket.
+
+```yaml
+gatewayConfig:
+  openshell.drivers.kubernetes:
+    provider_spiffe_identity_source: gateway
+  openshell.gateway.spiffe_broker:
+    spiffe_id_prefix: spiffe://example.org/openshell
+    endpoint: https://spire-broker.spire.svc:8443
+    server_spiffe_id_prefix: spiffe://example.org/spire/agent/k8s_psat/cluster
+    workload_api_socket_path: /spiffe-workload-api/spire-agent.sock
+```
+
+Only the gateway mounts the CSI socket and calls token endpoints in this mode.
+Restart existing sandboxes to apply the selection.
+Set `node_local_port: 8443` instead of `endpoint` to use the gateway's local
+agent directly. The chart injects its node address from `status.hostIP`;
+the agent must expose its Broker port on that address. This path needs no
+Broker Service. See
+[gateway configuration](https://docs.nvidia.com/openshell/how-it-works/gateways/configuration#sandbox-identity-through-the-spiffe-broker-api)
+for peer identity policies, multi-node registrations, and authorization.
 
 {{ template "chart.valuesSection" . }}
 {{ template "helm-docs.versionFooter" . }}

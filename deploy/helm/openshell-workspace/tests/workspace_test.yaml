@@ -12,6 +12,38 @@ release:
   namespace: app-a
 
 tests:
+  - it: requires no Secret reads for warm pool creation recovery or draining
+    template: templates/role.yaml
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["secrets"]
+            verbs: ["create", "delete"]
+
+  - it: grants supervisor lifecycle and complete stopped-update pod inspection
+    template: templates/role.yaml
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["pods"]
+            verbs: ["create", "delete", "get", "list", "patch", "watch"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["services"]
+            verbs: ["create", "get"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["networking.k8s.io"]
+            resources: ["networkpolicies"]
+            verbs: ["create", "get"]
+
   - it: creates the workspace role in the release namespace
     template: templates/role.yaml
     asserts:
@@ -49,6 +81,38 @@ tests:
           content:
             apiGroups: [""]
             resources: ["persistentvolumeclaims"]
+            verbs: ["get"]
+
+  - it: grants Secret admission reads only when caller image-pull Secrets are enabled
+    template: templates/role.yaml
+    set:
+      gateway.allowDriverConfig: true
+      gateway.allowDriverConfigImagePullSecrets: true
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["secrets"]
+            verbs: ["get"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["secrets"]
+            verbs: ["create", "delete"]
+
+  - it: withholds Secret admission reads when caller driver config is disabled
+    template: templates/role.yaml
+    set:
+      gateway.allowDriverConfig: false
+      gateway.allowDriverConfigImagePullSecrets: true
+    asserts:
+      - notContains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["secrets"]
             verbs: ["get"]
 
   - it: grants generation Secret lifecycle and names no Secrets

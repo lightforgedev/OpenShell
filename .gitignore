@@ -4,7 +4,6 @@
 
 # Build output
 /target/
-e2e/rust/target/
 target/
 
 # Test result artifacts (JUnit XML, etc.)
@@ -53,7 +52,6 @@ share/python-wheels/
 *.egg
 MANIFEST
 
-python/*.data
 
 # Virtual environments
 .venv/
@@ -104,10 +102,6 @@ dmypy.json
 # Cython debug symbols
 cython_debug/
 
-# Generated Python protobuf stubs (keep package marker)
-python/openshell/_proto/*
-!python/openshell/_proto/__init__.py
-
 # =============================================================================
 # IDE / Editor
 # =============================================================================
@@ -146,10 +140,13 @@ tramp
 # =============================================================================
 
 # Local agent state and configuration
+/docs/superpowers/
 .codex/
 .pi/
-.claude/settings.local.json
-.claude/worktrees/
+# Track only the link Claude Code needs to find `.agents/skills`.
+.claude/*
+!.claude/skills
+.opencode/
 
 # =============================================================================
 # OS
@@ -187,10 +184,7 @@ logs/
 tmp/
 temp/
 *.tmp
-e2e/gpu/images/.build/
-
-# Ansible Galaxy roles
-/tests/ansible/.roles/
+tests/suites/features/gpu/images/.build/
 
 # Secrets/credentials (should never be committed)
 *.pem
@@ -216,13 +210,14 @@ deploy/helm/openshell/charts/
 # SBOM generated output (JSON, CSV) — release artifacts, not committed
 deploy/sbom/output/
 
-# Debian package build output (default OPENSHELL_OUTPUT_DIR for tasks/scripts/package-deb.sh)
+# Local build and test output (for example artifacts/test-results from tests/runner)
 artifacts/
 
 # Local mise settings
 mise.local.toml
 
 # Ignore plans for now
+/plans
 architecture/plans
 
 rfc.md
@@ -245,3 +240,7 @@ scripts/lint-mermaid/node_modules/
 # Nix
 /result
 /result-*
+
+# Local triage-duty reports, checkpoint, actions, and inbox
+/.agents/triage-duty/
+.opencode-memory.md

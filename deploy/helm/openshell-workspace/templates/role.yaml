@@ -42,7 +42,20 @@ rules:
     resources:
       - pods
     verbs:
+      - create
+      - delete
       - get
+      # Updates must rule out every remaining workload Pod, including Pods
+      # identified only by owner UID or the controller's recorded name.
+      - list
+      - patch
+      - watch
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["create", "get"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["create", "get"]
   # Generation-scoped sandbox bootstrap Secrets.
   - apiGroups:
       - ""
@@ -51,3 +64,14 @@ rules:
     verbs:
       - create
       - delete
+  {{- if and .Values.gateway.allowDriverConfig .Values.gateway.allowDriverConfigImagePullSecrets }}
+  # Admission of caller-selected image-pull Secrets requires get on Secrets.
+  # Kubernetes RBAC cannot restrict this to metadata: a get returns the full
+  # data of every Secret in this namespace. Gated on both flags because the
+  # selection travels in driver config (allowDriverConfig) and this additionally
+  # widens read access to Secrets (allowDriverConfigImagePullSecrets). To limit
+  # blast radius, keep this namespace separate from the gateway's own Secrets.
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get"]
+  {{- end }}

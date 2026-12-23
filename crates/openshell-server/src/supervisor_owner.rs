@@ -3,23 +3,85 @@
 
 //! Shared supervisor-session ownership index for HA gateway replicas.
 
-use crate::persistence::{PersistenceError, Store, WriteCondition};
+use crate::persistence::{AtomicWrite, ObjectRecord, PersistenceError, Store, WriteCondition};
+use openshell_core::jwt::CredentialEpoch;
+use openshell_core::proto::Sandbox;
 use openshell_core::time::now_ms;
+use openshell_core::{GetResourceVersion, SetResourceVersion};
+use prost::Message as _;
 use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
-const OWNER_OBJECT_TYPE: &str = "supervisor_session_owner";
+pub const OWNER_OBJECT_TYPE: &str = "supervisor_session_owner";
+
+/// Last admitted process claim, retained after its control session disappears.
+pub const SUPERVISOR_INSTANCE_ANNOTATION: &str = "internal.openshell.ai/supervisor-instance";
+const SUPERVISOR_FENCE_WRITES_ANNOTATION: &str = "internal.openshell.ai/supervisor-fence-writes";
 
 pub const OWNER_TTL: Duration = Duration::from_secs(45);
+
+const PUBLISH_ATTEMPTS: u32 = 3;
 
 fn owner_object_id(sandbox_id: &str) -> String {
     format!("supervisor-owner:{sandbox_id}")
 }
 
+fn fence_writes(sandbox: &Sandbox) -> Option<u64> {
+    sandbox
+        .metadata
+        .as_ref()
+        .and_then(|meta| meta.annotations.get(SUPERVISOR_FENCE_WRITES_ANNOTATION))
+        .map_or(Some(0), |count| count.parse().ok())
+}
+
+pub fn copy_sandbox_fence(target: &mut Sandbox, source: &Sandbox) {
+    for key in [
+        SUPERVISOR_INSTANCE_ANNOTATION,
+        SUPERVISOR_FENCE_WRITES_ANNOTATION,
+    ] {
+        if let Some(value) = source
+            .metadata
+            .as_ref()
+            .and_then(|meta| meta.annotations.get(key))
+        {
+            target
+                .metadata
+                .get_or_insert_with(Default::default)
+                .annotations
+                .insert(key.into(), value.clone());
+        } else if let Some(meta) = target.metadata.as_mut() {
+            meta.annotations.remove(key);
+        }
+    }
+}
+
+/// True when each intervening sandbox version came from a fence write and the
+/// rest of the transition still matches, even if the original process returned.
+pub fn only_sandbox_fence_changed(owned: &Sandbox, latest: &Sandbox) -> bool {
+    let latest_version = latest.get_resource_version();
+    let version_delta = latest_version.checked_sub(owned.get_resource_version());
+    let fence_delta = fence_writes(latest)
+        .zip(fence_writes(owned))
+        .and_then(|(latest, owned)| latest.checked_sub(owned));
+    if !matches!(version_delta, Some(1..)) || version_delta != fence_delta {
+        return false;
+    }
+    let mut expected = owned.clone();
+    expected.set_resource_version(latest_version);
+    copy_sandbox_fence(&mut expected, latest);
+    expected == *latest
+}
+
 #[derive(Debug, Error)]
 pub enum OwnerError {
+    #[error(
+        "supervisor instance_id must be nonempty and at most {} bytes",
+        crate::grpc::MAX_MAP_VALUE_LEN
+    )]
+    InvalidInstanceId,
     #[error("supervisor session is owned by another active gateway replica")]
     AlreadyOwned,
     #[error("supervisor owner record CAS conflict")]
@@ -42,9 +104,23 @@ struct OwnerPayload {
     session_id: String,
     supervisor_instance_id: String,
     connection_epoch: u64,
+    /// Ownership term: the credential epoch of the session's bearer. 0, as
+    /// in records written by older gateways, means unknown.
+    #[serde(default)]
+    auth_epoch: u64,
     owner_replica_id: String,
     owner_peer_endpoint: String,
     connected_at_ms: i64,
+}
+
+/// Marks an owner record written by a gateway that advertises no peer endpoint.
+/// Only that gateway can serve such a session, so no peer should dial it.
+pub const LOCAL_OWNER_ENDPOINT_SCHEME: &str = "local://";
+
+/// `endpoint`, unless it is empty or a `local://` placeholder that no other
+/// replica can dial.
+pub fn dialable_peer_endpoint(endpoint: &str) -> Option<&str> {
+    (!endpoint.is_empty() && !endpoint.starts_with(LOCAL_OWNER_ENDPOINT_SCHEME)).then_some(endpoint)
 }
 
 #[derive(Debug, Clone)]
@@ -52,6 +128,8 @@ pub struct OwnerRecord {
     pub session_id: String,
     pub supervisor_instance_id: String,
     pub connection_epoch: u64,
+    /// The owning session's ownership term, when known.
+    pub auth_epoch: Option<CredentialEpoch>,
     pub owner_replica_id: String,
     pub owner_peer_endpoint: String,
     #[allow(dead_code)]
@@ -66,6 +144,11 @@ impl OwnerRecord {
         let ttl_ms = i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX);
         now_ms().saturating_sub(self.updated_at_ms).max(0) < ttl_ms
     }
+
+    /// The endpoint other replicas dial to reach this owner, if it has one.
+    pub fn peer_endpoint(&self) -> Option<&str> {
+        dialable_peer_endpoint(&self.owner_peer_endpoint)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -74,8 +157,10 @@ pub struct OwnerGuard {
     pub session_id: String,
     pub supervisor_instance_id: String,
     pub connection_epoch: u64,
+    pub auth_epoch: Option<CredentialEpoch>,
     pub owner_replica_id: String,
     pub owner_peer_endpoint: String,
+    pub(crate) sandbox_fence_changed: bool,
     connected_at_ms: i64,
     resource_version: u64,
     last_renewed_at: Instant,
@@ -99,6 +184,8 @@ impl SupervisorOwnerIndex {
         Self { store, ttl }
     }
 
+    /// Publish ownership for a session whose term is unknown.
+    #[cfg(test)]
     pub async fn publish(
         &self,
         sandbox_id: &str,
@@ -108,42 +195,89 @@ impl SupervisorOwnerIndex {
         owner_replica_id: &str,
         owner_peer_endpoint: &str,
     ) -> Result<OwnerGuard, OwnerError> {
+        self.publish_term(
+            sandbox_id,
+            session_id,
+            supervisor_instance_id,
+            connection_epoch,
+            None,
+            owner_replica_id,
+            owner_peer_endpoint,
+        )
+        .await
+    }
+
+    /// Publish ownership of `sandbox_id` for a session of ownership term
+    /// `auth_epoch`, the credential epoch of its bearer.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn publish_term(
+        &self,
+        sandbox_id: &str,
+        session_id: &str,
+        supervisor_instance_id: &str,
+        connection_epoch: u64,
+        auth_epoch: Option<CredentialEpoch>,
+        owner_replica_id: &str,
+        owner_peer_endpoint: &str,
+    ) -> Result<OwnerGuard, OwnerError> {
+        if supervisor_instance_id.is_empty()
+            || supervisor_instance_id.len() > crate::grpc::MAX_MAP_VALUE_LEN
+        {
+            return Err(OwnerError::InvalidInstanceId);
+        }
         let connected_at_ms = now_ms();
         let payload = OwnerPayload {
             sandbox_id: sandbox_id.to_string(),
             session_id: session_id.to_string(),
             supervisor_instance_id: supervisor_instance_id.to_string(),
             connection_epoch,
+            auth_epoch: auth_epoch.map_or(0, CredentialEpoch::get),
             owner_replica_id: owner_replica_id.to_string(),
             owner_peer_endpoint: owner_peer_endpoint.to_string(),
             connected_at_ms,
         };
 
-        let condition = match self.read(sandbox_id).await? {
-            None => WriteCondition::MustCreate,
-            Some(existing)
-                if can_supersede(
-                    &existing,
-                    supervisor_instance_id,
-                    connection_epoch,
-                    self.ttl,
-                ) =>
+        // A previous owner releasing its record between our read and write
+        // (as a replica does while handing sessions off on shutdown) shows up
+        // as a conflict; re-read and decide again.
+        let mut attempts = 0;
+        let (resource_version, sandbox_fence_changed) = loop {
+            attempts += 1;
+            let sandbox = self.store.get("sandbox", sandbox_id).await?;
+            let expected_version = match self.read(sandbox_id).await? {
+                None => None,
+                Some(existing)
+                    if can_supersede(
+                        &existing,
+                        supervisor_instance_id,
+                        connection_epoch,
+                        auth_epoch,
+                        self.ttl,
+                    ) =>
+                {
+                    Some(existing.resource_version)
+                }
+                Some(_) => return Err(OwnerError::AlreadyOwned),
+            };
+            match self
+                .publish_payload(sandbox_id, &payload, expected_version, sandbox)
+                .await
             {
-                WriteCondition::MatchResourceVersion(existing.resource_version)
+                Err(OwnerError::Conflict) if attempts < PUBLISH_ATTEMPTS => {}
+                other => break other?,
             }
-            Some(_) => return Err(OwnerError::AlreadyOwned),
         };
-
-        let result = self.write_payload(sandbox_id, &payload, condition).await?;
         Ok(OwnerGuard {
             sandbox_id: sandbox_id.to_string(),
             session_id: session_id.to_string(),
             supervisor_instance_id: supervisor_instance_id.to_string(),
             connection_epoch,
+            auth_epoch,
             owner_replica_id: owner_replica_id.to_string(),
             owner_peer_endpoint: owner_peer_endpoint.to_string(),
+            sandbox_fence_changed,
             connected_at_ms,
-            resource_version: result.resource_version,
+            resource_version,
             last_renewed_at: Instant::now(),
         })
     }
@@ -154,6 +288,7 @@ impl SupervisorOwnerIndex {
             session_id: guard.session_id.clone(),
             supervisor_instance_id: guard.supervisor_instance_id.clone(),
             connection_epoch: guard.connection_epoch,
+            auth_epoch: guard.auth_epoch.map_or(0, CredentialEpoch::get),
             owner_replica_id: guard.owner_replica_id.clone(),
             owner_peer_endpoint: guard.owner_peer_endpoint.clone(),
             connected_at_ms: guard.connected_at_ms,
@@ -253,18 +388,94 @@ impl SupervisorOwnerIndex {
             return Ok(None);
         };
 
-        let payload: OwnerPayload = serde_json::from_slice(&record.payload)
-            .map_err(|err| PersistenceError::Decode(err.to_string()))?;
-        Ok(Some(OwnerRecord {
-            session_id: payload.session_id,
-            supervisor_instance_id: payload.supervisor_instance_id,
-            connection_epoch: payload.connection_epoch,
-            owner_replica_id: payload.owner_replica_id,
-            owner_peer_endpoint: payload.owner_peer_endpoint,
-            connected_at_ms: payload.connected_at_ms,
-            updated_at_ms: record.updated_at_ms,
-            resource_version: record.resource_version,
-        }))
+        Ok(Some(decode_owner_record(&record)?.1))
+    }
+
+    async fn publish_payload(
+        &self,
+        sandbox_id: &str,
+        payload: &OwnerPayload,
+        expected_version: Option<u64>,
+        sandbox: Option<ObjectRecord>,
+    ) -> Result<(u64, bool), OwnerError> {
+        let Some(record) = sandbox else {
+            let condition = expected_version.map_or(
+                WriteCondition::MustCreate,
+                WriteCondition::MatchResourceVersion,
+            );
+            let result = self.write_payload(sandbox_id, payload, condition).await?;
+            return Ok((result.resource_version, false));
+        };
+        let sandbox_version = record.resource_version;
+        let mut sandbox: Sandbox = crate::persistence::decode_record(record)?;
+        let fence_changed = sandbox
+            .metadata
+            .as_ref()
+            .and_then(|meta| meta.annotations.get(SUPERVISOR_INSTANCE_ANNOTATION))
+            != Some(&payload.supervisor_instance_id);
+        let fence = if fence_changed {
+            let writes = fence_writes(&sandbox)
+                .and_then(|count| count.checked_add(1))
+                .ok_or_else(|| {
+                    PersistenceError::Decode("invalid supervisor fence write count".into())
+                })?;
+            let annotations = &mut sandbox
+                .metadata
+                .get_or_insert_with(Default::default)
+                .annotations;
+            annotations.insert(
+                SUPERVISOR_INSTANCE_ANNOTATION.into(),
+                payload.supervisor_instance_id.clone(),
+            );
+            annotations.insert(
+                SUPERVISOR_FENCE_WRITES_ANNOTATION.into(),
+                writes.to_string(),
+            );
+            AtomicWrite::Update {
+                object_type: "sandbox".into(),
+                id: sandbox_id.into(),
+                payload: sandbox.encode_to_vec(),
+                expected_version: sandbox_version,
+            }
+        } else {
+            AtomicWrite::CheckVersion {
+                object_type: "sandbox".into(),
+                id: sandbox_id.into(),
+                expected_version: sandbox_version,
+            }
+        };
+        let bytes =
+            serde_json::to_vec(payload).map_err(|err| PersistenceError::Encode(err.to_string()))?;
+        let owner = match expected_version {
+            Some(expected_version) => AtomicWrite::Update {
+                object_type: OWNER_OBJECT_TYPE.into(),
+                id: owner_object_id(sandbox_id),
+                payload: bytes,
+                expected_version,
+            },
+            None => AtomicWrite::Create {
+                object_type: OWNER_OBJECT_TYPE.into(),
+                id: owner_object_id(sandbox_id),
+                name: sandbox_id.into(),
+                workspace: String::new(),
+                payload: bytes,
+            },
+        };
+        // Publishing a replacement and fencing its predecessor must be one
+        // commit, including when setup fails before the process becomes Ready.
+        // Heartbeat renewals only update the owner row.
+        match self.store.write_atomically(&[owner, fence]).await {
+            Ok(mut results) => Ok((
+                results
+                    .remove(0)
+                    .expect("owner publication writes a record")
+                    .resource_version,
+                fence_changed,
+            )),
+            Err(PersistenceError::UniqueViolation { .. }) => Err(OwnerError::AlreadyOwned),
+            Err(PersistenceError::Conflict { .. }) => Err(OwnerError::Conflict),
+            Err(error) => Err(OwnerError::Store(error)),
+        }
     }
 
     async fn write_payload(
@@ -297,18 +508,66 @@ impl SupervisorOwnerIndex {
     }
 }
 
-fn can_supersede(
+pub fn decode_owner_record(record: &ObjectRecord) -> Result<(String, OwnerRecord), OwnerError> {
+    let payload: OwnerPayload = serde_json::from_slice(&record.payload)
+        .map_err(|err| PersistenceError::Decode(err.to_string()))?;
+    if payload.sandbox_id != record.name || record.id != owner_object_id(&payload.sandbox_id) {
+        return Err(OwnerError::Store(PersistenceError::Decode(
+            "supervisor owner identity mismatch".to_string(),
+        )));
+    }
+    Ok((
+        payload.sandbox_id,
+        OwnerRecord {
+            session_id: payload.session_id,
+            supervisor_instance_id: payload.supervisor_instance_id,
+            connection_epoch: payload.connection_epoch,
+            auth_epoch: CredentialEpoch::new(payload.auth_epoch).ok(),
+            owner_replica_id: payload.owner_replica_id,
+            owner_peer_endpoint: payload.owner_peer_endpoint,
+            connected_at_ms: payload.connected_at_ms,
+            updated_at_ms: record.updated_at_ms,
+            resource_version: record.resource_version,
+        },
+    ))
+}
+
+/// How ownership term `claimed` orders against `current`. Terms are ordered
+/// only when both are known.
+pub fn term_order(
+    claimed: Option<CredentialEpoch>,
+    current: Option<CredentialEpoch>,
+) -> Option<Ordering> {
+    claimed
+        .zip(current)
+        .map(|(claimed, current)| claimed.cmp(&current))
+}
+
+/// Whether a session may replace `existing` as its sandbox's owner.
+///
+/// A stale record yields to any session. A fresh record yields at once to a
+/// later ownership term, whichever supervisor process holds it, and never to
+/// an earlier one; a restart's new generation and a takeover both advance the
+/// term. Within a term, or where either term is unknown, only a reconnect of
+/// the same supervisor instance replaces it.
+pub fn can_supersede(
     existing: &OwnerRecord,
     supervisor_instance_id: &str,
     connection_epoch: u64,
+    auth_epoch: Option<CredentialEpoch>,
     ttl: Duration,
 ) -> bool {
     if !existing.is_fresh(ttl) {
         return true;
     }
-
-    existing.supervisor_instance_id == supervisor_instance_id
-        && connection_epoch > existing.connection_epoch
+    match term_order(auth_epoch, existing.auth_epoch) {
+        Some(Ordering::Greater) => true,
+        Some(Ordering::Less) => false,
+        Some(Ordering::Equal) | None => {
+            existing.supervisor_instance_id == supervisor_instance_id
+                && connection_epoch > existing.connection_epoch
+        }
+    }
 }
 
 #[cfg(test)]
@@ -320,11 +579,28 @@ mod tests {
         SupervisorOwnerIndex::new(store, ttl)
     }
 
+    async fn seed_sandbox(index: &SupervisorOwnerIndex) {
+        index
+            .store
+            .put_message(&Sandbox {
+                metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
+                    id: "sbx".into(),
+                    name: "sbx".into(),
+                    workspace: "default".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+
     fn record_updated_at(updated_at_ms: i64) -> OwnerRecord {
         OwnerRecord {
             session_id: "s1".to_string(),
             supervisor_instance_id: "inst".to_string(),
             connection_epoch: 1,
+            auth_epoch: None,
             owner_replica_id: "gw-1".to_string(),
             owner_peer_endpoint: "https://gw-1".to_string(),
             connected_at_ms: 0,
@@ -337,11 +613,49 @@ mod tests {
         i64::try_from(OWNER_TTL.as_millis()).unwrap()
     }
 
+    fn epoch(value: u64) -> CredentialEpoch {
+        CredentialEpoch::new(value).unwrap()
+    }
+
     #[test]
     fn freshness_clamps_a_future_timestamp_instead_of_going_negative() {
         let skewed = record_updated_at(now_ms() + owner_ttl_ms() * 10);
         assert!(skewed.is_fresh(OWNER_TTL));
-        assert!(!can_supersede(&skewed, "other-inst", 99, OWNER_TTL));
+        assert!(!can_supersede(&skewed, "other-inst", 99, None, OWNER_TTL));
+    }
+
+    #[test]
+    fn fresh_owners_yield_only_to_later_terms_or_reconnects_within_a_term() {
+        let mut fresh = record_updated_at(now_ms());
+        fresh.auth_epoch = Some(epoch(2));
+        for (instance, connection_epoch, auth_epoch, supersedes) in [
+            ("other-inst", 0, Some(epoch(3)), true),
+            ("inst", 9, Some(epoch(1)), false),
+            ("other-inst", 9, Some(epoch(2)), false),
+            ("inst", 1, Some(epoch(2)), false),
+            ("inst", 2, Some(epoch(2)), true),
+            ("other-inst", 9, None, false),
+            ("inst", 2, None, true),
+        ] {
+            assert_eq!(
+                can_supersede(&fresh, instance, connection_epoch, auth_epoch, OWNER_TTL),
+                supersedes,
+                "{instance} at connection epoch {connection_epoch}, term {auth_epoch:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stale_owner_yields_even_to_an_earlier_term() {
+        let mut stale = record_updated_at(now_ms() - owner_ttl_ms() - 1);
+        stale.auth_epoch = Some(epoch(3));
+        assert!(can_supersede(
+            &stale,
+            "other-inst",
+            0,
+            Some(epoch(1)),
+            OWNER_TTL
+        ));
     }
 
     #[test]
@@ -375,7 +689,7 @@ mod tests {
     fn freshness_expires_past_the_ttl() {
         let stale = record_updated_at(now_ms() - owner_ttl_ms() - 1);
         assert!(!stale.is_fresh(OWNER_TTL));
-        assert!(can_supersede(&stale, "other-inst", 1, OWNER_TTL));
+        assert!(can_supersede(&stale, "other-inst", 1, None, OWNER_TTL));
     }
 
     #[tokio::test]
@@ -420,11 +734,131 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invalid_supervisor_instance_id_is_rejected_before_publication() {
+        let index = test_index(OWNER_TTL).await;
+        seed_sandbox(&index).await;
+        let original = index
+            .store
+            .get_message::<Sandbox>("sbx")
+            .await
+            .unwrap()
+            .unwrap();
+        for instance_id in [
+            String::new(),
+            "x".repeat(crate::grpc::MAX_MAP_VALUE_LEN + 1),
+        ] {
+            let result = index
+                .publish("sbx", "s1", &instance_id, 1, "gw-1", "http://gw-1")
+                .await;
+            assert!(matches!(result, Err(OwnerError::InvalidInstanceId)));
+            assert!(index.read("sbx").await.unwrap().is_none());
+            assert_eq!(
+                index
+                    .store
+                    .get_message::<Sandbox>("sbx")
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                original
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unchanged_fence_publication_rejects_a_stale_sandbox_for_create_and_update() {
+        for replace_owner in [false, true] {
+            let index = test_index(OWNER_TTL).await;
+            seed_sandbox(&index).await;
+            let first = index
+                .publish("sbx", "s1", "first", 1, "gw-1", "http://gw-1")
+                .await
+                .unwrap();
+            let sandbox = index.store.get("sandbox", "sbx").await.unwrap().unwrap();
+            let record = index
+                .store
+                .get(OWNER_OBJECT_TYPE, &owner_object_id("sbx"))
+                .await
+                .unwrap()
+                .unwrap();
+            let mut reconnect: OwnerPayload = serde_json::from_slice(&record.payload).unwrap();
+            reconnect.session_id = "stale-reconnect".into();
+            reconnect.connection_epoch += 1;
+            index.release_if_current(&first).await.unwrap();
+            let second = index
+                .publish("sbx", "s2", "second", 1, "gw-2", "http://gw-2")
+                .await
+                .unwrap();
+            let expected = if replace_owner {
+                assert_eq!(second.resource_version, first.resource_version);
+                Some(first.resource_version)
+            } else {
+                index.release_if_current(&second).await.unwrap();
+                None
+            };
+            let result = index
+                .publish_payload("sbx", &reconnect, expected, Some(sandbox))
+                .await;
+            assert!(matches!(result, Err(OwnerError::Conflict)));
+            let current = index.read("sbx").await.unwrap();
+            assert_eq!(
+                current.as_ref().map(|owner| owner.session_id.as_str()),
+                replace_owner.then_some("s2")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fence_change_cannot_hide_an_unrelated_sandbox_write() {
+        let index = test_index(OWNER_TTL).await;
+        seed_sandbox(&index).await;
+        let first = index
+            .publish("sbx", "s1", "first", 1, "gw-1", "http://gw-1")
+            .await
+            .unwrap();
+        let before = index
+            .store
+            .get_message::<Sandbox>("sbx")
+            .await
+            .unwrap()
+            .unwrap();
+        index.release_if_current(&first).await.unwrap();
+        index
+            .publish("sbx", "s2", "second", 1, "gw-2", "http://gw-2")
+            .await
+            .unwrap();
+        let changed = index
+            .store
+            .get_message::<Sandbox>("sbx")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(only_sandbox_fence_changed(&before, &changed));
+        let latest = index
+            .store
+            .update_message_cas::<Sandbox, _>("sbx", changed.get_resource_version(), |_| {})
+            .await
+            .unwrap();
+        assert_eq!(
+            latest.get_resource_version(),
+            changed.get_resource_version() + 1
+        );
+        assert!(!only_sandbox_fence_changed(&before, &latest));
+    }
+
+    #[tokio::test]
     async fn publish_does_not_collide_with_sandbox_object_id() {
         let index = test_index(OWNER_TTL).await;
         index
             .store
-            .put("sandbox", "sbx", "sandbox-a", "default", br"{}", None)
+            .put_message(&Sandbox {
+                metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
+                    id: "sbx".into(),
+                    name: "sandbox-a".into(),
+                    workspace: "default".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
             .await
             .unwrap();
 
@@ -466,6 +900,186 @@ mod tests {
         let record = index.read("sbx").await.unwrap().unwrap();
         assert_eq!(record.session_id, guard.session_id);
         assert_eq!(record.owner_replica_id, "gw-2");
+    }
+
+    #[tokio::test]
+    async fn a_later_term_supersedes_a_fresh_owner_of_another_supervisor() {
+        let index = test_index(OWNER_TTL).await;
+        index
+            .publish_term(
+                "sbx",
+                "s1",
+                "inst-a",
+                7,
+                Some(epoch(1)),
+                "gw-1",
+                "http://gw-1",
+            )
+            .await
+            .unwrap();
+        // The takeover's supervisor process must not wait out the previous
+        // owner's record.
+        let guard = index
+            .publish_term(
+                "sbx",
+                "s2",
+                "inst-b",
+                0,
+                Some(epoch(2)),
+                "gw-2",
+                "http://gw-2",
+            )
+            .await
+            .unwrap();
+        let record = index.read("sbx").await.unwrap().unwrap();
+        assert_eq!(record.session_id, guard.session_id);
+        assert_eq!(record.supervisor_instance_id, "inst-b");
+        assert_eq!(record.auth_epoch, Some(epoch(2)));
+    }
+
+    #[tokio::test]
+    async fn an_earlier_term_never_supersedes_a_fresh_owner() {
+        let index = test_index(OWNER_TTL).await;
+        index
+            .publish_term(
+                "sbx",
+                "s2",
+                "inst-b",
+                0,
+                Some(epoch(2)),
+                "gw-2",
+                "http://gw-2",
+            )
+            .await
+            .unwrap();
+        // Neither the replaced process nor a reconnect of the current one
+        // can bring the replaced term back.
+        for (instance, connection_epoch) in [("inst-a", 9), ("inst-b", 1)] {
+            let err = index
+                .publish_term(
+                    "sbx",
+                    "s3",
+                    instance,
+                    connection_epoch,
+                    Some(epoch(1)),
+                    "gw-1",
+                    "http://gw-1",
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(err, OwnerError::AlreadyOwned), "{instance}");
+        }
+        assert_eq!(index.read("sbx").await.unwrap().unwrap().session_id, "s2");
+    }
+
+    #[tokio::test]
+    async fn records_of_older_gateways_have_an_unknown_term() {
+        let index = test_index(OWNER_TTL).await;
+        let legacy = serde_json::json!({
+            "sandbox_id": "sbx",
+            "session_id": "s1",
+            "supervisor_instance_id": "inst-a",
+            "connection_epoch": 1,
+            "owner_replica_id": "gw-1",
+            "owner_peer_endpoint": "http://gw-1",
+            "connected_at_ms": 0,
+        });
+        index
+            .store
+            .put(
+                OWNER_OBJECT_TYPE,
+                &owner_object_id("sbx"),
+                "sbx",
+                "",
+                &serde_json::to_vec(&legacy).unwrap(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(index.read("sbx").await.unwrap().unwrap().auth_epoch, None);
+
+        // An unknown term is not an earlier one: only a reconnect of the
+        // owning instance replaces it.
+        let err = index
+            .publish_term(
+                "sbx",
+                "s2",
+                "inst-b",
+                5,
+                Some(epoch(2)),
+                "gw-2",
+                "http://gw-2",
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OwnerError::AlreadyOwned));
+        index
+            .publish_term(
+                "sbx",
+                "s2",
+                "inst-a",
+                2,
+                Some(epoch(2)),
+                "gw-2",
+                "http://gw-2",
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn renew_keeps_the_ownership_term() {
+        let index = test_index(OWNER_TTL).await;
+        let mut guard = index
+            .publish_term(
+                "sbx",
+                "s1",
+                "inst",
+                1,
+                Some(epoch(3)),
+                "gw-1",
+                "http://gw-1",
+            )
+            .await
+            .unwrap();
+        index.renew(&mut guard).await.unwrap();
+        assert_eq!(
+            index.read("sbx").await.unwrap().unwrap().auth_epoch,
+            Some(epoch(3))
+        );
+        assert!(matches!(
+            index
+                .publish_term(
+                    "sbx",
+                    "s2",
+                    "inst",
+                    2,
+                    Some(epoch(2)),
+                    "gw-1",
+                    "http://gw-1"
+                )
+                .await,
+            Err(OwnerError::AlreadyOwned)
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn publish_survives_the_previous_owner_releasing_concurrently() {
+        let index = Arc::new(test_index(OWNER_TTL).await);
+        for i in 0..200u64 {
+            let sandbox = format!("sbx-{i}");
+            let old = index
+                .publish(&sandbox, "s1", "inst", 1, "gw-1", "http://gw-1")
+                .await
+                .unwrap();
+            let releaser = Arc::clone(&index);
+            let release = tokio::spawn(async move { releaser.release_if_current(&old).await });
+            let publish = index
+                .publish(&sandbox, "s2", "inst", 2, "gw-2", "http://gw-2")
+                .await;
+            let _ = release.await.unwrap();
+            assert!(publish.is_ok(), "iteration {i}: {:?}", publish.err());
+        }
     }
 
     #[tokio::test]

@@ -3,8 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 title: "High Availability"
 sidebar-title: "High Availability"
-description: "Run multiple OpenShell gateway replicas on Kubernetes with shared PostgreSQL and authenticated peer routing."
-keywords: "Generative AI, Cybersecurity, Kubernetes, High Availability, HA, Gateway, PostgreSQL, Replicas, Failover"
+description: "Run multiple OpenShell gateway replicas on Kubernetes with shared PostgreSQL, authenticated peer routing, capacity metrics, optional autoscaling, and an experimental multi-tenant supervisor."
+keywords: "Generative AI, Cybersecurity, Kubernetes, High Availability, HA, Gateway, PostgreSQL, Replicas, Failover, Autoscaling, HPA, Metrics, Shared Supervisor, Multi-tenant Supervisor"
 position: 3
 ---
 
@@ -32,6 +32,9 @@ An HA gateway deployment requires:
   database are intended for a single gateway replica.
 - An ingress or load balancer that routes clients to the gateway Service. Refer
   to [Ingress](/kubernetes/ingress) for a Gateway API configuration.
+- PostgreSQL connection capacity for every replica, including pods that are
+  starting or terminating during a rollout. Refer to
+  [Size PostgreSQL Connections](#size-postgresql-connections).
 
 The Helm chart rejects `replicaCount` values above `1` unless
 `server.externalDbSecret` is set. It also rejects a multi-replica StatefulSet
@@ -87,7 +90,7 @@ Install or upgrade OpenShell:
 
 ```shell
 helm upgrade --install openshell \
-  oci://ghcr.io/nvidia/openshell/helm-chart \
+  oci://quay.io/ai-openshell/charts/openshell \
   --version <version> \
   --namespace openshell \
   --values values-ha.yaml \
@@ -172,36 +175,801 @@ You do not need session affinity at the ingress or client-facing Service.
 ## Failure and Rollout Behavior
 
 When a non-owner gateway pod stops, Kubernetes removes it from ready Service
-endpoints and new requests go to another replica. Existing requests through the
-stopped pod disconnect and must be retried.
+endpoints and new requests go to another replica. Existing relays can finish on
+the departing pod within its drain deadline.
 
-When an owner gateway pod stops, its connected supervisors reconnect through
-the gateway Service and publish new ownership. Other replicas re-read ownership
+When an owner gateway pod stops gracefully, it re-reads gateway membership and
+redirects its connected supervisors to the replicas that now own them,
+including replicas that started moments earlier. After a crash, supervisors
+reconnect through the gateway Service. Either way, they publish new ownership. Other replicas re-read ownership
 while waiting to relay a request. A request fails if no fresh, reachable owner
 appears before its normal deadline.
 
-Established streams do not move between gateway replicas. An interrupted exec,
+A stopping owner waits up to five seconds for a redirected supervisor to
+publish its new session before it marks the sandbox not ready, so a sandbox
+stays `Ready` through a graceful handoff. Supervisors reconnect with
+exponential backoff that restarts after each accepted session, so repeated
+gateway restarts do not lengthen later reconnects.
+
+A sandbox on a shared supervisor keeps its session on the gateway replica that
+serves its supervisor, and reconnects there when the supervisor moves to
+another replica.
+
+Idle session rebalancing is enabled by default. Shared supervisors spread
+across gateway replicas, weighted by their assigned
+sandbox counts. After membership stabilizes, each gateway gradually transfers
+idle hosts to improve the distribution. A host is eligible when its sandbox
+sessions have no pending or active relays or unacknowledged configuration.
+Busy hosts wait; exact equality depends on host sizes and idle opportunities.
+Dedicated supervisors transfer idle sessions to their preferred gateway.
+With the defaults, transfers begin after ten seconds of stable membership and
+each gateway initiates at most one transfer every ten seconds. Allow successive
+transfers and placement updates to settle; busy hosts can delay convergence.
+
+Gateway Deployments default to `workload.rollout.maxSurge: 1`,
+`maxUnavailable: 0`, and `minReadySeconds: 10`. A replacement joins gateway
+placement before becoming ready. Reserve scheduling and database connection
+capacity for surge and terminating pods. These values do not change StatefulSet updates;
+use a Deployment with external PostgreSQL for surge rollouts.
+
+On graceful shutdown, the gateway rejects new requests, redirects control
+sessions, and allows existing relays to finish for up to 30 seconds after
+control-session cleanup. The chart defaults `podLifecycle.terminationGracePeriodSeconds`
+to 60. Increase it when increasing the relay drain deadline, leaving time for
+ownership cleanup. Configure rebalancing and draining through
+[`gatewayConfig."openshell.gateway.supervisor_sessions"`](../how-it-works/gateways/configuration.mdx#supervisor-session-transfers).
+When upgrading an older chart, use `--reset-then-reuse-values` to load the new
+defaults and review any explicit termination grace override.
+
+Established streams stay on their original gateway until they finish. An interrupted exec,
 forwarding, or service stream must reconnect. File sync retries with a new SSH
 session instead of resuming the interrupted byte stream. Rolling updates can
 temporarily concentrate supervisor sessions on the replicas that stayed up;
 client requests remain routable through peer relay.
 
+## Monitor Capacity
+
+Capacity metrics describe one gateway replica. See
+[Scrape with Prometheus](/observability/metrics#scrape-with-prometheus) to
+collect metrics from each gateway pod.
+
+| Signal | Metrics | Use |
+|---|---|---|
+| Sessions per replica | `openshell_server_supervisor_sessions` | Placement and skew. Do not scale on it. |
+| Shared supervisors per replica | `openshell_server_supervisor_hosts`, `openshell_server_supervisor_host_instances_max` | Supervisor spread across replicas, and the busiest supervisor's sandbox count against the 256 per-supervisor limit. |
+| Relay utilization | `openshell_server_relay_pending`, `openshell_server_relay_pending_capacity` | Graph it. It is transient and usually near 0, so alert on rejections instead. |
+| Relay rejections | `openshell_server_relay_rejected_total` | Alert on any increase. |
+| Relay claims | `openshell_server_relay_claim_duration_seconds`, `openshell_server_relay_expired_total` | Supervisor connect-back time for exec, SSH, forwarding, and service traffic, including relays requested through peers. A high 99th percentile while rejections stay flat points at the supervisor or its node, not at relay capacity. Relays not claimed within 10 seconds are missing from the histogram and count as expired, so alert on any increase. |
+| Routed requests | `openshell_server_routed_request_attempts_total`, `openshell_server_peer_request_duration_seconds` | Local/peer relay setup mix and outbound peer rate, failures, and latency. Counts completed or cancelled attempts, including retries. Spikes of `grpc_code="unavailable"` during rollouts are expected. Do not use as an HPA target. |
+| Lock contention | `openshell_server_mutation_lock_wait_seconds`, `openshell_server_mutation_lock_hold_seconds`, `openshell_server_mutation_lock_timeouts_total` | Alert on any timeout. Long holds on a scope make its waiters wait, and holds longer than 10 seconds make them time out. |
+| Lock errors | `openshell_server_mutation_lock_errors_total` | Alert on any increase, separately from timeouts. PostgreSQL ran out of connection slots, restarted, or became unreachable. Readiness can stay healthy, because it uses established data connections. |
+| Lock pool | `openshell_server_mutation_lock_connections_in_use`, `openshell_server_mutation_lock_connections_capacity` | PostgreSQL only. Graph in use over capacity per replica. Values that stay near 1 mean that guarded operations on this replica hold their lock connections, or wait in PostgreSQL for a lock held elsewhere, often by another replica, and lock waits and timeouts follow. |
+
+These queries assume that Prometheus labels each series with `namespace` and
+`pod`:
+
+```promql
+# Relay capacity used on each replica. Usually near 0; graph it and alert
+# on rejections instead.
+max by (namespace, pod) (openshell_server_relay_pending / openshell_server_relay_pending_capacity)
+
+# Relays rejected for capacity. Alert on any increase.
+sum by (namespace, pod, reason) (increase(openshell_server_relay_rejected_total[5m]))
+
+# 99th percentile time for supervisors to claim a relay on each replica.
+histogram_quantile(0.99, sum by (namespace, pod, le) (rate(openshell_server_relay_claim_duration_seconds_bucket[5m])))
+
+# Completed or cancelled relay setup attempts, by replica, relay kind, and route.
+sum by (namespace, pod, relay_kind, route) (rate(openshell_server_routed_request_attempts_total{operation="relay"}[5m]))
+
+# Session skew across replicas. 1 means balanced. Starting and stopping pods
+# raise it during rollouts.
+max(openshell_server_supervisor_sessions)
+  / clamp_min(avg(openshell_server_supervisor_sessions), 1)
+
+# Failed peer requests as a share of attempts, by operation.
+sum by (operation) (rate(openshell_server_routed_request_attempts_total{route="peer",outcome!="success"}[5m]))
+  / sum by (operation) (rate(openshell_server_routed_request_attempts_total{route="peer"}[5m]))
+
+# 99th percentile peer request latency across the fleet.
+histogram_quantile(0.99, sum by (le, operation) (rate(openshell_server_peer_request_duration_seconds_bucket{outcome="success"}[5m])))
+
+# 99th percentile mutation lock wait by scope. Watch scope="sandbox" during rollouts.
+histogram_quantile(0.99, sum by (le, scope) (rate(openshell_server_mutation_lock_wait_seconds_bucket[5m])))
+
+# Mutation lock timeouts by scope. Alert on any increase.
+sum by (scope) (increase(openshell_server_mutation_lock_timeouts_total[10m]))
+
+# 99th percentile time a mutation lock is held, by replica and scope.
+# Conflicting acquisitions time out after 10 seconds.
+histogram_quantile(0.99, sum by (namespace, pod, le, scope) (rate(openshell_server_mutation_lock_hold_seconds_bucket[5m])))
+
+# Mutation lock acquisitions that failed without timing out. Timeouts do not
+# include them, so alert on any increase here as well.
+sum by (namespace, pod, scope) (increase(openshell_server_mutation_lock_errors_total[10m]))
+
+# Lock-pool connections in use on each replica, PostgreSQL only. Values that
+# stay near 1 mean the pool is close to full.
+max by (namespace, pod) (max_over_time(openshell_server_mutation_lock_connections_in_use[5m]) / openshell_server_mutation_lock_connections_capacity)
+```
+
+Relay capacity is used on the replica that owns the sandbox's supervisor
+session, including relays that other replicas request through peers, so
+adding replicas does not relieve a busy owner. A relay whose client gave up
+stays counted for up to about 40 seconds, the 10-second claim timeout plus the
+30-second cleanup interval. Routed request counts include retries during
+rollouts.
+
+Each supervisor that reconnects takes one or two short sandbox-scoped locks on
+the replica that receives it. When a gateway pod stops during a rollout, its
+supervisors reconnect to the other replicas, so watch
+`openshell_server_mutation_lock_wait_seconds` and
+`openshell_server_mutation_lock_timeouts_total` with `scope="sandbox"` on the
+receiving replicas. Rising waits or any timeout mean that those replicas
+receive reconnects faster than they can absorb them, or that slow compute
+driver, credential backend, middleware, or provider profile source calls during
+sandbox and provider changes hold their locks longer. Guarded work has no time
+limit of its own, so such a call holds its lock until it returns:
+`openshell_server_mutation_lock_hold_seconds` shows how long, and the replica
+logs `mutation lock held longer than the lock wait timeout` when it releases a
+lock held longer than 10 seconds.
+
 ## Scale the Gateway
+
+The chart sets no gateway resource requests or limits. For production, set
+`resources` for your traffic, sandbox count, and the sessions a surviving
+replica takes over during failover; `500m` CPU and `512Mi` memory requests suit
+an initial deployment. Gateway memory also grows as per-sandbox log tails fill;
+a full tail can retain about `4Mi` of heap per sandbox in addition to
+connections and runtime overhead. Monitor container memory when increasing
+load. If you set limits, keep each at or above its request.
+
+Scale the gateway by changing a fixed replica count or by letting a
+HorizontalPodAutoscaler choose one. In both cases, keep at least two ready
+replicas when availability must survive one gateway pod failure, and size
+PostgreSQL and the cluster nodes for the largest replica count.
+
+### Scale Manually
 
 Change `replicaCount` in `values-ha.yaml`, then apply the release again:
 
 ```shell
 helm upgrade openshell \
-  oci://ghcr.io/nvidia/openshell/helm-chart \
+  oci://quay.io/ai-openshell/charts/openshell \
   --version <version> \
   --namespace openshell \
   --values values-ha.yaml \
   --wait
 ```
 
-Keep at least two ready replicas when availability must survive one gateway pod
-failure. Size PostgreSQL connection capacity and the cluster nodes for the
-selected replica count.
+### Autoscale with a HorizontalPodAutoscaler
+
+Set `autoscaling.enabled` to render an `autoscaling/v2`
+HorizontalPodAutoscaler for the gateway Deployment, or for a StatefulSet with
+`workload.allowMultiReplicaStatefulSet`. Add these values to
+`values-ha.yaml`:
+
+```yaml
+resources:
+  requests:
+    cpu: 500m
+    memory: 512Mi
+
+autoscaling:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 6
+  targetCPUUtilizationPercentage: 70
+```
+
+With autoscaling enabled, the chart stops setting `spec.replicas` and ignores
+`replicaCount`. Kubernetes computes CPU and memory utilization against the
+container request, so those targets need a matching `resources.requests`
+entry. A `resources.limits` entry also works, because Kubernetes copies a
+limit into an unset request. The chart rejects an `autoscaling.maxReplicas`
+above `1` without `server.externalDbSecret`. Each scale-down hands the removed
+replica's supervisor sessions to the remaining replicas, so the default behavior removes at most one pod every two minutes
+after a five-minute stabilization window. Override it with
+`autoscaling.behavior`, or set `autoscaling.behavior.scaleDown` to `null` to
+drop the default. New replicas gradually receive idle established sessions.
+
+<Note>
+A scale-down moves every supervisor session on the removed pod at once, and
+requests still open after its drain deadline must be retried. To choose when that happens,
+set `autoscaling.behavior.scaleDown.selectPolicy` to `Disabled` so the
+autoscaler only adds replicas, and remove replicas yourself with
+`kubectl scale` at a quiet time.
+</Note>
+
+Check the autoscaler after you apply the release:
+
+```shell
+kubectl -n openshell get hpa openshell
+kubectl -n openshell describe hpa openshell
+```
+
+<Warning>
+Enabling autoscaling on an existing release removes `spec.replicas` from the
+workload in that upgrade. Kubernetes can reset the workload to one replica
+until the HPA scales it back to at least `autoscaling.minReplicas`, which moves
+supervisor sessions from the other gateway pods to the remaining replica. Enable autoscaling
+when you install the chart, or during a maintenance window. On an existing
+release, upgrade with `--reset-then-reuse-values`, which needs Helm 3.14 or
+later. With an older Helm, save the values with
+`helm get values <release> -o yaml > values.yaml` and upgrade with
+`--reset-values -f values.yaml`. `--reuse-values` keeps the
+previous chart version's defaults, which lack the autoscaling values,
+including the scale-down `behavior`, when that release predates them. For background, refer to
+[Migrating Deployments and StatefulSets to horizontal autoscaling](https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/#migrating-deployments-and-statefulsets-to-horizontal-autoscaling).
+Disabling autoscaling renders `spec.replicas` from `replicaCount` again,
+which defaults to 1, so set `replicaCount` to the replica count you want in
+that upgrade.
+</Warning>
+
+### Autoscale on CPU, Memory, and Capacity with KEDA
+
+Select the `keda` provider to scale gateways on CPU, memory, and optional shared
+supervisor capacity. Gateway CPU/memory scaling works with dedicated supervisors,
+shared supervisor Deployments, and node supervisor DaemonSets. CPU uses utilization
+against the container request. Memory can use an absolute working-set target.
+Capacity uses the configured shared pool limits.
+KEDA's HPA chooses the largest replica recommendation, so any signal can add
+replicas and all signals must permit a reduction.
+
+Install KEDA 2.18 or newer, Metrics Server, and Prometheus before enabling this
+provider.
+Use a gateway Deployment and external PostgreSQL. Supervisor replica autoscaling
+requires `supervisor_topology: gateway`. Dedicated supervisors are managed by the
+gateway; node supervisor DaemonSets follow eligible nodes. Neither receives a
+supervisor autoscaler.
+Both autoscaling providers default to `hpa`; existing installations keep their
+current behavior unless you select `keda`.
+
+```yaml
+workload:
+  kind: deployment
+server:
+  externalDbSecret: openshell-postgres
+resources:
+  requests:
+    cpu: 500m
+    memory: 512Mi
+autoscaling:
+  enabled: true
+  provider: keda
+  minReplicas: 2
+  maxReplicas: 4
+  targetCPUUtilizationPercentage: 80
+  targetMemoryAverageValue: 768Mi
+  targetCapacityUtilizationPercentage: 75
+gatewayConfig:
+  openshell.drivers.kubernetes:
+    supervisor_topology: gateway
+supervisor:
+  resources:
+    requests:
+      cpu: 500m
+      memory: 768Mi
+  autoscaling:
+    enabled: true
+    provider: keda
+    minReplicas: 2
+    maxReplicas: 8
+    targetCPUUtilizationPercentage: 80
+    targetMemoryAverageValue: 1Gi
+    targetCapacityUtilizationPercentage: 75
+keda:
+  prometheus:
+    serverAddress: http://prometheus.monitoring.svc:9090
+```
+
+Prometheus must scrape each gateway with `namespace`, `openshell_release`, `job`,
+and `instance` labels. Set `openshell_release` to the Helm release name. In
+multi-cluster Prometheus, scope gateway and pool queries with
+`keda.prometheus.metricLabels`, for example `{cluster: production}`. See
+[Capacity and Autoscaling](/observability/metrics#capacity-and-autoscaling) for
+the metric names and how to read them.
+For an authenticated Prometheus API, set
+`keda.prometheus.authenticationRef` to an existing KEDA TriggerAuthentication
+reference.
+
+Gateway capacity scaling defaults to 75% with shared supervisor Deployments
+and node supervisor DaemonSets. Set
+`autoscaling.targetCapacityUtilizationPercentage: null` to disable that trigger
+and scale gateways on CPU/memory alone. With dedicated supervisors, the chart
+automatically omits the capacity trigger and uses CPU/memory targets without
+shared pool metrics. Keep `supervisor.autoscaling.enabled: false`
+in dedicated and node deployments; only the gateway Deployment is an autoscaling
+target in those configurations.
+
+With a 75% capacity target, the capacity recommendations are
+`ceil(supervisors / (maxMembersPerGateway × 0.75))` for gateways and
+`ceil(allocated slots / (maxInstancesPerMember × 0.75))` for supervisors.
+Targets and CPU/memory settings are independent for each deployment. Set a
+CPU or memory target to null to disable it. Use either
+`autoscaling.targetMemoryAverageValue` or
+`autoscaling.targetMemoryUtilizationPercentage` for gateway memory, not both.
+`autoscaling.metrics` remains specific to the native `hpa` provider.
+
+The default `hpa` provider supports resource-only autoscaling without KEDA or
+Prometheus. Both native HPAs accept CPU utilization and absolute memory targets.
+Set either target to null to use the other alone.
+Without a gateway capacity trigger, the maximum shared supervisor Deployment
+count must fit behind the minimum gateway replica count, since supervisor
+allocation no longer adds gateways.
+
+To switch between `hpa` and `keda`, use two Helm upgrades in a maintenance
+window. A single upgrade can create the new autoscaler before Helm removes
+the old one, and KEDA rejects a Deployment already controlled by another HPA.
+
+1. Record each Deployment's current replica count. Set `replicaCount` and
+   `supervisor.replicas` to those counts and disable both `autoscaling.enabled`
+   and `supervisor.autoscaling.enabled`. Apply that values file. Wait until
+   both ScaledObjects and their HPAs are gone with
+   `kubectl -n openshell get scaledobjects,hpa`. For a native HPA installation
+   without KEDA installed, check `kubectl -n openshell get hpa` instead.
+2. Select the new provider and enable the autoscalers in a second upgrade.
+   Start with each `minReplicas` set to its recorded count and compatible
+   `maxReplicas`. When selecting `hpa`, the maximum supervisor count must fit
+   behind the gateway minimum. Keep the explicit replica counts from step 1
+   in the values file for a later return to manual scaling.
+
+These steps apply in both directions. Enabling autoscaling again removes
+`spec.replicas`, so the brief replica reset described above can still occur;
+the new autoscaler restores the configured minimum.
+
+Capacity targets follow the cluster's standard HPA tolerance. With the usual
+10% tolerance, a 75% target starts scale-up above approximately 82.5% allocation.
+Scaling also takes a scrape, reconciliation, and Pod startup. Capacity limits
+remain enforced during that delay; a burst that fills the pool can still receive
+admission refusals.
+Scaling adds room for new assignments and does not move healthy sandbox owners.
+A 75% allocation target does not guarantee enough room to lose one member.
+
+A separate membership guard holds the current replica count during handoff,
+unresolved ownership, or the first 30 seconds after membership changes. It also
+holds when removing one live member would leave insufficient capacity for the
+charged sandbox slots or supervisor sessions. Configure the settling interval with
+`gatewayConfig."openshell.gateway".membership_settle_secs` (default
+`30`). Zero skips the timed wait; ownership and capacity checks remain active.
+The chart omits this key unless configured, so upgrades with older gateway images
+keep working. Set it only when the gateway image supports the setting.
+Use the same value on all gateways; changing it requires a gateway rollout.
+The guard protects a pool containing a
+disconnected Pod even when Kubernetes still considers that Pod ready. Capacity,
+CPU, and memory triggers can still request scale-up while the guard holds.
+
+The guard uses an external `Value` metric with a target of one. A value of one
+tells the HPA to retain its current count; zero releases that hold to the other
+triggers. OpenShell does not read Deployment replica counts or need additional
+Kubernetes permissions. Missing membership observations or snapshots older than
+`keda.prometheus.snapshotMaxAgeSeconds` make the guard fail, preventing scale-in
+while the other triggers can still request scale-up.
+
+With dedicated supervisors, the gateway guard uses only gateway membership
+and its freshness. It holds during membership changes and when only one live
+gateway remains, without querying shared supervisor pool metrics. Shared
+topologies retain the pool ownership and remaining-capacity checks even when
+the gateway capacity trigger is disabled, so gateway scale-in preserves the
+capacity to serve the healthy supervisors. Resource targets determine demand
+when the capacity trigger is disabled.
+
+Scale-down defaults to a five-minute stabilization window and at most one
+removal every two minutes. With KEDA, retain exactly one `Pods` scale-down policy
+with `value: 1`, or disable scale-down with `selectPolicy: Disabled`. The removal
+period must be at least the larger of 30 seconds (membership expiry) and
+`membership_settle_secs`, plus `snapshotMaxAgeSeconds` plus twice
+`pollingInterval` (120 seconds with the defaults). This lets membership expiry
+and old metric observations settle before another removal. The chart rejects
+faster or multiple-member removals; the native HPA provider retains configurable
+scaling policies. Inspect `kubectl get scaledobjects,hpa` and
+`kubectl describe scaledobject <release>` to diagnose these conditions.
+
+The guard's hold recommendation enters the HPA stabilization history. Each
+membership change can therefore delay the next removal by the settling interval
+plus `behavior.scaleDown.stabilizationWindowSeconds`. Gateway session rebalancing
+can reset the supervisor guard too. To scale in faster, shorten stabilization
+for both autoscalers and, if needed, the membership settling interval; keep the
+required removal cadence above.
+
+### Autoscale on Custom Metrics
+
+The HPA can also scale on a per-pod metric that a metrics adapter publishes.
+The chart passes `autoscaling.metrics` to the HPA unchanged and does not
+install Prometheus or an adapter. A custom metric needs these pieces:
+
+- Prometheus scrapes every gateway pod and labels each series with
+  `namespace` and `pod`.
+- A metrics adapter, such as prometheus-adapter, maps those labels to
+  Kubernetes resources and publishes a per-pod metric through the
+  `custom.metrics.k8s.io` API.
+- `autoscaling.metrics` references that metric as a `Pods` metric with an
+  `AverageValue` target.
+
+Scale on signals that fall when you add replicas, such as CPU utilization. Do
+not scale on supervisor sessions, relay utilization, relay claim latency, or
+peer request rate. New replicas receive idle established sessions gradually;
+active relays stay on their original replicas, and peer traffic grows with
+the replica count. These signals do not fall promptly or proportionally when
+replicas are added. Alert on them instead.
+
+```yaml
+autoscaling:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 6
+  targetCPUUtilizationPercentage: 70
+  metrics:
+    - type: Pods
+      pods:
+        metric:
+          name: <metric-name>
+        target:
+          type: AverageValue
+          averageValue: "100"
+```
+
+Replace `<metric-name>` with the name your adapter publishes, and set
+`averageValue` to the per-pod value at which you want another replica. Check
+that the adapter serves the metric for the gateway pods:
+
+```shell
+kubectl get --raw "/apis/custom.metrics.k8s.io/v1beta1/namespaces/openshell/pods/*/<metric-name>"
+```
+
+### Size PostgreSQL Connections
+
+With the default settings, each gateway pod opens up to 14 PostgreSQL
+connections on demand: 10 for data access (`database_max_connections`) and 4
+for mutation locks (`database_lock_max_connections`), both set under
+`gatewayConfig.openshell.gateway`. A request cancelled during
+a lock wait can leave its lock session open for up to 10 seconds, so keep
+headroom. The chart uses the Kubernetes default rolling update strategy for
+each workload kind, so the number of pods that run during a rollout depends on
+the kind.
+
+A Deployment rollout adds up to 25 percent of the replica count, rounded up,
+as surge pods. Kubernetes does not count terminating pods against that surge,
+and each replaced pod can keep its connections throughout its termination
+grace period. A rollout can therefore run up to twice the replica count at
+once, and an eviction or an autoscaler scale-down during the rollout adds more
+terminating pods. Set PostgreSQL `max_connections` to at least
+`(2 × replicas + surge) × (data + lock connections)`, which leaves one surge
+of margin for those pods, plus headroom for your other clients and
+administration. Use `autoscaling.maxReplicas` as the replica count when
+autoscaling is enabled. With the defaults, that is
+`(2 × replicas + surge) × 14`:
+
+| Replicas | Surge | Minimum `max_connections` |
+|---|---|---|
+| 2 | 1 | `(4 + 1) × 14 = 70` |
+| 3 | 1 | `(6 + 1) × 14 = 98` |
+| 4 | 1 | `(8 + 1) × 14 = 126` |
+| 6 | 2 | `(12 + 2) × 14 = 196` |
+
+With a Deployment, three or more replicas exceed what the PostgreSQL default of
+100 leaves for the gateway, because PostgreSQL reserves 3 connections for
+superusers. Raise `max_connections` or use a larger managed instance. Let one
+rollout finish before you start another, because each overlapping rollout adds
+its own terminating pods.
+
+If you run several replicas as a StatefulSet with
+`workload.allowMultiReplicaStatefulSet`, a rollout adds no surge pods. It
+replaces one pod at a time and creates each replacement only after the old pod
+exits. Set `max_connections` to at least
+`replicas × (data + lock connections)`, 14 per replica with the defaults,
+using `autoscaling.maxReplicas` when autoscaling is enabled, plus headroom for
+your other clients and administration.
+
+Raise `database_lock_max_connections` only when mutation lock timeouts on a
+replica come from a full lock pool: the gateway logs them with the detail
+`waiting for a mutation lock connection`, and
+`openshell_server_mutation_lock_connections_in_use` stays at
+`openshell_server_mutation_lock_connections_capacity`. Also check that the
+replica's own acquisitions are not mostly waiting behind another holder: few
+of its timeouts carry the detail `waiting for a PostgreSQL advisory lock` or
+`canceling statement due to lock timeout`, and `pg_locks` shows the pod's lock
+sessions granted rather than waiting. Otherwise, find the slow holder first,
+because a larger pool only queues more waiters behind it. Each extra lock
+connection adds `2 × replicas + surge` to the minimum `max_connections` for a
+Deployment.
+
+If a connection pooler sits between the gateway and PostgreSQL, use session
+pooling. The gateway holds session-level advisory locks, which transaction
+pooling breaks.
+
+Mutations lock only what they change. Sandbox operations lock their own
+sandbox, provider and workspace-profile changes lock their workspace, and
+gateway-global policy, settings, and platform-profile changes lock the whole
+fleet. Sandbox start, stop, and delete lock only on the replica that runs them,
+and only a gateway-global change on that replica blocks them directly.
+Provider, workspace-profile, and other replicas' gateway-global changes delay
+them only while another operation on the same sandbox waits behind the change.
+Sandbox create, start, restart, and delete also lock the sandbox's SSH host
+identity while they provision or remove it, so that step runs for different
+sandboxes at once. During a rollout, replicas from an earlier release still
+take a fleet-wide lock for that step, so it can wait on other sandboxes' steps
+until the rollout finishes. Each replica runs at most half of
+`database_max_connections` of these steps and provider refreshes at once, and a
+step that can't start within 10 seconds returns `UNAVAILABLE` with the reason
+`MUTATION_LOCK_TIMEOUT`. Other mutations that wait longer than 10 seconds for a
+lock return the same reason. The CLI and the Rust SDK's retrying sandbox-create
+methods retry that reason automatically within a bounded budget; other clients
+retry the request explicitly. A request that carried a `request_id` leaves its
+admission unresolved, like any other error, so a retry with the same ID returns
+`REQUEST_OUTCOME_UNCERTAIN`. Observe resource state and reconcile effects, then
+send a new request with a new `request_id`. Refer to
+[Durable Request Admission](/sdk/api-errors#durable-request-admission).
+
+### Upgrade from an Earlier Release
+
+With the default settings, each gateway pod now opens up to 14 PostgreSQL
+connections instead of 10. The upgrade rollout already runs new pods at that
+count, so raise `max_connections` to the minimum in
+[Size PostgreSQL Connections](#size-postgresql-connections) before you upgrade.
+
+While gateways from the earlier release and the new release run together
+during the upgrade, the older replicas serialize every mutation across the
+fleet. Mutations can be slower and can briefly fail under load until the
+rollout finishes.
+
+### Sandbox Update Upgrades and Rollbacks
+
+Do not submit [sandbox compute updates](/how-it-works/sandboxes/overview#update-the-image-of-a-stopped-sandbox)
+during a mixed-version rollout. Before resuming updates, retire every
+incompatible gateway that can write to the database, including unregistered
+processes and Jobs. Let their outstanding driver operations finish. Pin
+compatible images and remove launch configurations that could bring old
+writers back.
+
+With PostgreSQL, the gateway rejects new compute updates if a live member
+record lacks sandbox-update protocol 1 or if the membership read is malformed or
+truncated. The check cannot prove old writers have retired or prevent them from
+returning. An absent or expired record is not proof that a process has stopped.
+Metadata-only updates do not use this check.
+
+Before rolling back to an incompatible release, stop submitting compute updates
+and let pending updates finish. Do not roll back while any retained sandbox
+still requires the private update revision protocol. Setting the legacy opt-in
+to `false` does not block new updates. For SQLite, stop the old gateway before
+starting its replacement; sharing a SQLite file between gateways is unsupported.
+
+## (Experimental) Multi-tenant supervisor
+
+By default, the Kubernetes driver runs a supervisor Pod for each sandbox. With
+the multi-tenant topology, a shared supervisor Deployment hosts many sandboxes,
+and each sandbox keeps its own policy and identity. Supervisor replicas are
+independent of the gateway replica count.
+
+Enable the topology in your release values. Run at least two supervisor
+replicas so sandboxes can fail over:
+
+```yaml
+gatewayConfig:
+  openshell.drivers.kubernetes:
+    # Creates a supervisor Deployment alongside the gateway.
+    # Use supervisor_topology: node for one supervisor per node.
+    supervisor_topology: gateway
+
+supervisor:
+  replicas: 2
+  affinity:
+    podAntiAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        - labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: openshell-supervisor
+              app.kubernetes.io/instance: openshell
+              app.kubernetes.io/component: supervisor
+          topologyKey: kubernetes.io/hostname
+```
+
+The chart creates the supervisor Deployment and connects it to the gateway.
+Tune the pool through the top-level `supervisor` values.
+
+Each supervisor authenticates with a gateway-minted supervisor token and a
+Pod-bound token for the chart's `<release>-supervisor` ServiceAccount. Allow
+only cluster administrators to create Pods that use that ServiceAccount or to
+`create` its `serviceaccounts/token` subresource. When either token rotates,
+the supervisor presents the new tokens over its existing gateway connection,
+and the gateway verifies them again. The connection stays open while the tokens
+remain valid, and closes when verification fails or the supervisor Pod is gone.
+Until the gateway and supervisor both run a release with this behavior, the
+supervisor reconnects whenever a token expires.
+
+Supervisors from earlier releases send no Pod-bound token, so the gateway
+admits a supervisor without one until you set
+`supervisor.requireIdentityToken=true`. Set it after an upgrade finishes
+rolling every supervisor Pod; from then on, a copy of the token Secret alone
+can't attach as a supervisor.
+
+The chart sets no supervisor affinity by default. The example rule places each
+supervisor replica on a different node, so losing one node leaves another
+supervisor to take over. Replace `openshell` in `app.kubernetes.io/instance`
+with your Helm release name. A required rule leaves a replica Pending when there
+are not enough nodes; use `preferredDuringSchedulingIgnoredDuringExecution` to
+spread replicas when possible without blocking scheduling.
+
+The chart also creates a PodDisruptionBudget that lets voluntary disruptions,
+such as node drains, evict one supervisor at a time. If maintenance must evict
+more supervisors at once, set `supervisor.podDisruptionBudget.enabled` to
+`false` for the maintenance window and set it back to `true` afterward:
+
+```shell
+helm upgrade openshell <chart> -n openshell --reuse-values --set supervisor.podDisruptionBudget.enabled=false
+```
+
+### Recover from a Supervisor Failure
+
+When a supervisor fails, the gateway moves its sandboxes to a live supervisor.
+The sandboxes keep their running processes and in-memory state. They pause
+briefly during the move, and open proxied connections and interactive sessions
+must reconnect. Recovery does not restore a sandbox whose own Pod or node is
+lost.
+
+If no supervisor takes over within `supervisor.recoveryTimeoutSeconds`, the
+sandbox terminates its workload. The timeout defaults to `60` seconds and
+accepts values from `30` to `300`.
+
+### Scale Supervisors Manually
+
+Change `supervisor.replicas` to scale the pool:
+
+```shell
+helm upgrade openshell <chart> -n openshell --reuse-values --set supervisor.replicas=2
+helm upgrade openshell <chart> -n openshell --reuse-values --set supervisor.replicas=1
+```
+
+Scaling up adds capacity for new sandboxes without moving existing ones.
+Scaling down hands the removed supervisor's sandboxes to the
+remaining supervisors, where they keep running and their open connections must
+reconnect.
+
+### Autoscale shared supervisors by memory
+
+Set `supervisor.autoscaling.enabled` to let a HorizontalPodAutoscaler manage
+the supervisor replica count. Your cluster must provide the Kubernetes resource
+metrics API, usually through Metrics Server. The default `hpa` provider also
+accepts `supervisor.autoscaling.targetCPUUtilizationPercentage` when you set a
+positive `supervisor.resources.requests.cpu`. Set the memory target to null
+for CPU-only scaling, or configure both targets to scale on either resource.
+
+```yaml
+gatewayConfig:
+  openshell.drivers.kubernetes:
+    supervisor_topology: gateway
+
+supervisor:
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 4
+    targetMemoryAverageValue: 512Mi
+```
+
+Autoscaling is off by default. The replica limits and memory target shown are
+the defaults. The target is an absolute average memory usage per supervisor
+Pod. When enabled, the HPA owns the replica count and the chart ignores
+`supervisor.replicas`. Scaling up adds room for new sandboxes but does
+not rebalance existing ones.
+
+Enabling the HPA on an existing release can briefly reset the supervisor
+Deployment to one Pod, so enable it at install time or during a maintenance
+window. If your release uses older values, upgrade with
+`--reset-then-reuse-values` as described in
+[Autoscale with a HorizontalPodAutoscaler](#autoscale-with-a-horizontalpodautoscaler).
+When you disable the HPA, set `supervisor.replicas` in the same upgrade.
+
+### Size Sandbox Capacity
+
+Three values set how many sandboxes the cluster can run:
+
+| Value | Default | Range | Meaning |
+|---|---|---|---|
+| `supervisor.pool.maxInstancesPerMember` | `128` (`300` with `supervisor_topology: node`) | `1` to `1024` | Sandboxes one supervisor runs. |
+| `supervisor.pool.maxMembersPerGateway` | `32` | `1` or more | Supervisors one gateway replica serves. |
+| `replicaCount` | `1` | | Gateway replicas. |
+
+The pool runs at most `replicaCount` × `maxMembersPerGateway` ×
+`maxInstancesPerMember` sandboxes, and never more than 131,072. The gateway
+places each new sandbox on the supervisor running the fewest. When either
+limit is reached, `openshell sandbox create` fails at once with
+`sandbox capacity reached`.
+Rendering fails when
+`supervisor.replicas` or `supervisor.autoscaling.maxReplicas` exceeds
+`replicaCount` × `maxMembersPerGateway`; with gateway autoscaling, the chart
+uses `autoscaling.minReplicas`. With gateway KEDA capacity scaling enabled,
+it uses `autoscaling.maxReplicas`, because the supervisor-capacity trigger adds
+gateways as the pool grows. Disabling that trigger retains the minimum-gateway
+bound. Size the database for that maximum and rollout headroom.
+
+To run more supervisors, raise `replicaCount` or `maxMembersPerGateway`. More
+than one gateway replica needs an external PostgreSQL database and a
+Deployment workload; refer to
+[Size PostgreSQL Connections](#size-postgresql-connections). For example,
+three gateways serve up to 96 supervisors at the default 32 each:
+
+```shell
+helm install openshell <chart> -n openshell \
+  --set replicaCount=3 --set workload.kind=deployment \
+  --set server.externalDbSecret=<secret> --set supervisor.replicas=80
+```
+
+Supervisor memory grows with the sandboxes it runs. The chart sets no
+`supervisor.resources` by default. For 128 sandboxes per supervisor, request
+`250m` CPU and `768Mi` memory, scale memory with `maxInstancesPerMember`, and
+leave capacity for a member failure.
+
+The chart ships `values-scale-10k.yaml` as a starting point for about 10,000
+sandboxes: 2 gateway replicas with up to 40 supervisors each, and a supervisor
+HPA from 10 to 80 replicas at 128 sandboxes each. It needs an external
+database. Set measured gateway requests for your workload before production
+use. Pull the chart to get the file, then install from the extracted copy:
+
+```shell
+helm pull oci://quay.io/ai-openshell/charts/openshell --version <version> --untar
+helm install openshell ./openshell -n openshell \
+  -f openshell/values-scale-10k.yaml --set server.externalDbSecret=<secret>
+```
+
+### Run one supervisor per node
+
+With `supervisor_topology: node`, the chart runs the shared supervisor as a
+DaemonSet, and each sandbox is served by the supervisor on its workload's node.
+A sandbox never moves to another node's supervisor.
+
+```yaml
+gatewayConfig:
+  openshell.drivers.kubernetes:
+    supervisor_topology: node
+```
+
+Each supervisor's Pod-bound token also proves its node, so the gateway accepts
+a supervisor only for its own node. Anyone who can create Pods or tokens for
+the supervisor ServiceAccount can still claim any node. We recommend the
+`Node` authorizer and the `NodeRestriction` admission plugin, so a compromised
+node's kubelet can't obtain tokens for another node's supervisor.
+
+Sandbox Pods require a supervisor Pod on their node, so run a supervisor on
+every node that can host a sandbox. If sandbox templates tolerate node taints,
+set the same tolerations in `supervisor.tolerations`; if they select a node
+pool, cover it with `supervisor.nodeSelector`. GPU nodes usually need:
+
+```yaml
+supervisor:
+  tolerations:
+    - key: nvidia.com/gpu
+      operator: Exists
+      effect: NoSchedule
+```
+
+If a sandbox's workload isn't scheduled, or its node's supervisor doesn't
+attach, within `runtime_bootstrap_grace_seconds` (300 seconds by default), a
+new sandbox enters `Error` with the cause and is deleted, and a restarted one
+stops. The window includes adding a node and starting its supervisor, so raise
+it if a cluster autoscaler adds sandbox nodes more slowly.
+
+Each supervisor accepts `supervisor.pool.maxInstancesPerMember` sandboxes, 300
+by default in this topology; set it to at least the kubelet `maxPods` of your
+sandbox nodes. Switching an existing release with `--reuse-values` keeps the
+earlier default of 128; use `--reset-then-reuse-values`. Size
+`supervisor.resources` for the sandboxes per node, and keep `replicaCount` ×
+`supervisor.pool.maxMembersPerGateway` at or above your sandbox node count. If
+your CNI allocates from each node's Pod CIDR, a `/24` holds about 250 Pods.
+
+The chart renders no PodDisruptionBudget or HPA for the DaemonSet and ignores
+`supervisor.replicas`. A rollout replaces
+`supervisor.updateStrategy.maxUnavailable` supervisors at once, default 1. When
+a node's supervisor restarts, its sandboxes pause until the replacement
+attaches within `supervisor.recoveryTimeoutSeconds`. A lost node takes its
+sandboxes with it. Set `supervisor.priorityClassName: system-node-critical` so
+other Pods are preempted or evicted before the supervisor. Clusters that limit
+critical priority classes to `kube-system` need a ResourceQuota that allows it
+in the release namespace.
+
+Switching `supervisor_topology` between `gateway` and `node` terminates
+running shared sandboxes at the recovery timeout. Restart them to run under
+the new topology.
 
 ## Next Steps
 
@@ -211,3 +979,5 @@ selected replica count.
   [Managing Certificates](/kubernetes/managing-certificates).
 - To configure user authentication and authorization, refer to
   [Access Control](/kubernetes/access-control).
+- To scrape and alert on gateway metrics, refer to
+  [Metrics](/observability/metrics).
