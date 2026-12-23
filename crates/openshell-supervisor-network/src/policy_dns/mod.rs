@@ -1538,9 +1538,7 @@ network_policies:
 
         assert_eq!(
             event.format_shorthand(),
-            // The fork's shorthand keeps the bounded message on every
-            // Failure-status event (see openshell-ocsf shorthand.rs).
-            "NET:REFUSE [MED] DENIED blocked.invalid [reason:policy_dns_ineligible] [msg:Policy DNS refused a name that is not eligible in the active policy]"
+            "NET:REFUSE [MED] DENIED blocked.invalid [reason:policy_dns_ineligible]"
         );
         assert_eq!(
             serde_json::to_value(event).unwrap()["dst_endpoint"],
