@@ -2627,6 +2627,13 @@ fn format_provider_profile_details(profile: &ProviderProfile) -> String {
     rendered
 }
 
+/// Readiness installs the updated reference for new processes. A running
+/// process keeps its ordinary static reference.
+const STATIC_CREDENTIAL_ROTATION_GUIDANCE: [&str; 2] = [
+    "Running processes keep ordinary static credential references from before this update, even with --wait.",
+    "After readiness, start new clients with `openshell sandbox exec`, or restart a sandbox's main process with `openshell sandbox stop` and `openshell sandbox start`.",
+];
+
 /// Credential update inputs and observation choices for all attached sandboxes.
 pub struct ProviderUpdateOptions<'a> {
     pub server: &'a str,
@@ -2747,6 +2754,7 @@ pub async fn provider_update(options: ProviderUpdateOptions<'_>) -> Result<()> {
         }
     }
 
+    let credentials_changed = !credential_map.is_empty();
     let response = client
         .update_provider(UpdateProviderRequest {
             request_id: String::new(),
@@ -2796,6 +2804,8 @@ pub async fn provider_update(options: ProviderUpdateOptions<'_>) -> Result<()> {
             "gateway did not return a provider mutation receipt; saved credentials cannot establish readiness"
         ));
     }
+    let show_rotation_guidance =
+        credentials_changed && !response.target_receipts.is_empty() && readiness.output == "table";
     finish_provider_mutation(
         &client,
         &response.mutation_id,
@@ -2809,7 +2819,14 @@ pub async fn provider_update(options: ProviderUpdateOptions<'_>) -> Result<()> {
         },
         readiness,
     )
-    .await
+    .await?;
+    if show_rotation_guidance {
+        // Indent like the per-target detail lines above it.
+        for line in STATIC_CREDENTIAL_ROTATION_GUIDANCE {
+            println!("  {line}");
+        }
+    }
+    Ok(())
 }
 
 pub async fn provider_delete(

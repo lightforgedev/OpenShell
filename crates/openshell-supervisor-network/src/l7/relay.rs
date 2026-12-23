@@ -1161,6 +1161,20 @@ where
             return Ok(());
         }
 
+        if config.protocol == L7Protocol::Rest
+            && reject_ambiguous_rest_query(
+                &req.raw_header,
+                &request_info,
+                &engine,
+                ctx,
+                client,
+                observer.as_ref(),
+            )
+            .await?
+        {
+            return Ok(());
+        }
+
         let hard_deny_reason = l7_request_hard_deny_reason(config.protocol, &request_info);
         let force_deny = hard_deny_reason.is_some();
         let (allowed, reason) = if let Some(reason) = hard_deny_reason {
@@ -1306,6 +1320,9 @@ where
                 crate::l7::rest::RelayRequestOptions {
                     resolver: ctx.secret_resolver.as_deref(),
                     body_classifier: ctx.body_classifier.as_deref(),
+                    graphql_post_policy: (config.protocol == L7Protocol::Graphql
+                        && req.action.eq_ignore_ascii_case("POST"))
+                    .then_some(ctx.policy_name.as_str()),
                     mcp_request_validation: (config.protocol == L7Protocol::Mcp).then_some(
                         crate::l7::rest::McpRequestValidation {
                             config,
@@ -1912,6 +1929,20 @@ where
             return Ok(());
         }
 
+        if config.protocol == L7Protocol::Rest
+            && reject_ambiguous_rest_query(
+                &req.raw_header,
+                &request_info,
+                engine,
+                ctx,
+                client,
+                None,
+            )
+            .await?
+        {
+            return Ok(());
+        }
+
         // Evaluate L7 policy via Rego (using redacted target)
         let (allowed, reason) = evaluate_l7_request(engine, ctx, &request_info)?;
 
@@ -2089,6 +2120,7 @@ where
                 crate::l7::rest::RelayRequestOptions {
                     resolver: ctx.secret_resolver.as_deref(),
                     body_classifier: ctx.body_classifier.as_deref(),
+                    graphql_post_policy: None,
                     mcp_request_validation: None,
                     credential_generation: credential_generation_guard(ctx),
                     generation_guard: Some(engine.generation_guard()),
@@ -2797,6 +2829,10 @@ where
                 crate::l7::rest::RelayRequestOptions {
                     resolver: ctx.secret_resolver.as_deref(),
                     body_classifier: ctx.body_classifier.as_deref(),
+                    graphql_post_policy: req
+                        .action
+                        .eq_ignore_ascii_case("POST")
+                        .then_some(ctx.policy_name.as_str()),
                     credential_generation: credential_generation_guard(ctx),
                     generation_guard: Some(engine.generation_guard()),
                     ..Default::default()
@@ -2950,6 +2986,85 @@ pub(crate) fn l7_request_hard_deny_reason(
                     .or_else(|| jsonrpc_response_frame_hard_deny_reason(protocol, info))
             })
         })
+}
+
+/// Check the validated wire target before forwarding a query-sensitive REST request.
+pub(crate) fn rest_query_rejection(
+    raw_header: &[u8],
+    request: &L7RequestInfo,
+    engine: &TunnelPolicyEngine,
+    ctx: &L7EvalContext,
+) -> Result<Option<&'static str>> {
+    let raw_query = raw_header
+        .split(|byte| *byte == b' ')
+        .nth(1)
+        .and_then(|target| target.splitn(2, |byte| *byte == b'?').nth(1));
+    if !raw_query.is_some_and(|query| query.contains(&b';')) {
+        return Ok(None);
+    }
+    let applies = with_l7_policy_input(engine, ctx, request, |engine| {
+        let value = engine
+            .eval_rule("data.openshell.sandbox.rest_query_rules_apply".into())
+            .map_err(|error| miette!("{error}"))?;
+        Ok(value == regorus::Value::from(true))
+    })?;
+    engine.generation_guard().ensure_current()?;
+    Ok(applies.then_some(
+        "Separate REST query parameters with '&' and encode a literal semicolon as '%3B'",
+    ))
+}
+
+async fn reject_ambiguous_rest_query<C: AsyncWrite + Unpin>(
+    raw_header: &[u8],
+    request: &L7RequestInfo,
+    engine: &TunnelPolicyEngine,
+    ctx: &L7EvalContext,
+    client: &mut C,
+    observer: Option<&EndpointObserver>,
+) -> Result<bool> {
+    let Some(detail) = rest_query_rejection(raw_header, request, engine, ctx)? else {
+        return Ok(false);
+    };
+    emit_l7_request_log(
+        ctx,
+        &request.action,
+        &request.target,
+        "deny",
+        "l7",
+        detail,
+        None,
+    );
+    if let Some(observer) = observer {
+        observer.observe(EndpointResult::PolicyDenied);
+    }
+    crate::l7::rest::send_json_response(
+        &ctx.policy_name,
+        serde_json::json!({"error": "invalid_rest_query", "detail": detail}),
+        client,
+        "403 Forbidden",
+    )
+    .await?;
+    Ok(true)
+}
+
+pub(super) fn websocket_upgrade_only(
+    engine: &TunnelPolicyEngine,
+    ctx: &L7EvalContext,
+    upgrade: &L7RequestInfo,
+) -> Result<bool> {
+    with_l7_policy_input(engine, ctx, upgrade, |engine| {
+        let result = engine
+            .eval_query(
+                "data.openshell.sandbox.websocket_upgrade_only".into(),
+                false,
+            )
+            .map_err(|error| miette!("{error}"))?;
+        Ok(result
+            .result
+            .first()
+            .and_then(|row| row.expressions.first())
+            .is_some_and(|expression| expression.value == regorus::Value::from(true)))
+    })
 }
 
 /// Check if a miette error represents a benign connection close.
@@ -3242,6 +3357,35 @@ fn evaluate_l7_request_once(
     ctx: &L7EvalContext,
     request: &L7RequestInfo,
 ) -> Result<(bool, String)> {
+    with_l7_policy_input(engine, ctx, request, |engine| {
+        let allowed = engine
+            .eval_rule("data.openshell.sandbox.allow_request".into())
+            .map_err(|e| miette!("{e}"))?;
+        let allowed = allowed == regorus::Value::from(true);
+
+        let reason = if allowed {
+            String::new()
+        } else {
+            let val = engine
+                .eval_rule("data.openshell.sandbox.request_deny_reason".into())
+                .map_err(|e| miette!("{e}"))?;
+            match val {
+                regorus::Value::String(s) => s.to_string(),
+                regorus::Value::Undefined => "request denied by policy".to_string(),
+                other => other.to_string(),
+            }
+        };
+
+        Ok((allowed, reason))
+    })
+}
+
+fn with_l7_policy_input<T>(
+    engine: &TunnelPolicyEngine,
+    ctx: &L7EvalContext,
+    request: &L7RequestInfo,
+    evaluate: impl FnOnce(&mut regorus::Engine) -> Result<T>,
+) -> Result<T> {
     engine.generation_guard().ensure_current()?;
 
     let input = serde_json::json!({
@@ -3270,25 +3414,7 @@ fn evaluate_l7_request_once(
 
     crate::opa::set_regorus_input(&mut engine, input)?;
 
-    let allowed = engine
-        .eval_rule("data.openshell.sandbox.allow_request".into())
-        .map_err(|e| miette!("{e}"))?;
-    let allowed = allowed == regorus::Value::from(true);
-
-    let reason = if allowed {
-        String::new()
-    } else {
-        let val = engine
-            .eval_rule("data.openshell.sandbox.request_deny_reason".into())
-            .map_err(|e| miette!("{e}"))?;
-        match val {
-            regorus::Value::String(s) => s.to_string(),
-            regorus::Value::Undefined => "request denied by policy".to_string(),
-            other => other.to_string(),
-        }
-    };
-
-    Ok((allowed, reason))
+    evaluate(&mut engine)
 }
 
 /// Relay HTTP traffic with credential injection only (no L7 OPA evaluation).
@@ -10109,7 +10235,7 @@ network_policies:
         run_mcp_method_relay_case(
             context,
             route_selected,
-            "POST",
+            "POST /mcp",
             headers,
             body,
             upstream_response,
@@ -10117,10 +10243,61 @@ network_policies:
         .await
     }
 
+    #[tokio::test]
+    async fn rest_query_separators_follow_the_request_rule() {
+        for enforcement in ["enforce", "audit"] {
+            let policy = format!(
+                r#"
+network_policies:
+  mcp_api:
+    endpoints:
+      - host: mcp.example.test
+        port: 8000
+        protocol: rest
+        enforcement: {enforcement}
+        rules:
+          - allow: {{ method: GET, path: /items, query: {{ label: {{ any: [paper, "pen;blue"] }} }} }}
+          - allow: {{ method: GET, path: /notes }}
+          - allow: {{ method: POST, path: /items }}
+        deny_rules:
+          - {{ method: GET, path: /notes, query: {{ blocked: "yes" }} }}
+    binaries: [{{ path: /usr/bin/python3 }}]
+"#
+            );
+            for route_selected in [false, true] {
+                for (line, allowed) in [
+                    ("GET /items?label=paper&sort=date", true),
+                    ("GET /items?label=pen%3Bblue", true),
+                    ("GET /items?label=pen;blue", false),
+                    ("GET /notes?label=pen;blue", false),
+                    ("POST /items?label=pen;blue", true),
+                ] {
+                    let (response, forwarded) = run_mcp_method_relay_case(
+                        mcp_relay_context_from_data(&policy),
+                        route_selected,
+                        line,
+                        "",
+                        "",
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                    if allowed {
+                        assert!(response.starts_with("HTTP/1.1 204"), "{line}: {response}");
+                        assert!(forwarded.starts_with(format!("{line} HTTP/1.1").as_bytes()));
+                    } else {
+                        assert!(response.starts_with("HTTP/1.1 403"), "{line}: {response}");
+                        assert!(response.contains("invalid_rest_query"), "{response}");
+                        assert!(forwarded.is_empty());
+                    }
+                }
+            }
+        }
+    }
+
     async fn run_mcp_method_relay_case(
         (config, tunnel_engine, ctx): (L7EndpointConfig, TunnelPolicyEngine, L7EvalContext),
         route_selected: bool,
-        method: &str,
+        request_line: &str,
         headers: &str,
         body: &str,
         upstream_response: &str,
@@ -10185,7 +10362,7 @@ network_policies:
             }
         });
         let request = format!(
-            "{method} /mcp HTTP/1.1\r\nHost: mcp.example.test:8000\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "{request_line} HTTP/1.1\r\nHost: mcp.example.test:8000\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
         app.write_all(request.as_bytes()).await.unwrap();
@@ -10268,7 +10445,7 @@ network_policies:
                 let (response, forwarded) = run_mcp_method_relay_case(
                     mcp_relay_context_from_data(data),
                     route_selected,
-                    method,
+                    &format!("{method} /mcp"),
                     "MCP-Protocol-Version: 2025-11-25\r\n",
                     body,
                     &upstream_response,

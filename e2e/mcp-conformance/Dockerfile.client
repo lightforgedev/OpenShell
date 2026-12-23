@@ -20,7 +20,6 @@ WORKDIR /opt/mcp-conformance
 COPY . .
 RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi
 RUN npm run build
-RUN chown -R sandbox:sandbox /opt/mcp-conformance /home/sandbox
-
+# The fixture checkout stays root-owned for both the runner and client.
 USER sandbox
 CMD ["sleep", "infinity"]

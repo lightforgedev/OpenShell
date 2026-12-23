@@ -136,4 +136,5 @@ if (body.stdout) {
 if (body.stderr) {
   process.stderr.write(body.stderr);
 }
-process.exit(body.exit_code);
+// Let stdout and stderr drain before exiting.
+process.exitCode = body.exit_code;

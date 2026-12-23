@@ -189,7 +189,12 @@ The update records which sandboxes are attached before saving the new credential
 
 Credential refresh status tells you whether OpenShell obtained credentials. [Provider readiness](/how-it-works/providers/profiles#inspect-provider-readiness) tells you whether the sandbox applied the credentials, policy, and environment for new processes. It does not test access to a backend model or cancel requests already sent upstream.
 
-After a static credential update completes, launch a new client process to use the updated reference. An existing process keeps its revision-scoped reference; readiness does not make that old reference resolve the new value. Acknowledged detach revokes retained references and removes them from environments for future launches.
+Running processes keep their ordinary static credential references, even with
+`--wait`. After readiness, start new clients with `openshell sandbox exec`, or
+restart the sandbox's main process with `openshell sandbox stop` and
+`openshell sandbox start`. The default table output repeats this reminder when
+a credential update reaches attached sandboxes. Acknowledged detach revokes
+retained references and removes them from environments for future launches.
 
 Set or clear a credential expiry timestamp:
 

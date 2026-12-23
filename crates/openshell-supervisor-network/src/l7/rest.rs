@@ -591,7 +591,7 @@ fn is_http_field_name_byte(byte: u8) -> bool {
         )
 }
 
-fn is_http_field_value_byte(byte: u8) -> bool {
+pub(super) fn is_http_field_value_byte(byte: u8) -> bool {
     byte == b'\t' || (b' '..=b'~').contains(&byte) || byte >= 0x80
 }
 
@@ -747,6 +747,7 @@ where
         RelayRequestOptions {
             resolver,
             body_classifier: None,
+            graphql_post_policy: None,
             mcp_request_validation: None,
             credential_generation: None,
             generation_guard,
@@ -774,6 +775,8 @@ pub(crate) enum WebSocketExtensionMode {
 pub(crate) struct RelayRequestOptions<'a> {
     pub(crate) resolver: Option<&'a SecretResolver>,
     pub(crate) body_classifier: Option<&'a openshell_core::secrets::body::BodyCredentialClassifier>,
+    /// Require UTF-8 JSON after outgoing GraphQL POST header transformations.
+    pub(crate) graphql_post_policy: Option<&'a str>,
     /// Revalidate buffered MCP requests after header transformations.
     pub(crate) mcp_request_validation: Option<McpRequestValidation<'a>>,
     pub(crate) credential_generation: Option<CredentialGenerationGuard<'a>>,
@@ -927,6 +930,24 @@ where
 
     let rewrite_result =
         rewrite_http_header_block(&header_bytes, options.resolver).map_err(miette::Report::new)?;
+
+    if let Some(policy) = options.graphql_post_policy
+        && let Err(detail) = crate::l7::graphql::validate_post_content_type(
+            std::str::from_utf8(&rewrite_result.rewritten).into_diagnostic()?,
+        )
+    {
+        if let Some(observer) = observer {
+            observer.observe(EndpointResult::PolicyDenied);
+        }
+        send_json_response(
+            policy,
+            serde_json::json!({"error": "unsupported_media_type", "detail": detail}),
+            client,
+            "415 Unsupported Media Type",
+        )
+        .await?;
+        return Ok(RelayOutcome::Consumed);
+    }
 
     if let Some(validation) = options.mcp_request_validation {
         // Header credential resolution and hop-by-hop cleanup must finish
@@ -2752,7 +2773,7 @@ fn parse_http_token_list(value: &str) -> Result<Vec<String>> {
     Ok(tokens)
 }
 
-fn is_http_token(value: &str) -> bool {
+pub(super) fn is_http_token(value: &str) -> bool {
     !value.is_empty()
         && value.as_bytes().iter().all(|byte| {
             matches!(
@@ -6125,6 +6146,50 @@ mod tests {
         let observer =
             EndpointObserver::begin(Some(&sender), &config).expect("begin MCP observation");
         (observer, receiver)
+    }
+
+    #[tokio::test]
+    async fn graphql_post_pins_the_wire_media_type_after_header_changes() {
+        for (headers, status) in [
+            ("Content-Type: application/json\r\n", 204),
+            ("", 415),
+            (
+                "Content-Type: application/json\r\nConnection: Content-Type\r\n",
+                415,
+            ),
+            ("Content-Type: application/x-www-form-urlencoded\r\n", 415),
+        ] {
+            let body = br#"{"query":"{ viewer }"}"#;
+            let mut wire = format!("POST /graphql HTTP/1.1\r\nHost: example.test\r\n{headers}Content-Length: {}\r\n\r\n", body.len()).into_bytes();
+            wire.extend_from_slice(body);
+            let req = request_from_buffered_http("POST", "/graphql", "/graphql", wire).unwrap();
+            let mut response = Vec::new();
+            let mut forwarded = Vec::new();
+            let mut client = tokio::io::join(tokio::io::empty(), &mut response);
+            let mut upstream = tokio::io::join(
+                b"HTTP/1.1 204 No Content\r\n\r\n".as_slice(),
+                &mut forwarded,
+            );
+            relay_http_request_with_options_guarded(
+                &req,
+                &mut client,
+                &mut upstream,
+                RelayRequestOptions {
+                    graphql_post_policy: Some("test"),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert!(response.starts_with(format!("HTTP/1.1 {status} ").as_bytes()));
+            if status == 204 {
+                let message = std::str::from_utf8(&forwarded).unwrap();
+                assert!(message.contains("\r\nContent-Type: application/json\r\n"));
+                assert!(forwarded.ends_with(body));
+            } else {
+                assert!(forwarded.is_empty());
+            }
+        }
     }
 
     #[tokio::test]

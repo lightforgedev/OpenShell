@@ -320,18 +320,21 @@ create_client_sandbox() {
   fi
 
   local sandbox_name policy_file openshell
-  sandbox_name="mcp-client-$$"
-  policy_file="$(mktemp "${TMPDIR:-/tmp}/openshell-mcp-conformance-base-policy.XXXXXX.yaml")"
-  openshell="$(openshell_bin)"
+  sandbox_name="mcp-client-$$-$1"
+  openshell="$(openshell_bin)" || return 1
+  policy_file="$(mktemp "${TMPDIR:-/tmp}/openshell-mcp-conformance-base-policy.XXXXXX.yaml")" || return 1
 
   # The upstream runner binds its per-scenario test server with listen(0), and
-  # the port can be outside the OS ephemeral range. Create the reusable sandbox
+  # the port can be outside the OS ephemeral range. Create the scenario sandbox
   # with a harmless placeholder; the client wrapper installs the exact policy
   # for each scenario URL before executing the TypeScript client.
-  python3 "${ROOT}/e2e/mcp-conformance/render-policy.py" \
+  if ! python3 "${ROOT}/e2e/mcp-conformance/render-policy.py" \
     "http://192.0.2.1:1/" "${policy_file}" \
     "${ROOT}/e2e/mcp-conformance/policy-template.yaml" \
-    "${SPEC_VERSION}" >/dev/null
+    "${SPEC_VERSION}" >/dev/null; then
+    rm -f "${policy_file}"
+    return 1
+  fi
 
   echo "Creating MCP conformance client sandbox ${sandbox_name}..." >&2
   if ! "${openshell}" sandbox create \
@@ -425,8 +428,34 @@ scenario_list_for_args() {
   printf '%s\n' "${scenario_list}"
 }
 
+run_scenario_in_runner_container() (
+  local scenario=$1
+  local scenario_index=$2
+  local bridge_host bridge_port
+
+  trap 'stop_host_bridge; cleanup_client_sandbox' EXIT
+  trap 'exit 130' INT TERM
+
+  bridge_port="$(e2e_pick_port)" || return 1
+  create_client_sandbox "${scenario_index}" || return 1
+  start_host_bridge "${bridge_port}" || return 1
+
+  bridge_host="$(host_bridge_hostname)"
+  echo "MCP conformance host bridge callback: http://${bridge_host}:${bridge_port}/run" >&2
+  # shellcheck disable=SC2016
+  docker exec \
+    --env "MCP_CONFORMANCE_HOST_BRIDGE_URL=http://${bridge_host}:${bridge_port}/run" \
+    --env "MCP_CONFORMANCE_HOST_BRIDGE_TOKEN=${HOST_BRIDGE_TOKEN}" \
+    --env "MCP_CONFORMANCE_RUNNER_IP=${RUNNER_CONTAINER_IP}" \
+    "${RUNNER_CONTAINER}" \
+    sh -c 'cd /opt/mcp-conformance && exec node dist/index.js client --command "node /tmp/openshell-mcp-runner-shim.mjs" --scenario "$1" --spec-version "$2" --expected-failures "$3" --timeout "$4"' \
+    sh "${scenario}" "${SPEC_VERSION}" "/tmp/expected-failures.yml" "${TIMEOUT_MS}" \
+    </dev/null
+)
+
 run_scenarios_in_runner_container() {
-  local bridge_host bridge_port scenario scenario_list
+  local scenario scenario_list
+  local scenario_index=0
   local -a passed=()
   local -a failed=()
 
@@ -436,25 +465,12 @@ run_scenarios_in_runner_container() {
     return 2
   fi
 
-  bridge_port="$(e2e_pick_port)"
-  create_client_sandbox || return 1
   create_runner_container || return 1
-  start_host_bridge "${bridge_port}" || return 1
-
-  bridge_host="$(host_bridge_hostname)"
-  echo "MCP conformance host bridge callback: http://${bridge_host}:${bridge_port}/run" >&2
 
   for scenario in ${scenario_list}; do
+    scenario_index=$((scenario_index + 1))
     echo "=== MCP conformance: ${scenario} ==="
-    # shellcheck disable=SC2016
-    if docker exec \
-      --env "MCP_CONFORMANCE_HOST_BRIDGE_URL=http://${bridge_host}:${bridge_port}/run" \
-      --env "MCP_CONFORMANCE_HOST_BRIDGE_TOKEN=${HOST_BRIDGE_TOKEN}" \
-      --env "MCP_CONFORMANCE_RUNNER_IP=${RUNNER_CONTAINER_IP}" \
-      "${RUNNER_CONTAINER}" \
-      sh -c 'cd /opt/mcp-conformance && exec node dist/index.js client --command "node /tmp/openshell-mcp-runner-shim.mjs" --scenario "$1" --spec-version "$2" --expected-failures "$3" --timeout "$4"' \
-      sh "${scenario}" "${SPEC_VERSION}" "/tmp/expected-failures.yml" "${TIMEOUT_MS}" \
-      </dev/null; then
+    if run_scenario_in_runner_container "${scenario}" "${scenario_index}"; then
       passed+=("${scenario}")
     else
       failed+=("${scenario}")
@@ -470,17 +486,9 @@ run_scenarios_in_runner_container() {
   fi
 }
 
-cleanup_scenario_resources() {
-  cleanup_runner_container
-  stop_host_bridge
-  cleanup_client_sandbox
-}
-
 run_scenarios_with_client_sandbox() {
-  # Tear down the runner container, host bridge, and client sandbox on any exit,
-  # including Ctrl-C / SIGTERM. The cleanups are no-ops if their resource was
-  # never created, so an early failure is safe too.
-  trap cleanup_scenario_resources EXIT
+  # Each scenario cleans up its own host bridge and managed client sandbox.
+  trap cleanup_runner_container EXIT
   trap 'exit 130' INT TERM
 
   run_scenarios_in_runner_container "$@"

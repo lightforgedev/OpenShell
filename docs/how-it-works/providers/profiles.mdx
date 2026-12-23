@@ -1077,7 +1077,14 @@ Running sandboxes periodically check for provider and policy changes. Use `--wai
 
 The policy effect applies to future effective policy reads after the sandbox observes the update. The credential environment effect applies only to new process launches after the update is observed, such as later SSH, exec, or SFTP sessions.
 
-Already-running processes keep the placeholder environment they started with. For ordinary static credentials, an existing reference retains its selected revision after a value update; readiness does not retarget that reference to the replacement value. After an update wait succeeds, launch a new process to receive the updated credential reference. Gateway-managed refresh follows its own reference lifecycle. Expiry, endpoint authorization, and acknowledged detach continue to apply when the proxy resolves retained references.
+Already-running processes keep the placeholder environment they started with.
+For ordinary static credentials, an existing reference retains its selected
+revision after a value update. After an update wait succeeds, launch a new
+client with `openshell sandbox exec`, or restart the sandbox's main process
+with `openshell sandbox stop` and `openshell sandbox start`, to receive the
+updated credential reference. Gateway-managed refresh follows its own reference
+lifecycle. Expiry, endpoint authorization, and acknowledged detach continue to
+apply when the proxy resolves retained references.
 
 For a static provider, the sequence is attach, wait, then launch client A; update, wait, then launch client B. B's first request uses the newly installed credential. Readiness does not establish that A has stopped using its retained revision or that an old upstream key can be retired.
 

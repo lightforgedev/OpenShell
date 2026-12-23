@@ -26,9 +26,15 @@ from urllib.parse import urlparse
 PORT = int(sys.argv[1])
 ROOT = Path(sys.argv[2])
 LOG_PATH = Path(sys.argv[3])
-TIMEOUT = (
-    int(os.environ.get("OPENSHELL_MCP_CONFORMANCE_CLIENT_TIMEOUT_SECONDS", "120")) + 30
+CLIENT_TIMEOUT = int(
+    os.environ.get("OPENSHELL_MCP_CONFORMANCE_CLIENT_TIMEOUT_SECONDS", "120")
 )
+POLICY_WAIT_TIMEOUT = (
+    int(os.environ.get("OPENSHELL_MCP_CONFORMANCE_POLICY_WAIT_TIMEOUT", "60"))
+    if os.environ.get("OPENSHELL_MCP_CONFORMANCE_POLICY_WAIT") == "1"
+    else 0
+)
+TIMEOUT = CLIENT_TIMEOUT + POLICY_WAIT_TIMEOUT + 30
 REQUEST_BODY_TIMEOUT_SECONDS = 10
 MAX_REQUEST_BODY_BYTES = 256 * 1024
 TOKEN_HEADER = "x-openshell-mcp-conformance-token"

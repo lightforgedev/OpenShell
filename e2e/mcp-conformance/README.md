@@ -15,8 +15,10 @@ it posts the server URL back to the host bridge (`host-bridge.py`) over HTTP. Th
 host bridge runs `client-through-openshell.sh`, which runs the upstream
 TypeScript `everything-client` inside an OpenShell client sandbox for each
 scenario, so the MCP traffic crosses the sandbox proxy. A single Docker-backed
-OpenShell e2e gateway and one reusable client sandbox serve the whole scenario
-list. The runner deliberately has no gateway credentials; keeping the privileged
+OpenShell e2e gateway serves the scenario list. Each scenario gets its own bridge
+and managed client sandbox. A caller that supplies
+`OPENSHELL_MCP_CONFORMANCE_CLIENT_SANDBOX` controls that sandbox's lifetime.
+The runner deliberately has no gateway credentials; keeping the privileged
 client launch on `host-bridge.py` is the trust boundary. The harness gives the
 runner a per-run bridge capability and gives the bridge the runner container IP.
 The bridge only accepts requests with that capability, only renders server URLs

@@ -6,8 +6,8 @@
 #
 # The modelcontextprotocol/conformance runner runs in a separate container and
 # posts the URL of its MCP test server to a host bridge, which invokes this
-# script with that URL. The parent harness creates one reusable conformance
-# client sandbox for the whole scenario list before this script is invoked. This
+# script with that URL. The parent harness creates a conformance client sandbox
+# per scenario unless the caller supplies an existing one. This
 # wrapper verifies the active gateway is reachable, applies the per-scenario
 # server policy to that sandbox, and runs the upstream TypeScript
 # everything-client inside it so its MCP traffic crosses the sandbox proxy.
@@ -46,7 +46,7 @@ require_active_gateway() {
 }
 
 SERVER_URL="$1"
-CLIENT_SANDBOX="${OPENSHELL_MCP_CONFORMANCE_CLIENT_SANDBOX:?set OPENSHELL_MCP_CONFORMANCE_CLIENT_SANDBOX to the reusable conformance client sandbox name}"
+CLIENT_SANDBOX="${OPENSHELL_MCP_CONFORMANCE_CLIENT_SANDBOX:?set OPENSHELL_MCP_CONFORMANCE_CLIENT_SANDBOX to the conformance client sandbox name}"
 POLICY_TEMPLATE="${ROOT}/e2e/mcp-conformance/policy-template.yaml"
 POLICY_WAIT="${OPENSHELL_MCP_CONFORMANCE_POLICY_WAIT:-0}"
 POLICY_WAIT_TIMEOUT="${OPENSHELL_MCP_CONFORMANCE_POLICY_WAIT_TIMEOUT:-60}"

@@ -4592,16 +4592,7 @@ fn parse_allowed_ips(raw: &[String]) -> std::result::Result<Vec<ipnet::IpNet>, S
     let mut errors = Vec::new();
 
     for entry in raw {
-        // Try as CIDR first, then as bare IP (convert to /32 or /128)
-        let parsed = entry.parse::<ipnet::IpNet>().or_else(|_| {
-            entry
-                .parse::<IpAddr>()
-                .map(|ip| match ip {
-                    IpAddr::V4(v4) => ipnet::IpNet::V4(ipnet::Ipv4Net::from(v4)),
-                    IpAddr::V6(v6) => ipnet::IpNet::V6(ipnet::Ipv6Net::from(v6)),
-                })
-                .map_err(|_| ())
-        });
+        let parsed = openshell_core::net::parse_ip_net(entry);
 
         match parsed {
             Ok(n) => {
@@ -4635,7 +4626,7 @@ fn parse_allowed_ips(raw: &[String]) -> std::result::Result<Vec<ipnet::IpNet>, S
                 }
                 nets.push(n);
             }
-            Err(()) => errors.push(format!("invalid CIDR/IP in allowed_ips: {entry}")),
+            Err(_) => errors.push(format!("invalid CIDR/IP in allowed_ips: {entry}")),
         }
     }
 
@@ -5143,6 +5134,7 @@ fn complete_chunked_body_prefix_len(bytes: &[u8]) -> Option<usize> {
 
 struct ForwardRelayOptions<'a> {
     body_classifier: Option<&'a secrets::body::BodyCredentialClassifier>,
+    graphql_post_policy: Option<&'a str>,
     generation_guard: &'a PolicyGenerationGuard,
     credential_generation: Option<crate::l7::rest::CredentialGenerationGuard<'a>>,
     websocket_extensions: crate::l7::rest::WebSocketExtensionMode,
@@ -5204,6 +5196,7 @@ where
         crate::l7::rest::RelayRequestOptions {
             resolver: options.secret_resolver,
             body_classifier: options.body_classifier,
+            graphql_post_policy: options.graphql_post_policy,
             mcp_request_validation: None,
             credential_generation: options.credential_generation,
             generation_guard: Some(options.generation_guard),
@@ -5937,8 +5930,19 @@ async fn handle_forward_proxy(
             jsonrpc,
         };
 
-        let hard_deny_reason =
-            crate::l7::relay::l7_request_hard_deny_reason(l7_config.config.protocol, &request_info);
+        let invalid_rest_query = if l7_config.config.protocol == crate::l7::L7Protocol::Rest {
+            crate::l7::relay::rest_query_rejection(
+                &forward_request_bytes,
+                &request_info,
+                &tunnel_engine,
+                &l7_ctx,
+            )?
+        } else {
+            None
+        };
+        let hard_deny_reason = invalid_rest_query.map(str::to_owned).or_else(|| {
+            crate::l7::relay::l7_request_hard_deny_reason(l7_config.config.protocol, &request_info)
+        });
         let force_deny = hard_deny_reason.is_some();
         let (allowed, reason) = hard_deny_reason.map_or_else(
             || {
@@ -6049,7 +6053,11 @@ async fn handle_forward_proxy(
                 &build_json_error_response(
                     403,
                     "Forbidden",
-                    "policy_denied",
+                    if invalid_rest_query.is_some() {
+                        "invalid_rest_query"
+                    } else {
+                        "policy_denied"
+                    },
                     &format!(
                         "{method} {host_lc}:{port}{telemetry_path} denied by L7 policy: {reason}"
                     ),
@@ -6568,6 +6576,11 @@ async fn handle_forward_proxy(
         client,
         &mut upstream,
         ForwardRelayOptions {
+            graphql_post_policy: (method.eq_ignore_ascii_case("POST")
+                && forward_upgrade_config
+                    .as_ref()
+                    .is_some_and(|config| config.protocol == crate::l7::L7Protocol::Graphql))
+            .then_some(l7_ctx.policy_name.as_str()),
             generation_guard: &forward_generation_guard,
             credential_generation,
             websocket_extensions,
@@ -10471,6 +10484,7 @@ network_policies:
             &mut proxy_to_client,
             &mut proxy_to_upstream,
             ForwardRelayOptions {
+                graphql_post_policy: None,
                 body_classifier: None,
                 generation_guard: &guard,
                 credential_generation: None,
@@ -10560,6 +10574,7 @@ network_policies:
             &mut proxy_to_client,
             &mut proxy_to_upstream,
             ForwardRelayOptions {
+                graphql_post_policy: None,
                 body_classifier: None,
                 generation_guard: &guard,
                 credential_generation: None,
@@ -10682,6 +10697,7 @@ network_policies:
             &mut proxy_to_client,
             &mut proxy_to_upstream,
             ForwardRelayOptions {
+                graphql_post_policy: None,
                 generation_guard: &guard,
                 credential_generation: None,
                 body_classifier,
@@ -10949,6 +10965,7 @@ network_policies:
                 &mut proxy_to_client,
                 &mut proxy_to_upstream,
                 ForwardRelayOptions {
+                    graphql_post_policy: None,
                     generation_guard: guard,
                     credential_generation: None,
                     body_classifier: None,
@@ -13497,6 +13514,7 @@ network_policies:
             &mut proxy_to_client,
             &mut proxy_to_upstream,
             ForwardRelayOptions {
+                graphql_post_policy: None,
                 generation_guard: &guard,
                 credential_generation: None,
                 body_classifier: None,
@@ -13581,6 +13599,7 @@ network_policies:
             &mut proxy_to_client,
             &mut proxy_to_upstream,
             ForwardRelayOptions {
+                graphql_post_policy: None,
                 generation_guard: &guard,
                 credential_generation: None,
                 body_classifier: None,
@@ -13672,6 +13691,7 @@ network_policies:
             &mut proxy_to_client,
             &mut proxy_to_upstream,
             ForwardRelayOptions {
+                graphql_post_policy: None,
                 generation_guard: &guard,
                 credential_generation: None,
                 body_classifier: None,
@@ -13725,6 +13745,7 @@ network_policies:
             &mut proxy_to_client,
             &mut proxy_to_upstream,
             ForwardRelayOptions {
+                graphql_post_policy: None,
                 generation_guard: &guard,
                 credential_generation: None,
                 body_classifier: None,
@@ -14166,6 +14187,14 @@ network_policies:
         endpoint_yaml: &str,
         target: &str,
     ) -> (Vec<u8>, Vec<String>) {
+        let request = format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        drive_forward_request_through_handler(endpoint_yaml, request).await
+    }
+
+    async fn drive_forward_request_through_handler(
+        endpoint_yaml: &str,
+        request: String,
+    ) -> (Vec<u8>, Vec<String>) {
         const POLICY_REGO: &str = include_str!("../data/sandbox-policy.rego");
 
         let exe = std::env::current_exe().expect("current_exe");
@@ -14185,10 +14214,8 @@ network_policies:
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy_port = listener.local_addr().unwrap().port();
-        let target = target.to_string();
         let client = tokio::spawn(async move {
             let mut socket = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
-            let request = format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
             socket.write_all(request.as_bytes()).await.unwrap();
             let mut response = Vec::new();
             socket.read_to_end(&mut response).await.unwrap();
@@ -14295,6 +14322,27 @@ network_policies:
             !resp.contains("503"),
             "SSRF runs before the fail-closed gate, so the 503 must not appear; got: {resp:?}"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn forward_graphql_post_rejects_non_json_and_url_operation_parameters() {
+        let endpoint =
+            "      - { host: 127.0.0.1, port: 80, protocol: graphql, access: read-only }\n";
+        let body = r#"{"query":"{ viewer }"}"#;
+        for (target, content_type) in [
+            ("/graphql?operationName=Example", "application/json"),
+            ("/graphql", "text/plain"),
+        ] {
+            let request = format!(
+                "POST http://127.0.0.1{target} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let (response, stages) = drive_forward_request_through_handler(endpoint, request).await;
+            let response = String::from_utf8(response).unwrap();
+            assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+            assert!(stages.iter().any(|stage| stage == "forward-l7-deny"));
+        }
     }
 
     #[tokio::test]

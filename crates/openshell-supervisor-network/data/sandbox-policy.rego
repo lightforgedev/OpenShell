@@ -271,6 +271,52 @@ deny_request if {
 	_policy_denies_l7(policy)
 }
 
+# Restrict binary messages if every endpoint granting the upgrade is read-only.
+_websocket_upgrade_endpoints := {ep |
+	some name in _matching_policy_names
+	some ep in data.network_policies[name].endpoints
+	endpoint_matches_l7_request(ep, input.network, input.request)
+	request_allowed_for_endpoint(input.request, ep)
+}
+
+default websocket_upgrade_only := false
+
+websocket_upgrade_only if {
+	count(_websocket_upgrade_endpoints) > 0
+	every ep in _websocket_upgrade_endpoints {
+		ep.protocol == "websocket"
+		ep.access == "read-only"
+	}
+}
+
+rest_method_path_matches(request, rule) if {
+	method_matches(request.method, rule.method)
+	path_matches(request.path, rule.path)
+}
+
+default rest_query_rules_apply := false
+
+rest_query_rules_apply if {
+	some name in _matching_policy_names
+	some ep in data.network_policies[name].endpoints
+	endpoint_matches_l7_request(ep, input.network, input.request)
+	endpoint_checks_rest_query(ep)
+}
+
+endpoint_checks_rest_query(ep) if {
+	lower(ep.protocol) == "rest"
+	some rule in ep.rules
+	count(rule.allow.query) > 0
+	rest_method_path_matches(input.request, rule.allow)
+}
+
+endpoint_checks_rest_query(ep) if {
+	not jsonrpc_family_endpoint(ep)
+	some rule in ep.deny_rules
+	count(rule.query) > 0
+	rest_method_path_matches(input.request, rule)
+}
+
 # --- L7 deny rule matching: REST method + path + query ---
 
 request_denied_for_endpoint(request, endpoint) if {
@@ -278,8 +324,7 @@ request_denied_for_endpoint(request, endpoint) if {
 	some deny_rule
 	deny_rule := endpoint.deny_rules[_]
 	deny_rule.method
-	method_matches(request.method, deny_rule.method)
-	path_matches(request.path, deny_rule.path)
+	rest_method_path_matches(request, deny_rule)
 	deny_query_params_match(request, deny_rule)
 }
 
@@ -448,8 +493,7 @@ request_allowed_for_endpoint(request, endpoint) if {
 	some rule
 	rule := endpoint.rules[_]
 	rule.allow.method
-	method_matches(request.method, rule.allow.method)
-	path_matches(request.path, rule.allow.path)
+	rest_method_path_matches(request, rule.allow)
 	query_params_match(request, rule)
 }
 
@@ -881,13 +925,37 @@ _policy_endpoint_configs(policy) := [ep |
 	endpoint_has_extended_config(ep)
 ]
 
+# An endpoint that names a host takes precedence over a hostless
+# `allowed_ips` endpoint. When any host-naming endpoint in a binary-matched
+# policy matches the request, hostless configs are dropped, even if the
+# hosted endpoint has no extended config. Otherwise a plain `host:port`
+# endpoint would inherit the hostless endpoint's SSRF allowlist. Allow and
+# deny decisions still union over every matching policy.
+# The validator checks every endpoint pair regardless of binaries. Keep that
+# invariant: this shadowing spans policies and must never discard restrictions
+# on the basis of a narrower binary selector. Path selection happens later in
+# the relay; the host match here intentionally uses only host and port.
+_hosted_endpoint_matches if {
+	some pname
+	_matching_policy_names[pname]
+	ep := data.network_policies[pname].endpoints[_]
+	object.get(ep, "host", "") != ""
+	endpoint_matches_request(ep, input.network)
+}
+
 _matching_endpoint_configs := [cfg |
 	some pname
 	_matching_policy_names[pname]
 	cfgs := _policy_endpoint_configs(data.network_policies[pname])
 	cfg := cfgs[_]
 	endpoint_has_extended_config(cfg)
+	not _hostless_config_shadowed(cfg)
 ]
+
+_hostless_config_shadowed(cfg) if {
+	object.get(cfg, "host", "") == ""
+	_hosted_endpoint_matches
+}
 
 # Full matched endpoint records are kept separate from the legacy
 # endpoint-config list, which intentionally contains only connection/L7

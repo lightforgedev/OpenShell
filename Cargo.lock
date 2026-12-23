@@ -4835,6 +4835,7 @@ dependencies = [
  "ipnet",
  "libc",
  "miette",
+ "mime",
  "noyalib",
  "openshell-binary-identity",
  "openshell-core",
