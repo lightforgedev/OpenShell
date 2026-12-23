@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::persistence::{
-    DraftChunkRecord, PersistenceError, PersistenceResult, PolicyRecord, SetResourceVersion, Store,
+    DRAFT_CHUNK_OBJECT_TYPE, DraftChunkRecord, POLICY_OBJECT_TYPE, PersistenceError,
+    PersistenceResult, PolicyRecord, SetResourceVersion, Store, metrics,
 };
 use crate::storage_proto::{DraftChunkPayload, PolicyRevisionPayload};
 use openshell_core::proto::{NetworkPolicyRule, Sandbox, SandboxPolicy as ProtoSandboxPolicy};
@@ -136,6 +137,14 @@ pub fn project_policy_revision_onto_sandbox(
 }
 
 pub trait PolicyStoreExt {
+    /// Insert version-one policy history when the sandbox still has no policy
+    /// revisions. Existing history and apply status are left untouched.
+    async fn put_initial_policy_revision(
+        &self,
+        record: &PolicyRecord,
+        workspace: &str,
+    ) -> PersistenceResult<()>;
+
     async fn put_policy_revision(
         &self,
         id: &str,
@@ -253,12 +262,46 @@ pub trait PolicyStoreExt {
         chunk: &DraftChunkRecord,
     ) -> PersistenceResult<bool>;
 
+    /// Store `evaluated`'s evaluation fields only if the proposal is still the
+    /// one `expected` recorded: same rule name, proposed rule, and review
+    /// token. Every other field keeps its current stored value, so a
+    /// concurrent edit or observation is never reverted. Returns `false` when
+    /// the proposal changed or is no longer pending or rejected.
+    async fn update_draft_chunk_evaluation_if_unchanged(
+        &self,
+        expected: &DraftChunkRecord,
+        evaluated: &DraftChunkRecord,
+    ) -> PersistenceResult<bool>;
+
     async fn delete_draft_chunks(&self, sandbox_id: &str, status: &str) -> PersistenceResult<u64>;
 
     async fn get_draft_version(&self, sandbox_id: &str) -> PersistenceResult<i64>;
 }
 
+// Observe the backend boundary once, without changing the caller's trace span.
+macro_rules! policy_store_dispatch {
+    ($self:ident.$method:ident($($arg:expr),*), $object_type:expr) => {
+        metrics::observe($self.backend_name(), stringify!($method), $object_type, async {
+            match $self {
+                Store::Postgres(store) => store.$method($($arg),*).await,
+                Store::Sqlite(store) => store.$method($($arg),*).await,
+            }
+        }).await
+    };
+}
+
 impl PolicyStoreExt for Store {
+    async fn put_initial_policy_revision(
+        &self,
+        record: &PolicyRecord,
+        workspace: &str,
+    ) -> PersistenceResult<()> {
+        policy_store_dispatch!(
+            self.put_initial_policy_revision(record, workspace),
+            POLICY_OBJECT_TYPE
+        )
+    }
+
     async fn put_policy_revision(
         &self,
         id: &str,
@@ -268,45 +311,31 @@ impl PolicyStoreExt for Store {
         payload: &[u8],
         hash: &str,
     ) -> PersistenceResult<()> {
-        match self {
-            Self::Postgres(store) => {
-                store
-                    .put_policy_revision(id, sandbox_id, workspace, version, payload, hash)
-                    .await
-            }
-            Self::Sqlite(store) => {
-                store
-                    .put_policy_revision(id, sandbox_id, workspace, version, payload, hash)
-                    .await
-            }
-        }
+        policy_store_dispatch!(
+            self.put_policy_revision(id, sandbox_id, workspace, version, payload, hash),
+            POLICY_OBJECT_TYPE
+        )
     }
 
     async fn put_policy_revision_atomic(
         &self,
         write: &AtomicPolicyRevisionWrite,
     ) -> PersistenceResult<Sandbox> {
-        match self {
-            Self::Postgres(store) => store.put_policy_revision_atomic(write).await,
-            Self::Sqlite(store) => store.put_policy_revision_atomic(write).await,
-        }
+        policy_store_dispatch!(self.put_policy_revision_atomic(write), POLICY_OBJECT_TYPE)
     }
 
     async fn get_latest_policy(&self, sandbox_id: &str) -> PersistenceResult<Option<PolicyRecord>> {
-        match self {
-            Self::Postgres(store) => store.get_latest_policy(sandbox_id).await,
-            Self::Sqlite(store) => store.get_latest_policy(sandbox_id).await,
-        }
+        policy_store_dispatch!(self.get_latest_policy(sandbox_id), POLICY_OBJECT_TYPE)
     }
 
     async fn get_latest_loaded_policy(
         &self,
         sandbox_id: &str,
     ) -> PersistenceResult<Option<PolicyRecord>> {
-        match self {
-            Self::Postgres(store) => store.get_latest_loaded_policy(sandbox_id).await,
-            Self::Sqlite(store) => store.get_latest_loaded_policy(sandbox_id).await,
-        }
+        policy_store_dispatch!(
+            self.get_latest_loaded_policy(sandbox_id),
+            POLICY_OBJECT_TYPE
+        )
     }
 
     async fn get_policy_by_version(
@@ -314,10 +343,10 @@ impl PolicyStoreExt for Store {
         sandbox_id: &str,
         version: i64,
     ) -> PersistenceResult<Option<PolicyRecord>> {
-        match self {
-            Self::Postgres(store) => store.get_policy_by_version(sandbox_id, version).await,
-            Self::Sqlite(store) => store.get_policy_by_version(sandbox_id, version).await,
-        }
+        policy_store_dispatch!(
+            self.get_policy_by_version(sandbox_id, version),
+            POLICY_OBJECT_TYPE
+        )
     }
 
     async fn list_policies(
@@ -326,10 +355,10 @@ impl PolicyStoreExt for Store {
         limit: u32,
         offset: u32,
     ) -> PersistenceResult<Vec<PolicyRecord>> {
-        match self {
-            Self::Postgres(store) => store.list_policies(sandbox_id, limit, offset).await,
-            Self::Sqlite(store) => store.list_policies(sandbox_id, limit, offset).await,
-        }
+        policy_store_dispatch!(
+            self.list_policies(sandbox_id, limit, offset),
+            POLICY_OBJECT_TYPE
+        )
     }
 
     async fn list_policies_before(
@@ -338,18 +367,10 @@ impl PolicyStoreExt for Store {
         limit: u32,
         before_version: Option<i64>,
     ) -> PersistenceResult<Vec<PolicyRecord>> {
-        match self {
-            Self::Postgres(store) => {
-                store
-                    .list_policies_before(sandbox_id, limit, before_version)
-                    .await
-            }
-            Self::Sqlite(store) => {
-                store
-                    .list_policies_before(sandbox_id, limit, before_version)
-                    .await
-            }
-        }
+        policy_store_dispatch!(
+            self.list_policies_before(sandbox_id, limit, before_version),
+            POLICY_OBJECT_TYPE
+        )
     }
 
     async fn update_policy_status(
@@ -360,18 +381,10 @@ impl PolicyStoreExt for Store {
         load_error: Option<&str>,
         loaded_at_ms: Option<i64>,
     ) -> PersistenceResult<bool> {
-        match self {
-            Self::Postgres(store) => {
-                store
-                    .update_policy_status(sandbox_id, version, status, load_error, loaded_at_ms)
-                    .await
-            }
-            Self::Sqlite(store) => {
-                store
-                    .update_policy_status(sandbox_id, version, status, load_error, loaded_at_ms)
-                    .await
-            }
-        }
+        policy_store_dispatch!(
+            self.update_policy_status(sandbox_id, version, status, load_error, loaded_at_ms),
+            POLICY_OBJECT_TYPE
+        )
     }
 
     async fn supersede_older_policies(
@@ -379,18 +392,10 @@ impl PolicyStoreExt for Store {
         sandbox_id: &str,
         before_version: i64,
     ) -> PersistenceResult<u64> {
-        match self {
-            Self::Postgres(store) => {
-                store
-                    .supersede_older_policies(sandbox_id, before_version)
-                    .await
-            }
-            Self::Sqlite(store) => {
-                store
-                    .supersede_older_policies(sandbox_id, before_version)
-                    .await
-            }
-        }
+        policy_store_dispatch!(
+            self.supersede_older_policies(sandbox_id, before_version),
+            POLICY_OBJECT_TYPE
+        )
     }
 
     async fn put_draft_chunk(
@@ -399,17 +404,14 @@ impl PolicyStoreExt for Store {
         dedup_key: Option<&str>,
         workspace: &str,
     ) -> PersistenceResult<String> {
-        match self {
-            Self::Postgres(store) => store.put_draft_chunk(chunk, dedup_key, workspace).await,
-            Self::Sqlite(store) => store.put_draft_chunk(chunk, dedup_key, workspace).await,
-        }
+        policy_store_dispatch!(
+            self.put_draft_chunk(chunk, dedup_key, workspace),
+            DRAFT_CHUNK_OBJECT_TYPE
+        )
     }
 
     async fn get_draft_chunk(&self, id: &str) -> PersistenceResult<Option<DraftChunkRecord>> {
-        match self {
-            Self::Postgres(store) => store.get_draft_chunk(id).await,
-            Self::Sqlite(store) => store.get_draft_chunk(id).await,
-        }
+        policy_store_dispatch!(self.get_draft_chunk(id), DRAFT_CHUNK_OBJECT_TYPE)
     }
 
     async fn list_draft_chunks(
@@ -417,10 +419,10 @@ impl PolicyStoreExt for Store {
         sandbox_id: &str,
         status_filter: Option<&str>,
     ) -> PersistenceResult<Vec<DraftChunkRecord>> {
-        match self {
-            Self::Postgres(store) => store.list_draft_chunks(sandbox_id, status_filter).await,
-            Self::Sqlite(store) => store.list_draft_chunks(sandbox_id, status_filter).await,
-        }
+        policy_store_dispatch!(
+            self.list_draft_chunks(sandbox_id, status_filter),
+            DRAFT_CHUNK_OBJECT_TYPE
+        )
     }
 
     async fn update_draft_chunk_status(
@@ -430,18 +432,10 @@ impl PolicyStoreExt for Store {
         decided_at_ms: Option<i64>,
         rejection_reason: Option<&str>,
     ) -> PersistenceResult<bool> {
-        match self {
-            Self::Postgres(store) => {
-                store
-                    .update_draft_chunk_status(id, status, decided_at_ms, rejection_reason)
-                    .await
-            }
-            Self::Sqlite(store) => {
-                store
-                    .update_draft_chunk_status(id, status, decided_at_ms, rejection_reason)
-                    .await
-            }
-        }
+        policy_store_dispatch!(
+            self.update_draft_chunk_status(id, status, decided_at_ms, rejection_reason),
+            DRAFT_CHUNK_OBJECT_TYPE
+        )
     }
 
     async fn conditionally_reject_draft_chunk(
@@ -450,42 +444,42 @@ impl PolicyStoreExt for Store {
         decided_at_ms: i64,
         rejection_reason: &str,
     ) -> PersistenceResult<bool> {
-        match self {
-            Self::Postgres(store) => {
-                store
-                    .conditionally_reject_draft_chunk(id, decided_at_ms, rejection_reason)
-                    .await
-            }
-            Self::Sqlite(store) => {
-                store
-                    .conditionally_reject_draft_chunk(id, decided_at_ms, rejection_reason)
-                    .await
-            }
-        }
+        policy_store_dispatch!(
+            self.conditionally_reject_draft_chunk(id, decided_at_ms, rejection_reason),
+            DRAFT_CHUNK_OBJECT_TYPE
+        )
     }
 
     async fn update_draft_chunk_evaluation(
         &self,
         chunk: &DraftChunkRecord,
     ) -> PersistenceResult<bool> {
-        match self {
-            Self::Postgres(store) => store.update_draft_chunk_evaluation(chunk).await,
-            Self::Sqlite(store) => store.update_draft_chunk_evaluation(chunk).await,
-        }
+        policy_store_dispatch!(
+            self.update_draft_chunk_evaluation(chunk),
+            DRAFT_CHUNK_OBJECT_TYPE
+        )
+    }
+
+    async fn update_draft_chunk_evaluation_if_unchanged(
+        &self,
+        expected: &DraftChunkRecord,
+        evaluated: &DraftChunkRecord,
+    ) -> PersistenceResult<bool> {
+        policy_store_dispatch!(
+            self.update_draft_chunk_evaluation_if_unchanged(expected, evaluated),
+            DRAFT_CHUNK_OBJECT_TYPE
+        )
     }
 
     async fn delete_draft_chunks(&self, sandbox_id: &str, status: &str) -> PersistenceResult<u64> {
-        match self {
-            Self::Postgres(store) => store.delete_draft_chunks(sandbox_id, status).await,
-            Self::Sqlite(store) => store.delete_draft_chunks(sandbox_id, status).await,
-        }
+        policy_store_dispatch!(
+            self.delete_draft_chunks(sandbox_id, status),
+            DRAFT_CHUNK_OBJECT_TYPE
+        )
     }
 
     async fn get_draft_version(&self, sandbox_id: &str) -> PersistenceResult<i64> {
-        match self {
-            Self::Postgres(store) => store.get_draft_version(sandbox_id).await,
-            Self::Sqlite(store) => store.get_draft_version(sandbox_id).await,
-        }
+        policy_store_dispatch!(self.get_draft_version(sandbox_id), DRAFT_CHUNK_OBJECT_TYPE)
     }
 }
 
@@ -579,6 +573,43 @@ pub fn draft_chunk_payload_from_record(chunk: &DraftChunkRecord) -> PersistenceR
         candidate_effective_policy: chunk.candidate_effective_policy.clone(),
     }
     .encode_to_vec())
+}
+
+/// Whether `current` is still the proposal an evaluation was computed from.
+pub fn draft_chunk_evaluation_inputs_match(
+    current: &DraftChunkRecord,
+    expected: &DraftChunkRecord,
+) -> bool {
+    current.rule_name == expected.rule_name
+        && current.proposed_rule == expected.proposed_rule
+        && current.review_token == expected.review_token
+}
+
+/// Copy the policy-dependent evaluation fields from `evaluated` onto the
+/// currently stored record, leaving edits and observation counters as stored.
+pub fn apply_draft_chunk_evaluation(current: &mut DraftChunkRecord, evaluated: &DraftChunkRecord) {
+    current.rule_name.clone_from(&evaluated.rule_name);
+    current.proposed_rule.clone_from(&evaluated.proposed_rule);
+    current
+        .validation_result
+        .clone_from(&evaluated.validation_result);
+    current
+        .application_error
+        .clone_from(&evaluated.application_error);
+    current.review_token.clone_from(&evaluated.review_token);
+    current
+        .current_effective_policy_hash
+        .clone_from(&evaluated.current_effective_policy_hash);
+    current
+        .candidate_effective_policy_hash
+        .clone_from(&evaluated.candidate_effective_policy_hash);
+    current
+        .current_effective_policy
+        .clone_from(&evaluated.current_effective_policy);
+    current
+        .candidate_effective_policy
+        .clone_from(&evaluated.candidate_effective_policy);
+    current.last_seen_ms = evaluated.last_seen_ms;
 }
 
 pub fn draft_chunk_record_from_parts(

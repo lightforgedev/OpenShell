@@ -14,19 +14,17 @@ Use the SDK and gateway from the same OpenShell release when possible.
 
 ## Install the SDK
 
-The package requires Node.js 20.3 or later and is currently distributed through
-GitHub Packages. Configure the `@nvidia` scope in your project `.npmrc`:
-
-```text
-@nvidia:registry=https://npm.pkg.github.com
-```
-
-Authenticate npm with a GitHub token that has `read:packages`, then install the
-package:
+The package requires Node.js 20.3 or later. It is developed in
+[ai-openshell/sdk-typescript](https://github.com/ai-openshell/sdk-typescript)
+and published to npmjs.org:
 
 ```shell
-npm install @nvidia/openshell-sdk
+npm install @ai-openshell/sdk
 ```
+
+The earlier `@nvidia/openshell-sdk` package on GitHub Packages is deprecated. It
+re-exports `@ai-openshell/sdk`, so existing code keeps working until you
+switch the dependency and imports to the new name.
 
 ## Connect to a Gateway
 
@@ -34,7 +32,7 @@ npm install @nvidia/openshell-sdk
 so call `health()` when startup must verify connectivity:
 
 ```ts
-import { OpenShellClient } from '@nvidia/openshell-sdk'
+import { OpenShellClient } from '@ai-openshell/sdk'
 
 const client = await OpenShellClient.connect({
   gateway: 'https://gateway.example.com',
@@ -49,7 +47,7 @@ For long-running OIDC service automation, use a renewable client-credentials
 provider:
 
 ```ts
-import { clientCredentials, OpenShellClient } from '@nvidia/openshell-sdk'
+import { clientCredentials, OpenShellClient } from '@ai-openshell/sdk'
 
 const client = await OpenShellClient.connect({
   gateway: 'https://gateway.example.com',
@@ -64,6 +62,44 @@ const client = await OpenShellClient.connect({
 
 The provider retains credentials and tokens in memory and renews the access
 token before expiry.
+
+## Retrieve Provider Credentials
+
+Connect directly with a trusted `OU=operator` client certificate after enabling
+[operator authentication](/how-it-works/gateways/authentication#mtls-operators).
+Do not supply an OIDC or edge token for this connection. No sandbox creation or
+provider attachment is required.
+
+```ts
+import { readFileSync } from 'node:fs'
+import { OpenShellClient } from '@ai-openshell/sdk'
+
+const operator = await OpenShellClient.connect({
+  gateway: 'https://gateway.example.com',
+  caCert: readFileSync('ca.crt'),
+  clientCert: readFileSync('operator.crt'),
+  clientKey: readFileSync('operator.key'),
+})
+const credentials = await operator.providers.getCredentials(
+  'my-graph',
+  ['MS_GRAPH_ACCESS_TOKEN'],
+  { workspace: 'production', minimumRemainingLifetimeSecs: 300 },
+)
+const token = credentials.MS_GRAPH_ACCESS_TOKEN!.value
+```
+
+`ProviderClient.connect()` provides the same API as a standalone client. Unlike
+sandbox operations, `getCredentials()` requires an explicit workspace. It returns
+a record of `ProviderCredentialValue` objects with `value` and optional
+`expirationTime`, a `Date`. Sub-millisecond expiration precision is truncated.
+`minimumRemainingLifetimeSecs` accepts fractional seconds; omission or zero uses
+the gateway default. Pass `signal` or `timeoutMs` in the operation options to
+bound delivery. The helper does not retry or cache exports, and canceled delivery
+does not roll back a gateway refresh that has already started.
+
+Keep returned values out of logs and shared output. See
+[Retrieve Runtime Credentials](/how-it-works/providers/overview#retrieve-runtime-credentials)
+for freshness, supported credentials, and the export security boundary.
 
 ## Create and Use a Sandbox
 
@@ -92,19 +128,45 @@ if (deletion.outcome === 'accepted') {
 }
 ```
 
+Sandbox refs returned by `create`, `get`, and `list` include `createdAtMs`, the
+creation time in epoch milliseconds. It is absent when the gateway omits it.
+
 `client.sandbox` also supports streaming and interactive exec, TCP forwarding,
 SSH sessions, sandbox provider attachment, configuration, and policy. Close
 operation-scoped streams and forwarding handles when finished. The root client
 does not retain a dedicated session and has no `close()` method.
 
+## Watch Logs and Events
+
+`watchLogs` streams a sandbox's log lines and platform events with automatic
+reconnect and loss-aware resume. Pass a previous item's `cursor` back in as
+`resumeAfterCursor` to continue after a restart without gaps or duplicates:
+
+```ts
+for await (const item of client.sandbox.watchLogs(sandbox.name, { followLogs: true })) {
+  if (item.kind === 'log') {
+    console.log(`${item.line.level} ${item.line.message}`)
+  } else if (item.kind === 'warning') {
+    console.warn(`gap: ${item.message}`)
+  }
+}
+```
+
+When a resume cursor has expired, `watchLogs` stops with an `SdkError` whose
+`code` is `rpc` and whose `connectCode` is `Code.OutOfRange`. To accept the missing
+events, start a new watch with an empty `resumeAfterCursor`.
+
+See [Loss and Resume](/observability/logs#loss-and-resume) for the cursor and resume
+contract this method implements.
+
 ## Use the Raw Client
 
 Use `client.raw` for RPCs that the curated clients do not yet wrap. Import
-generated message schemas and types from `@nvidia/openshell-sdk/raw`. Raw calls
+generated message schemas and types from `@ai-openshell/sdk/raw`. Raw calls
 return protobuf wire shapes, while curated calls return SDK-specific types.
 
 ## Next Steps
 
 - Review [Gateway Authentication](/how-it-works/gateways/authentication) for OIDC and service authentication.
 - Review [API Errors](/sdk/api-errors) for structured error handling.
-- See the [TypeScript SDK source documentation](https://github.com/NVIDIA/OpenShell/tree/main/sdk/typescript) for streaming, forwarding, and raw client examples.
+- See the [TypeScript SDK source documentation](https://github.com/ai-openshell/openshell/tree/main/sdk/typescript) for streaming, forwarding, and raw client examples.

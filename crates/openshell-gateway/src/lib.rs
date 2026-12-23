@@ -16,31 +16,36 @@ compile_error!(
      build a telemetry-free gateway with `--no-default-features --features defaults-without-telemetry`"
 );
 
-#[cfg(all(not(target_os = "windows"), feature = "compute-driver-vm"))]
+#[cfg(all(not(target_os = "windows"), feature = "driver-launcher"))]
+mod docker;
+#[cfg(all(not(target_os = "windows"), feature = "driver-launcher"))]
+mod launcher;
+#[cfg(all(not(target_os = "windows"), feature = "driver-launcher"))]
+mod local_driver;
+#[cfg(all(not(target_os = "windows"), feature = "driver-launcher"))]
+mod podman;
+#[cfg(all(not(target_os = "windows"), feature = "driver-launcher"))]
 mod vm;
 
-#[cfg(any(
-    all(target_os = "windows", feature = "compute-driver-mxc"),
-    all(
-        not(target_os = "windows"),
-        any(
-            feature = "compute-driver-docker",
-            feature = "compute-driver-kubernetes",
-            feature = "compute-driver-podman",
-            feature = "compute-driver-vm"
-        )
-    )
+#[cfg(all(
+    not(target_os = "windows"),
+    any(feature = "driver-launcher", feature = "compute-driver-kubernetes")
 ))]
 use openshell_core::telemetry::TelemetryComputeDriver;
 #[cfg(any(
     target_os = "windows",
-    feature = "compute-driver-docker",
-    feature = "compute-driver-kubernetes",
-    feature = "compute-driver-podman",
-    feature = "compute-driver-vm"
+    feature = "driver-launcher",
+    feature = "compute-driver-kubernetes"
 ))]
 use openshell_server::ComputeDriverRegistration;
 use openshell_server::ComputeDriverRegistry;
+#[cfg(all(not(target_os = "windows"), feature = "compute-driver-kubernetes"))]
+use openshell_server::config_file::OtlpConfig;
+
+#[cfg(all(not(target_os = "windows"), feature = "compute-driver-kubernetes"))]
+fn prefer_environment<T>(configured: T, environment: Option<T>) -> T {
+    environment.unwrap_or(configured)
+}
 
 /// Install every first-party compute driver linked into the standard gateway.
 #[must_use]
@@ -49,42 +54,24 @@ pub fn install_default_compute_drivers() -> ComputeDriverRegistry {
     let mut registry = ComputeDriverRegistry::new();
     #[cfg(all(
         not(target_os = "windows"),
-        any(
-            feature = "compute-driver-docker",
-            feature = "compute-driver-kubernetes",
-            feature = "compute-driver-podman",
-            feature = "compute-driver-vm"
-        )
+        any(feature = "driver-launcher", feature = "compute-driver-kubernetes")
     ))]
     install_in_tree_compute_drivers(&mut registry);
-    #[cfg(all(target_os = "windows", feature = "compute-driver-mxc"))]
-    install_mxc_compute_driver(&mut registry);
     #[cfg(target_os = "windows")]
     install_unsupported_windows_compute_drivers(&mut registry);
     registry
 }
 
-#[cfg(all(target_os = "windows", feature = "compute-driver-mxc"))]
-fn install_mxc_compute_driver(registry: &mut ComputeDriverRegistry) {
-    let registration = ComputeDriverRegistration::new("mxc", u16::MAX, None, MxcFactory)
-        .expect("first-party driver name is valid")
-        .with_telemetry_category(TelemetryComputeDriver::anonymous_category("mxc"))
-        .with_local_singleplayer();
-    registry
-        .install(registration)
-        .expect("first-party driver names are unique");
-}
-
 #[cfg(target_os = "windows")]
 fn install_unsupported_windows_compute_drivers(registry: &mut ComputeDriverRegistry) {
     let names: &[&str] = &[
-        #[cfg(feature = "compute-driver-docker")]
+        #[cfg(feature = "driver-launcher")]
         "docker",
         #[cfg(feature = "compute-driver-kubernetes")]
         "kubernetes",
-        #[cfg(feature = "compute-driver-podman")]
+        #[cfg(feature = "driver-launcher")]
         "podman",
-        #[cfg(feature = "compute-driver-vm")]
+        #[cfg(feature = "driver-launcher")]
         "vm",
     ];
     for &name in names {
@@ -134,49 +121,12 @@ fn unsupported_windows_compute_driver(name: &str) -> openshell_core::Error {
     openshell_core::Error::config(format!("compute driver '{name}' is unsupported on Windows"))
 }
 
-#[cfg(all(target_os = "windows", feature = "compute-driver-mxc"))]
-#[derive(Clone, Copy)]
-struct MxcFactory;
-
-#[cfg(all(target_os = "windows", feature = "compute-driver-mxc"))]
-#[async_trait::async_trait]
-impl openshell_server::ComputeDriverFactory for MxcFactory {
-    fn supports_config_preflight(&self) -> bool {
-        true
-    }
-
-    fn validate_config(
-        &self,
-        context: openshell_server::ComputeDriverConfigContext<'_>,
-    ) -> openshell_core::Result<()> {
-        let _: openshell_driver_mxc::MxcComputeConfig = context.driver_config()?;
-        Ok(())
-    }
-
-    async fn build(
-        &self,
-        context: openshell_server::ComputeDriverBuildContext<'_>,
-    ) -> openshell_core::Result<openshell_server::ComputeDriverInstance> {
-        let config: openshell_driver_mxc::MxcComputeConfig = context.driver_config()?;
-        let backend = openshell_driver_mxc::MxcComputeBackend::new(config);
-        let driver = openshell_driver_mxc::ComputeDriverService::new(backend);
-        Ok(openshell_server::ComputeDriverInstance::InProcess(
-            std::sync::Arc::new(driver),
-        ))
-    }
-}
-
 #[cfg(all(
     not(target_os = "windows"),
-    any(
-        feature = "compute-driver-docker",
-        feature = "compute-driver-kubernetes",
-        feature = "compute-driver-podman",
-        feature = "compute-driver-vm"
-    )
+    any(feature = "driver-launcher", feature = "compute-driver-kubernetes")
 ))]
 fn install_in_tree_compute_drivers(registry: &mut ComputeDriverRegistry) {
-    for registration in [
+    let registrations = [
         #[cfg(feature = "compute-driver-kubernetes")]
         ComputeDriverRegistration::new(
             "kubernetes",
@@ -187,42 +137,30 @@ fn install_in_tree_compute_drivers(registry: &mut ComputeDriverRegistry) {
         .map(|registration| {
             registration
                 .with_telemetry_category(TelemetryComputeDriver::anonymous_category("kubernetes"))
-                .without_mtls_user_auth()
                 .with_in_process_tracing(openshell_driver_kubernetes::otel_tracing::TRACING)
         }),
-        #[cfg(feature = "compute-driver-podman")]
-        ComputeDriverRegistration::new(
-            "podman",
-            200,
-            Some(openshell_driver_podman::driver::is_available),
-            PodmanFactory,
-        )
-        .map(|registration| {
+        #[cfg(feature = "driver-launcher")]
+        ComputeDriverRegistration::new("podman", 200, None, PodmanFactory).map(|registration| {
             registration
                 .with_telemetry_category(TelemetryComputeDriver::anonymous_category("podman"))
-                .with_local_singleplayer()
-                .with_in_process_tracing(openshell_driver_podman::otel_tracing::TRACING)
+                // Detection starts the driver with the operator's table, so a
+                // configured socket_path is honoured.
+                .with_table_detection(podman::detect)
         }),
-        #[cfg(feature = "compute-driver-docker")]
-        ComputeDriverRegistration::new(
-            "docker",
-            300,
-            Some(openshell_driver_docker::is_available),
-            DockerFactory,
-        )
-        .map(|registration| {
+        #[cfg(feature = "driver-launcher")]
+        ComputeDriverRegistration::new("docker", 300, None, DockerFactory).map(|registration| {
             registration
                 .with_telemetry_category(TelemetryComputeDriver::anonymous_category("docker"))
-                .with_local_singleplayer()
-                .with_in_process_tracing(openshell_driver_docker::otel_tracing::TRACING)
+                // Detection starts the driver with the operator's table, so a
+                // configured socket_path is honoured.
+                .with_table_detection(docker::detect)
         }),
-        #[cfg(feature = "compute-driver-vm")]
+        #[cfg(feature = "driver-launcher")]
         ComputeDriverRegistration::new("vm", u16::MAX, None, VmFactory).map(|registration| {
-            registration
-                .with_telemetry_category(TelemetryComputeDriver::anonymous_category("vm"))
-                .with_local_singleplayer()
+            registration.with_telemetry_category(TelemetryComputeDriver::anonymous_category("vm"))
         }),
-    ] {
+    ];
+    for registration in registrations {
         registry
             .install(registration.expect("first-party driver name is valid"))
             .expect("first-party driver names are unique");
@@ -240,6 +178,10 @@ impl openshell_server::ComputeDriverFactory for KubernetesFactory {
         true
     }
 
+    fn supports_network_supervisor_trust(&self) -> bool {
+        true
+    }
+
     fn validate_config(
         &self,
         context: openshell_server::ComputeDriverConfigContext<'_>,
@@ -249,20 +191,79 @@ impl openshell_server::ComputeDriverFactory for KubernetesFactory {
             .map_err(openshell_core::Error::config)
     }
 
+    fn uses_shared_supervision(
+        &self,
+        context: openshell_server::ComputeDriverConfigContext<'_>,
+    ) -> openshell_core::Result<bool> {
+        Ok(kubernetes_config(context)?.shared_supervisor.is_some())
+    }
+
     async fn build(
         &self,
         context: openshell_server::ComputeDriverBuildContext<'_>,
     ) -> openshell_core::Result<openshell_server::ComputeDriverInstance> {
-        let config = kubernetes_config(context.config_context())?;
-        let driver = openshell_driver_kubernetes::KubernetesComputeDriver::new(
-            config,
-            context.shutdown_receiver(),
-        )
-        .await
+        self.build_with_configuration_updates(context)
+            .await
+            .map(|(instance, _)| instance)
+    }
+
+    async fn build_with_configuration_updates(
+        &self,
+        context: openshell_server::ComputeDriverBuildContext<'_>,
+    ) -> openshell_core::Result<(
+        openshell_server::ComputeDriverInstance,
+        Option<openshell_server::SharedComputeDriverConfigurationUpdates>,
+    )> {
+        let mut config = kubernetes_config(context.config_context())?;
+        config.supervisor_otlp = context
+            .otlp_config()
+            .map(OtlpConfig::supervisor_otlp)
+            .unwrap_or_default();
+        config.supervisor_gateway_name = Some(context.gateway_name().to_string());
+        // With the gateway supervisor topology, the gateway owns the shared
+        // supervisor's assignments and token; the driver adapts them to
+        // Kubernetes objects.
+        let network_trust = context.network_trust_bundle().cloned();
+        let warm_pools = context.gateway_tls_enabled() && context.gateway_launch_signing_enabled();
+        if warm_pools && config.shared_supervisor.is_none() && config.trusted_sidecar.is_some() {
+            tracing::warn!(
+                "warm pools are off while trusted_sidecar is configured; templates get no spares"
+            );
+        }
+        let driver = if config.shared_supervisor.is_some() {
+            openshell_driver_kubernetes::KubernetesComputeDriver::with_shared_supervision(
+                config,
+                context.shutdown_receiver(),
+                context.shared_supervision(),
+                network_trust,
+                context
+                    .otlp_config()
+                    .map_or(0, OtlpConfig::supervisor_launch_bytes),
+            )
+            .await
+        } else if warm_pools && config.trusted_sidecar.is_none() {
+            openshell_driver_kubernetes::KubernetesComputeDriver::with_dedicated_warm_supervision(
+                config,
+                context.shutdown_receiver(),
+                context.dedicated_warm_supervision(),
+                network_trust,
+            )
+            .await
+        } else {
+            openshell_driver_kubernetes::KubernetesComputeDriver::new(
+                config,
+                context.shutdown_receiver(),
+                network_trust,
+            )
+            .await
+        }
         .map_err(|error| openshell_core::Error::execution(error.to_string()))?;
-        let driver = openshell_driver_kubernetes::ComputeDriverService::new_in_process(driver);
-        Ok(openshell_server::ComputeDriverInstance::InProcess(
-            std::sync::Arc::new(driver),
+        let driver = std::sync::Arc::new(
+            openshell_driver_kubernetes::ComputeDriverService::new_in_process(driver),
+        );
+        Ok((
+            openshell_server::ComputeDriverInstance::InProcess(driver.clone()),
+            Some(driver),
         ))
     }
 }
@@ -273,220 +274,276 @@ fn kubernetes_config(
 ) -> openshell_core::Result<openshell_driver_kubernetes::KubernetesComputeConfig> {
     let mut config: openshell_driver_kubernetes::KubernetesComputeConfig =
         context.driver_config()?;
+    config
+        .validate_spiffe_broker(
+            context.spiffe_broker_configured(),
+            context.gateway_tls_enabled(),
+        )
+        .map_err(openshell_core::Error::config)?;
+    config.sandbox_runtime.app_listener.common = context.app_listener_config();
+    config.sandbox_runtime_image = prefer_environment(
+        config.sandbox_runtime_image,
+        std::env::var(openshell_core::config::SANDBOX_RUNTIME_IMAGE_ENV).ok(),
+    );
+    config.supervisor_image = prefer_environment(
+        config.supervisor_image,
+        std::env::var(openshell_core::config::SUPERVISOR_IMAGE_ENV).ok(),
+    );
+    if let Some(raw) = std::env::var_os("OPENSHELL_RUNTIME_BOOTSTRAP_GRACE_SECONDS") {
+        let raw = raw.to_str().ok_or_else(|| {
+            openshell_core::Error::config(
+                "OPENSHELL_RUNTIME_BOOTSTRAP_GRACE_SECONDS must be an integer number of seconds",
+            )
+        })?;
+        let grace = raw.parse::<u64>().map_err(|_| {
+            openshell_core::Error::config(
+                "OPENSHELL_RUNTIME_BOOTSTRAP_GRACE_SECONDS must be an integer number of seconds",
+            )
+        })?;
+        config.runtime_bootstrap_grace_seconds = grace;
+    }
+    if let Some(raw) = std::env::var_os("OPENSHELL_ATTACH_REQUEST_TIMEOUT_SECONDS") {
+        let raw = raw.to_str().ok_or_else(|| {
+            openshell_core::Error::config(
+                "OPENSHELL_ATTACH_REQUEST_TIMEOUT_SECONDS must be an integer number of seconds",
+            )
+        })?;
+        let timeout = raw.parse::<u64>().map_err(|_| {
+            openshell_core::Error::config(
+                "OPENSHELL_ATTACH_REQUEST_TIMEOUT_SECONDS must be an integer number of seconds",
+            )
+        })?;
+        config.sandbox_attach_request_timeout_seconds = Some(timeout);
+    }
     if let Ok(size) = std::env::var("OPENSHELL_K8S_WORKSPACE_DEFAULT_STORAGE_SIZE") {
         config.workspace_default_storage_size = size;
     }
     if let Ok(storage_class) = std::env::var("OPENSHELL_K8S_WORKSPACE_STORAGE_CLASS") {
         config.workspace_storage_class = storage_class;
     }
+    if let Ok(volume) = std::env::var("OPENSHELL_K8S_WORKSPACE_VOLUME") {
+        config.workspace_volume = volume.parse().map_err(|err: String| {
+            openshell_core::Error::config(format!("invalid OPENSHELL_K8S_WORKSPACE_VOLUME: {err}"))
+        })?;
+    }
+    if let Ok(max_size) = std::env::var("OPENSHELL_K8S_WORKSPACE_MAX_STORAGE_SIZE") {
+        config.workspace_max_storage_size = max_size;
+    }
+    if let Ok(value) = std::env::var("OPENSHELL_K8S_WORKSPACE_REQUEST_EPHEMERAL_STORAGE") {
+        config.workspace_request_ephemeral_storage = value == "true";
+    }
     Ok(config)
 }
 
-#[cfg(all(not(target_os = "windows"), feature = "compute-driver-docker"))]
+#[cfg(all(not(target_os = "windows"), feature = "driver-launcher"))]
 #[derive(Clone, Copy)]
 struct DockerFactory;
 
-#[cfg(all(not(target_os = "windows"), feature = "compute-driver-docker"))]
+#[cfg(all(not(target_os = "windows"), feature = "driver-launcher"))]
 #[async_trait::async_trait]
 impl openshell_server::ComputeDriverFactory for DockerFactory {
     fn supports_config_preflight(&self) -> bool {
         true
     }
 
+    fn supports_network_supervisor_trust(&self) -> bool {
+        true
+    }
+
     fn validate_config(
         &self,
         context: openshell_server::ComputeDriverConfigContext<'_>,
     ) -> openshell_core::Result<()> {
-        let config: openshell_driver_docker::DockerComputeConfig = context.driver_config()?;
-        config.validate_configuration(context.gateway_bind_address())
+        // The gateway owns the admission policy and its own listener, so it
+        // validates them here; the driver checks the rest of its table.
+        self.admission_policy(context)?;
+        if context.gateway_bind_address().port() == 0 {
+            return Err(openshell_core::Error::config(
+                "docker compute driver requires a fixed non-zero gateway bind port",
+            ));
+        }
+        docker::DOCKER.validate(&docker_launch_plan(context)?)
     }
 
     async fn build(
         &self,
         context: openshell_server::ComputeDriverBuildContext<'_>,
     ) -> openshell_core::Result<openshell_server::ComputeDriverInstance> {
-        let mut config: openshell_driver_docker::DockerComputeConfig = context.driver_config()?;
+        let plan = docker_launch_plan(context.config_context())?;
         require_guest_tls_for_local_driver(&context, "docker")?;
-        apply_guest_tls(
-            &mut config.guest_tls_ca,
-            &mut config.guest_tls_cert,
-            &mut config.guest_tls_key,
-            context.guest_tls_paths(),
-        );
-        let driver = openshell_driver_docker::DockerComputeDriver::new(
+        let admission = self.admission_policy(context.config_context())?;
+        let inputs = launcher::ConfigureInputs::from_environment(
             context.gateway_bind_address(),
-            context.gateway_log_level(),
-            &config,
-        )
-        .await
-        .map_err(|error| openshell_core::Error::execution(error.to_string()))?;
-        let driver = openshell_driver_docker::ComputeDriverService::new_in_process(driver);
-        Ok(openshell_server::ComputeDriverInstance::InProcess(
-            std::sync::Arc::new(driver),
-        ))
-    }
-}
-
-#[cfg(all(not(target_os = "windows"), feature = "compute-driver-podman"))]
-#[derive(Clone, Copy)]
-struct PodmanFactory;
-
-#[cfg(all(not(target_os = "windows"), feature = "compute-driver-podman"))]
-#[async_trait::async_trait]
-impl openshell_server::ComputeDriverFactory for PodmanFactory {
-    fn supports_config_preflight(&self) -> bool {
-        true
-    }
-
-    fn validate_config(
-        &self,
-        context: openshell_server::ComputeDriverConfigContext<'_>,
-    ) -> openshell_core::Result<()> {
-        podman_config(context)?
-            .validate_configuration()
-            .map_err(|error| openshell_core::Error::config(error.to_string()))
-    }
-
-    async fn build(
-        &self,
-        context: openshell_server::ComputeDriverBuildContext<'_>,
-    ) -> openshell_core::Result<openshell_server::ComputeDriverInstance> {
-        let mut config = podman_config(context.config_context())?;
-        require_guest_tls_for_local_driver(&context, "podman")?;
-        apply_guest_tls(
-            &mut config.guest_tls_ca,
-            &mut config.guest_tls_cert,
-            &mut config.guest_tls_key,
-            context.guest_tls_paths(),
-        );
-        let driver = openshell_driver_podman::PodmanComputeDriver::new(config)
-            .await
-            .map_err(|error| openshell_core::Error::execution(error.to_string()))?;
-        let driver = openshell_driver_podman::ComputeDriverService::new_in_process(driver);
-        Ok(openshell_server::ComputeDriverInstance::InProcess(
-            std::sync::Arc::new(driver),
-        ))
-    }
-}
-
-#[cfg(all(not(target_os = "windows"), feature = "compute-driver-podman"))]
-fn podman_config(
-    context: openshell_server::ComputeDriverConfigContext<'_>,
-) -> openshell_core::Result<openshell_driver_podman::PodmanComputeConfig> {
-    let mut config: openshell_driver_podman::PodmanComputeConfig = context.driver_config()?;
-    config.gateway_port = context.gateway_port();
-    if let Ok(path) = std::env::var("OPENSHELL_PODMAN_SOCKET") {
-        config.socket_path = Some(path.into());
-    }
-    if let Ok(ip) = std::env::var("OPENSHELL_PODMAN_HOST_GATEWAY_IP") {
-        config.host_gateway_ip = ip;
-    }
-    if let Ok(mode) = std::env::var("OPENSHELL_PODMAN_USERNS") {
-        config.userns = Some(mode);
-    }
-    Ok(config)
-}
-
-#[cfg(all(not(target_os = "windows"), feature = "compute-driver-vm"))]
-#[derive(Clone, Copy)]
-struct VmFactory;
-
-#[cfg(all(not(target_os = "windows"), feature = "compute-driver-vm"))]
-#[async_trait::async_trait]
-impl openshell_server::ComputeDriverFactory for VmFactory {
-    fn supports_config_preflight(&self) -> bool {
-        true
-    }
-
-    fn validate_config(
-        &self,
-        context: openshell_server::ComputeDriverConfigContext<'_>,
-    ) -> openshell_core::Result<()> {
-        let mut config = vm_config(context)?;
-        if config.grpc_endpoint.trim().is_empty() {
-            let scheme = if context.gateway_tls_enabled() {
-                "https"
-            } else {
-                "http"
-            };
-            config.grpc_endpoint = format!("{scheme}://127.0.0.1:{}", context.gateway_port());
-        }
-        config.validate_configuration()
-    }
-
-    async fn build(
-        &self,
-        context: openshell_server::ComputeDriverBuildContext<'_>,
-    ) -> openshell_core::Result<openshell_server::ComputeDriverInstance> {
-        let mut config = vm_config(context.config_context())?;
-        require_guest_tls_for_local_driver(&context, "vm")?;
-        if config.grpc_endpoint.trim().is_empty()
-            && (!context.gateway_tls_enabled() || context.guest_tls_paths().is_some())
-        {
-            let scheme = if context.gateway_tls_enabled() {
-                "https"
-            } else {
-                "http"
-            };
-            config.grpc_endpoint = format!("{scheme}://127.0.0.1:{}", context.gateway_port());
-        }
-        apply_guest_tls(
-            &mut config.guest_tls_ca,
-            &mut config.guest_tls_cert,
-            &mut config.guest_tls_key,
-            context.guest_tls_paths(),
-        );
-        let endpoint = vm::spawn(
-            context.gateway_log_level(),
+            context.guest_tls_ca(),
             context.gateway_name(),
-            &config,
+            context.network_trust_bundle(),
             context.otlp_config(),
+            Some(&admission),
         )
-        .await?;
+        .with_configure_timeout(context.image_preparation_timeout());
+        // Auto-detection already started the driver; configure that process.
+        let detected = context.take_detected_driver::<launcher::Started>();
+        let endpoint = docker::DOCKER
+            .spawn(
+                &plan,
+                detected,
+                &docker::DOCKER.socket_dir(),
+                context.gateway_log_level(),
+                &inputs,
+            )
+            .await?;
         Ok(openshell_server::ComputeDriverInstance::ManagedRemote(
             endpoint,
         ))
     }
 }
 
-#[cfg(all(not(target_os = "windows"), feature = "compute-driver-vm"))]
-fn vm_config(
+#[cfg(all(not(target_os = "windows"), feature = "driver-launcher"))]
+fn docker_launch_plan(
     context: openshell_server::ComputeDriverConfigContext<'_>,
-) -> openshell_core::Result<vm::VmComputeConfig> {
-    let mut config: vm::VmComputeConfig = context.driver_config()?;
-    if config.state_dir.as_os_str().is_empty() {
-        config.state_dir = vm::VmComputeConfig::default_state_dir();
-    }
-    Ok(config)
+) -> openshell_core::Result<local_driver::LaunchPlan> {
+    docker::DOCKER.plan(context.driver_table()?, context.driver_dir())
 }
 
-#[cfg(all(
-    not(target_os = "windows"),
-    any(
-        feature = "compute-driver-docker",
-        feature = "compute-driver-podman",
-        feature = "compute-driver-vm"
-    )
-))]
+#[cfg(all(not(target_os = "windows"), feature = "driver-launcher"))]
+#[derive(Clone, Copy)]
+struct PodmanFactory;
+
+#[cfg(all(not(target_os = "windows"), feature = "driver-launcher"))]
+#[async_trait::async_trait]
+impl openshell_server::ComputeDriverFactory for PodmanFactory {
+    fn supports_config_preflight(&self) -> bool {
+        true
+    }
+
+    fn supports_network_supervisor_trust(&self) -> bool {
+        true
+    }
+
+    fn validate_config(
+        &self,
+        context: openshell_server::ComputeDriverConfigContext<'_>,
+    ) -> openshell_core::Result<()> {
+        self.admission_policy(context)?;
+        podman::PODMAN.validate(&podman_launch_plan(context)?)
+    }
+
+    async fn build(
+        &self,
+        context: openshell_server::ComputeDriverBuildContext<'_>,
+    ) -> openshell_core::Result<openshell_server::ComputeDriverInstance> {
+        let plan = podman_launch_plan(context.config_context())?;
+        require_guest_tls_for_local_driver(&context, "podman")?;
+        let admission = self.admission_policy(context.config_context())?;
+        // Auto-detection already started the driver; configure that process.
+        let detected = context.take_detected_driver::<launcher::Started>();
+        let inputs = launcher::ConfigureInputs::from_environment(
+            context.gateway_bind_address(),
+            context.guest_tls_ca(),
+            context.gateway_name(),
+            context.network_trust_bundle(),
+            context.otlp_config(),
+            Some(&admission),
+        )
+        .with_configure_timeout(context.image_preparation_timeout());
+        let endpoint = podman::PODMAN
+            .spawn(
+                &plan,
+                detected,
+                &podman::PODMAN.socket_dir(),
+                context.gateway_log_level(),
+                &inputs,
+            )
+            .await?;
+        Ok(openshell_server::ComputeDriverInstance::ManagedRemote(
+            endpoint,
+        ))
+    }
+}
+
+#[cfg(all(not(target_os = "windows"), feature = "driver-launcher"))]
+fn podman_launch_plan(
+    context: openshell_server::ComputeDriverConfigContext<'_>,
+) -> openshell_core::Result<local_driver::LaunchPlan> {
+    podman::PODMAN.plan(context.driver_table()?, context.driver_dir())
+}
+
+#[cfg(all(not(target_os = "windows"), feature = "driver-launcher"))]
+#[derive(Clone, Copy)]
+struct VmFactory;
+
+#[cfg(all(not(target_os = "windows"), feature = "driver-launcher"))]
+#[async_trait::async_trait]
+impl openshell_server::ComputeDriverFactory for VmFactory {
+    fn supports_config_preflight(&self) -> bool {
+        true
+    }
+
+    async fn preflight_host_tools(
+        &self,
+        cancellation: tokio::sync::watch::Receiver<bool>,
+    ) -> openshell_core::Result<Vec<String>> {
+        openshell_core::e2fsprogs::preflight(cancellation)
+            .await
+            .map_err(openshell_core::Error::config)
+    }
+
+    fn supports_network_supervisor_trust(&self) -> bool {
+        true
+    }
+
+    fn validate_config(
+        &self,
+        context: openshell_server::ComputeDriverConfigContext<'_>,
+    ) -> openshell_core::Result<()> {
+        // The gateway owns the admission policy, so it validates it here.
+        self.admission_policy(context)?;
+        vm::validate(&vm_launch_plan(context)?)
+    }
+
+    async fn build(
+        &self,
+        context: openshell_server::ComputeDriverBuildContext<'_>,
+    ) -> openshell_core::Result<openshell_server::ComputeDriverInstance> {
+        let plan = vm_launch_plan(context.config_context())?;
+        require_guest_tls_for_local_driver(&context, "vm")?;
+        let admission = self.admission_policy(context.config_context())?;
+        let inputs = launcher::ConfigureInputs::from_environment(
+            context.gateway_bind_address(),
+            context.guest_tls_ca(),
+            context.gateway_name(),
+            context.network_trust_bundle(),
+            context.otlp_config(),
+            Some(&admission),
+        )
+        .with_configure_timeout(context.image_preparation_timeout());
+        let endpoint = vm::spawn(&plan, context.gateway_log_level(), &inputs).await?;
+        Ok(openshell_server::ComputeDriverInstance::ManagedRemote(
+            endpoint,
+        ))
+    }
+}
+
+#[cfg(all(not(target_os = "windows"), feature = "driver-launcher"))]
+fn vm_launch_plan(
+    context: openshell_server::ComputeDriverConfigContext<'_>,
+) -> openshell_core::Result<vm::VmLaunchPlan> {
+    vm::VmLaunchPlan::from_table(context.driver_table()?, context.driver_dir())
+}
+
+#[cfg(all(not(target_os = "windows"), feature = "driver-launcher"))]
 fn require_guest_tls_for_local_driver(
     context: &openshell_server::ComputeDriverBuildContext<'_>,
     driver_name: &str,
 ) -> openshell_core::Result<()> {
     validate_local_driver_guest_tls(
         context.gateway_tls_enabled(),
-        context.guest_tls_paths().is_some(),
+        context.guest_tls_ca().is_some(),
         driver_name,
     )
 }
 
-#[cfg(all(
-    not(target_os = "windows"),
-    any(
-        feature = "compute-driver-docker",
-        feature = "compute-driver-podman",
-        feature = "compute-driver-vm"
-    )
-))]
+#[cfg(all(not(target_os = "windows"), feature = "driver-launcher"))]
 fn validate_local_driver_guest_tls(
     gateway_tls_enabled: bool,
     has_guest_tls: bool,
@@ -494,49 +551,15 @@ fn validate_local_driver_guest_tls(
 ) -> openshell_core::Result<()> {
     if gateway_tls_enabled && !has_guest_tls {
         return Err(openshell_core::Error::config(format!(
-            "gateway TLS requires guest_tls_ca, guest_tls_cert, and guest_tls_key in [openshell.gateway] when using the {driver_name} compute driver"
+            "gateway TLS requires guest_tls_ca in [openshell.gateway] when using the {driver_name} compute driver"
         )));
     }
     Ok(())
 }
 
-#[cfg(all(
-    not(target_os = "windows"),
-    any(
-        feature = "compute-driver-docker",
-        feature = "compute-driver-podman",
-        feature = "compute-driver-vm"
-    )
-))]
-fn apply_guest_tls(
-    ca: &mut Option<std::path::PathBuf>,
-    cert: &mut Option<std::path::PathBuf>,
-    key: &mut Option<std::path::PathBuf>,
-    defaults: Option<(&std::path::Path, &std::path::Path, &std::path::Path)>,
-) {
-    if ca.is_none()
-        && cert.is_none()
-        && key.is_none()
-        && let Some((default_ca, default_cert, default_key)) = defaults
-    {
-        *ca = Some(default_ca.to_owned());
-        *cert = Some(default_cert.to_owned());
-        *key = Some(default_key.to_owned());
-    }
-}
-
-#[cfg(all(
-    test,
-    not(target_os = "windows"),
-    any(
-        feature = "compute-driver-docker",
-        feature = "compute-driver-podman",
-        feature = "compute-driver-vm"
-    )
-))]
+#[cfg(all(test, not(target_os = "windows"), feature = "driver-launcher"))]
 mod local_driver_tests {
-    use super::{apply_guest_tls, validate_local_driver_guest_tls};
-    use std::path::{Path, PathBuf};
+    use super::validate_local_driver_guest_tls;
 
     #[test]
     #[cfg(feature = "in-tree-compute-drivers")]
@@ -550,7 +573,7 @@ mod local_driver_tests {
     }
 
     #[test]
-    fn tls_enabled_local_drivers_require_a_guest_bundle() {
+    fn tls_enabled_local_drivers_require_a_gateway_ca() {
         for driver_name in ["docker", "podman", "vm"] {
             let error = validate_local_driver_guest_tls(true, false, driver_name)
                 .expect_err("TLS-enabled local driver must require guest TLS");
@@ -559,29 +582,9 @@ mod local_driver_tests {
             assert!(message.contains("guest_tls_ca"));
         }
         validate_local_driver_guest_tls(true, true, "docker")
-            .expect("a complete guest bundle satisfies the requirement");
+            .expect("a gateway CA satisfies the requirement");
         validate_local_driver_guest_tls(false, false, "docker")
             .expect("plaintext gateways do not require guest TLS");
-    }
-
-    #[test]
-    fn package_managed_guest_bundle_is_injected_when_driver_paths_are_absent() {
-        let mut ca = None;
-        let mut cert = None;
-        let mut key = None;
-        apply_guest_tls(
-            &mut ca,
-            &mut cert,
-            &mut key,
-            Some((
-                Path::new("/managed/ca.pem"),
-                Path::new("/managed/client.pem"),
-                Path::new("/managed/client-key.pem"),
-            )),
-        );
-        assert_eq!(ca, Some(PathBuf::from("/managed/ca.pem")));
-        assert_eq!(cert, Some(PathBuf::from("/managed/client.pem")));
-        assert_eq!(key, Some(PathBuf::from("/managed/client-key.pem")));
     }
 }
 
@@ -592,10 +595,7 @@ mod windows_tests {
     #[test]
     fn windows_builtin_compute_drivers_report_unsupported() {
         let registry = install_default_compute_drivers();
-        for name in registry
-            .installed_driver_names()
-            .filter(|name| *name != "mxc")
-        {
+        for name in registry.installed_driver_names() {
             let message = unsupported_windows_compute_driver(name).to_string();
             assert!(
                 message.contains("unsupported on Windows"),
@@ -610,17 +610,25 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(all(not(target_os = "windows"), feature = "compute-driver-kubernetes"))]
+    fn runtime_image_environment_overrides_configured_value() {
+        assert_eq!(
+            prefer_environment("driver-toml", Some("process-environment")),
+            "process-environment"
+        );
+        assert_eq!(prefer_environment("driver-toml", None), "driver-toml");
+    }
+
+    #[test]
     fn default_registry_contains_exactly_the_enabled_compute_drivers() {
         let expected: Vec<&str> = vec![
-            #[cfg(feature = "compute-driver-docker")]
+            #[cfg(feature = "driver-launcher")]
             "docker",
             #[cfg(feature = "compute-driver-kubernetes")]
             "kubernetes",
-            #[cfg(all(target_os = "windows", feature = "compute-driver-mxc"))]
-            "mxc",
-            #[cfg(feature = "compute-driver-podman")]
+            #[cfg(feature = "driver-launcher")]
             "podman",
-            #[cfg(feature = "compute-driver-vm")]
+            #[cfg(feature = "driver-launcher")]
             "vm",
         ];
         assert_eq!(
@@ -630,4 +638,21 @@ mod tests {
             expected
         );
     }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn first_party_network_supervisor_drivers_opt_into_trust_propagation() {
+        #[cfg(feature = "driver-launcher")]
+        {
+            assert!(<DockerFactory as openshell_server::ComputeDriverFactory>::supports_network_supervisor_trust(&DockerFactory));
+            assert!(<PodmanFactory as openshell_server::ComputeDriverFactory>::supports_network_supervisor_trust(&PodmanFactory));
+            assert!(<VmFactory as openshell_server::ComputeDriverFactory>::supports_network_supervisor_trust(&VmFactory));
+        }
+        #[cfg(feature = "compute-driver-kubernetes")]
+        assert!(<KubernetesFactory as openshell_server::ComputeDriverFactory>::supports_network_supervisor_trust(&KubernetesFactory));
+    }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/support/environment.rs"]
+mod test_environment;

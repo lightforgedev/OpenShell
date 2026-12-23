@@ -7,7 +7,7 @@ metadata:
 
 # Launch OpenShell Gator
 
-Launch and supervise the repository's headless gator sandbox agent through OpenShell. This skill covers the operator workflow around `scripts/agents/run.sh`; the in-sandbox review and state-machine policy remains the `gator-gate` skill baked into the gator payload.
+Launch and supervise the repository's headless gator sandbox agent through OpenShell. This skill covers the operator workflow around `.agents/agents/gator/run.sh`; the in-sandbox review and state-machine policy remains the `gator-gate` skill baked into the gator payload.
 
 For gator's PR/issue validation policy, load `gator-gate` inside the launched sandbox. For generic sandbox CLI usage, use `openshell-cli`. For unhealthy gateways or sandbox startup failures, use `debug-openshell-cluster` after the launch preflight identifies a gateway/runtime problem.
 
@@ -15,8 +15,8 @@ For gator's PR/issue validation policy, load `gator-gate` inside the launched sa
 
 - Keep normal gator launches supervised: use `--watch` and let the in-sandbox supervisor own sleeping and relaunching bounded cycles.
 - Do not add passive `sleep` loops in the operator session to watch gator. Check logs or status once, then report the current state or launch a proper watcher outside the model session only when explicitly asked.
-- Do not change the default gator model in `scripts/agents/gator/agent.yaml` for experiments. Use `CODEX_MODEL=...` and, if needed, a temporary `--from` Docker context or `--codex-bin` override.
-- Do not push to contributor branches, approve, merge, post `/ok to test`, or broaden gator scope unless the operator explicitly authorized that action.
+- Do not change the default gator model in `.agents/agents/gator/agent.yaml` for experiments. Use `CODEX_MODEL=...` and, if needed, a temporary `--from` Docker context or `--codex-bin` override.
+- App-mode PR launches use Gator's guarded PR approval workflow by default. Respect explicit review-only requests. Workflow approvals, workflow reruns or dispatches, pushes, merges, and scope changes require separate operator authorization.
 - Scope each launch prompt to the requested issue/PR set. Avoid repo-wide gator scans unless the operator asked for repo-wide processing.
 - Leave unrelated local files alone, including `.opencode/` artifacts and old gator logs unless the user asks for cleanup.
 
@@ -24,16 +24,16 @@ For gator's PR/issue validation policy, load `gator-gate` inside the launched sa
 
 | Path | Purpose |
 |---|---|
-| `scripts/agents/run.sh` | Manifest-driven OpenShell agent launcher. |
-| `scripts/agents/gator/agent.yaml` | Gator manifest: immutable payload version, default gateway, harness, providers, runtime, skills, and subagents. |
-| `scripts/agents/gator/Dockerfile` | Gator sandbox image source. Local launches build it in gateway's Docker or Podman image store. |
-| `scripts/agents/gator/policy.yaml` | Sandbox policy for the gator agent. |
-| `scripts/agents/gator/bin/gh` | Gator-specific `gh` wrapper and same-SHA duplicate-post guard. |
-| `scripts/agents/gator/bin/review-feedback-ledger` | Builds tree-aware review scope, durable findings, convergence telemetry, and review-budget state. |
-| `scripts/agents/gator/bin/resolve-gator-review-threads` | Resolves addressed Gator-owned inline review threads by ledger finding ID. |
-| `scripts/agents/gator/bin/validate-review-findings` | Enforces the blocker evidence schema and downgrades unsupported hypotheses. |
-| `scripts/agents/gator/prompts/gator.md` | Rendered top-level prompt template baked into the payload. |
-| `scripts/agents/gator/skills/gator-gate/SKILL.md` | In-sandbox gator state-machine skill. |
+| `.agents/agents/gator/run.sh` | Manifest-driven OpenShell agent launcher. |
+| `.agents/agents/gator/agent.yaml` | Gator manifest: immutable payload version, default gateway, harness, providers, runtime, skills, and subagents. |
+| `.agents/agents/gator/Dockerfile` | Gator sandbox image source. Local launches build it in gateway's Docker or Podman image store. |
+| `.agents/agents/gator/policy.yaml` | Sandbox policy for the gator agent. |
+| `.agents/agents/gator/bin/gh` | Gator-specific `gh` wrapper and same-SHA duplicate-post guard. |
+| `.agents/agents/gator/bin/review-feedback-ledger` | Builds tree-aware review scope, durable findings, convergence telemetry, and review-budget state. |
+| `.agents/agents/gator/bin/resolve-gator-review-threads` | Resolves addressed Gator-owned inline review threads by ledger finding ID. |
+| `.agents/agents/gator/bin/validate-review-findings` | Enforces the blocker evidence schema and downgrades unsupported hypotheses. |
+| `.agents/agents/gator/prompts/gator.md` | Rendered top-level prompt template baked into the payload. |
+| `.agents/agents/gator/skills/gator-gate/SKILL.md` | In-sandbox gator state-machine skill. |
 
 ## Preflight
 
@@ -65,7 +65,7 @@ Use `gh api user` as the health check. It works with provider-scoped tokens and 
 
 ```bash
 gh api user --jq '.login'
-gh api repos/NVIDIA/OpenShell --jq '{full_name,default_branch}'
+gh api repos/ai-openshell/openshell --jq '{full_name,default_branch}'
 ```
 
 If this fails, refresh host `gh` auth before launching. Do not rely on `gh auth status` alone inside provider-backed sandboxes.
@@ -79,6 +79,29 @@ jq -e '.tokens.access_token and .tokens.refresh_token and .tokens.account_id' "$
 ```
 
 If this fails, run the local Codex login flow outside the gator launch. If Codex was recently reauthenticated and gateway refresh fails later, relaunch with `--reset-refresh` once.
+
+The launcher passes the non-secret host account ID as literal `CODEX_ACCOUNT_ID` for Codex's local workspace routing. The harness must not use the opaque `CODEX_AUTH_ACCOUNT_ID` credential placeholder for that comparison. Access tokens remain placeholders, and refresh material remains gateway-only.
+
+The image contains task-independent tooling and a prompt template, not the run's PR assignment or test authorization. The launcher supplies those instructions at runtime through `OPENSHELL_AGENT_TASK` in the canonical process command. The supervisor captures the assembled prompt in memory and supplies it on stdin for every cycle. Task text is non-secret and may appear in runtime command metadata; never put credentials in the task. Task-only changes reuse the same tooling build inputs, although the launcher still builds/tags an image per invocation.
+
+For Kubernetes gateways, select image delivery explicitly: `--k3d-cluster NAME`
+builds with Docker and imports into a running local cluster with the matching
+current kube context; `--publish-image REGISTRY/REPOSITORY:TAG` builds and pushes,
+then launches by resolved digest; `--image REGISTRY/REPOSITORY@sha256:DIGEST`
+reuses trusted compatible tooling without local image tools. Do not infer
+locality from a loopback endpoint. The k3d selection asserts which cluster
+serves the gateway; imported images require `if_not_present` or `never` pull
+policy. Registry builds use the builder's platform and existing registry auth;
+nodes need their own pull access. `--build-only` builds/delivers without
+gateway mutations, provider credential reads, or a sandbox launch. Reused
+images must match the local manifest's agent ID and payload version and support
+the runtime task contract; legacy baked-task images fail startup. See
+`.agents/agents/gator/README.md` for examples and option compatibility.
+
+Each Gator works in one repository, set with `--option repo=OWNER/NAME`: any
+`ai-openshell/*` repository, defaulting to `ai-openshell/openshell`. It approves
+only where the repository requires `OpenShell / Maintainer Approval`; see
+`.agents/agents/gator/README.md`.
 
 ### Step 5: Verify Gateway Is Registered And Alive
 
@@ -107,7 +130,7 @@ gateway_name="<selected-gateway-name>"
 openshell --gateway "$gateway_name" sandbox list
 ```
 
-Look for names like `gator-pr-<number>-supervised`. If one exists, inspect its log before deleting or relaunching.
+Look for names like `gtr-pr-<number>-watch`. If one exists, inspect its log before deleting or relaunching.
 
 ## Input Normalization
 
@@ -127,11 +150,14 @@ pr_number="<digits-only>"
 [[ "$pr_number" =~ ^[0-9]+$ ]] || { echo "invalid PR number" >&2; exit 1; }
 ```
 
-Use the portable Kubernetes DNS-1123 sandbox-name format even when the selected gateway currently uses another driver:
+Sandbox names must be DNS-1123 labels of at most **19 characters**, including
+any suffix. The gateway reserves room for workspace, sandbox, and service
+segments in one DNS label; this limit applies to every compute driver. Use
+short names and validate them before launching:
 
 ```bash
-sandbox_name="gator-pr-${pr_number}-supervised"
-[[ "$sandbox_name" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { echo "invalid sandbox name" >&2; exit 1; }
+sandbox_name="gtr-pr-${pr_number}-watch"
+[[ "$sandbox_name" =~ ^[a-z0-9]([a-z0-9-]{0,17}[a-z0-9])?$ ]] || { echo "invalid sandbox name" >&2; exit 1; }
 ```
 
 For local image contexts passed to `--from`, use an agent-created path such as `mktemp -d`; do not pass raw user-supplied paths without validating that they are expected local Dockerfile contexts.
@@ -147,18 +173,17 @@ gateway_name="<selected-gateway-name>"
 pr_number="<digits-only>"
 [[ "$gateway_name" =~ ^[A-Za-z0-9_.-]+$ ]] || { echo "invalid gateway name" >&2; exit 1; }
 [[ "$pr_number" =~ ^[0-9]+$ ]] || { echo "invalid PR number" >&2; exit 1; }
-sandbox_name="gator-pr-${pr_number}-supervised"
-[[ "$sandbox_name" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { echo "invalid sandbox name" >&2; exit 1; }
+sandbox_name="gtr-pr-${pr_number}-watch"
+[[ "$sandbox_name" =~ ^[a-z0-9]([a-z0-9-]{0,17}[a-z0-9])?$ ]] || { echo "invalid sandbox name" >&2; exit 1; }
 
-./scripts/agents/run.sh \
-  --agent gator \
+./.agents/agents/gator/run.sh \
   --gateway "$gateway_name" \
   --name "$sandbox_name" \
   --watch \
   "Review and monitor PR #${pr_number} through the gator-gate workflow. Scope this invocation only to PR #${pr_number}."
 ```
 
-The launcher queries the gateway's selected compute driver, builds the gator image in the matching Docker or Podman image store, stages the immutable payload, imports provider profiles, configures provider credentials and refresh, and starts the agent supervisor as the sandbox's canonical main process. The detached main process survives loss of the host CLI connection and reconnects to a restarted gateway. Unless `--keep` is set, the sandbox is marked ephemeral so the gateway deletes it after the supervisor exits. `CONTAINER_ENGINE`, when set, must match the gateway driver.
+The launcher queries the gateway's selected compute driver and prepares the image through the selected build/import/publish or prebuilt path before importing provider profiles, configuring provider credentials and refresh, and starting the agent supervisor as the sandbox's canonical main process. The detached main process survives loss of the host CLI connection and reconnects to a restarted gateway. Unless `--keep` is set, the sandbox is marked ephemeral so the gateway deletes it after the canonical main process exits and its terminal result is finalized. `CONTAINER_ENGINE`, when set, must match Docker/Podman gateways or Docker for k3d imports; registry builds for Kubernetes may use either local engine.
 
 The launcher streams image-build and provisioning output until the detached workload is ready, then exits. Use `openshell logs <sandbox-name>` or the TUI for runtime output.
 
@@ -169,11 +194,10 @@ gateway_name="<selected-gateway-name>"
 issue_number="<digits-only>"
 [[ "$gateway_name" =~ ^[A-Za-z0-9_.-]+$ ]] || { echo "invalid gateway name" >&2; exit 1; }
 [[ "$issue_number" =~ ^[0-9]+$ ]] || { echo "invalid issue number" >&2; exit 1; }
-sandbox_name="gator-issue-${issue_number}-supervised"
-[[ "$sandbox_name" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { echo "invalid sandbox name" >&2; exit 1; }
+sandbox_name="gtr-i-${issue_number}-watch"
+[[ "$sandbox_name" =~ ^[a-z0-9]([a-z0-9-]{0,17}[a-z0-9])?$ ]] || { echo "invalid sandbox name" >&2; exit 1; }
 
-./scripts/agents/run.sh \
-  --agent gator \
+./.agents/agents/gator/run.sh \
   --gateway "$gateway_name" \
   --name "$sandbox_name" \
   --watch \
@@ -189,35 +213,107 @@ issue_number="<digits-only>"
 [[ "$gateway_name" =~ ^[A-Za-z0-9_.-]+$ ]] || { echo "invalid gateway name" >&2; exit 1; }
 [[ "$pr_number" =~ ^[0-9]+$ ]] || { echo "invalid PR number" >&2; exit 1; }
 [[ "$issue_number" =~ ^[0-9]+$ ]] || { echo "invalid issue number" >&2; exit 1; }
-sandbox_name="gator-pr-${pr_number}-supervised"
-[[ "$sandbox_name" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { echo "invalid sandbox name" >&2; exit 1; }
+sandbox_name="gtr-pr-${pr_number}-watch"
+[[ "$sandbox_name" =~ ^[a-z0-9]([a-z0-9-]{0,17}[a-z0-9])?$ ]] || { echo "invalid sandbox name" >&2; exit 1; }
 
-./scripts/agents/run.sh \
-  --agent gator \
+./.agents/agents/gator/run.sh \
   --gateway "$gateway_name" \
   --name "$sandbox_name" \
   --watch \
   "Review and monitor PR #${pr_number} with linked issue #${issue_number} through the gator-gate workflow. Scope this invocation only to PR #${pr_number} and issue #${issue_number}."
 ```
 
-### Launch With Explicit Maintainer Authorization
+### Launch With Workflow Approval Authorization
 
-Only include authorization in the prompt when the operator explicitly gave it.
+Only include workflow approval authorization in the prompt when the operator explicitly gave it.
 
 ```bash
 gateway_name="<selected-gateway-name>"
 pr_number="<digits-only>"
 [[ "$gateway_name" =~ ^[A-Za-z0-9_.-]+$ ]] || { echo "invalid gateway name" >&2; exit 1; }
 [[ "$pr_number" =~ ^[0-9]+$ ]] || { echo "invalid PR number" >&2; exit 1; }
-sandbox_name="gator-pr-${pr_number}-supervised"
-[[ "$sandbox_name" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { echo "invalid sandbox name" >&2; exit 1; }
+sandbox_name="gtr-pr-${pr_number}-watch"
+[[ "$sandbox_name" =~ ^[a-z0-9]([a-z0-9-]{0,17}[a-z0-9])?$ ]] || { echo "invalid sandbox name" >&2; exit 1; }
 
-./scripts/agents/run.sh \
-  --agent gator \
+./.agents/agents/gator/run.sh \
   --gateway "$gateway_name" \
   --name "$sandbox_name" \
   --watch \
-  "Review and monitor PR #${pr_number} through the gator-gate workflow. Scope this invocation only to PR #${pr_number}. The operator explicitly authorizes applying the test:e2e label, posting /ok to test for the current head SHA, and rerunning the relevant current-head workflow when the E2E Label Help bot says that is required."
+  "Review and monitor PR #${pr_number} in ai-openshell/openshell through the gator-gate workflow. Scope this invocation only to PR #${pr_number}. The operator explicitly authorizes applying relevant test labels and approving current-head GitHub Actions workflow runs through approve-gator-workflow."
+```
+
+Native GitHub Actions approval replaces `/ok to test`; a test label selects the
+suite but does not approve an external contributor's run. The guarded helper
+refuses PRs changing `.github/`, which need manual inspection and approval.
+Do not reuse an old launch assignment's `/ok to test` authorization as permission
+to approve workflow runs. Request explicit workflow-approval authorization.
+
+To adopt a newly published payload, restart the watcher when the operator
+requests it. Baked skills cannot update in place. Keep private-advisory watchers
+scoped to their private repository and review-only authorization.
+
+### Run As The GitHub App
+
+Gator acts as the operator's GitHub account by default. To act as the
+`gator-review-bot` GitHub App instead, set `GATOR_GITHUB_APP_PRIVATE_KEY_FILE`
+to the app's PEM private key and add `--option github=app`. The gateway keeps
+the key and mints installation tokens; the sandbox never sees it. Do not copy
+the key into the repository, the prompt, or a sandbox.
+
+```bash
+GATOR_GITHUB_APP_PRIVATE_KEY_FILE=/secure/path/gator-review-bot.pem \
+./.agents/agents/gator/run.sh \
+  --gateway "$gateway_name" \
+  --name "$sandbox_name" \
+  --watch \
+  --option github=app \
+  "Review and monitor PR #${pr_number} through the gator-gate workflow. Scope this invocation only to PR #${pr_number}."
+```
+
+Selecting `--option github=app` enables guarded PR approval without extra
+instructions in the launch prompt. Gator submits a separate approving review
+on the current head of a maintainer-authored PR once code review is clear,
+independently of CI readiness.
+The required `OpenShell / Maintainer Approval` check decides whether it counts, including
+whether every commit has verified maintainer provenance. When that check,
+required CI, and any CODEOWNER reviews are satisfied, the PR author can merge
+in GitHub. The default `user` identity never approves PRs.
+
+Keep one GitHub identity for the life of a watcher. If you change identities,
+the replacement uses its own review history. It considers the previous
+identity's findings as ordinary PR feedback.
+
+GitHub requires **Contents: Read and write** and **Pull requests: Read and write**
+for the App to resolve review threads. Approve the updated permissions on the
+installation before launching. Relaunch older watchers with the default
+provider name, or use a fresh `--github-provider NAME` if you
+use a custom name. Rotating an older provider keeps its original scopes.
+
+If App token minting fails, check that the installation grants every
+permission in `agent.yaml`. To replace the key, launch with the new key and a
+new `--github-provider NAME`.
+This keeps the old provider serving while the replacement mints its first
+token. After the new launch succeeds, use the new provider name on subsequent
+launches. `--reset-refresh` does not reset the App provider. App launches cover only
+`ai-openshell/openshell`; use the default identity for private advisory forks.
+
+### Review With The Team
+
+Gator reviews with the single `principal-engineer-reviewer` by default. Add
+`--option reviewer=team` to let the generalist request focused specialist
+consults for concrete questions or broad or sensitive changed surfaces.
+Use `--option specialist_budget=N` to cap consults per review (default `1`;
+`0` skips consults; `any` or `-1` allows every eligible specialist). Gator
+lists the specialists that ran in its review metadata. This cap counts
+consults, independently of the PR's Warning-round budget.
+
+```bash
+./.agents/agents/gator/run.sh \
+  --gateway "$gateway_name" \
+  --name "$sandbox_name" \
+  --watch \
+  --option reviewer=team \
+  "Review and monitor PR #${pr_number} through the gator-gate workflow. Scope this invocation only to PR #${pr_number}."
 ```
 
 ## Model Or Image Experiments
@@ -229,19 +325,20 @@ gateway_name="<selected-gateway-name>"
 pr_number="<digits-only>"
 [[ "$gateway_name" =~ ^[A-Za-z0-9_.-]+$ ]] || { echo "invalid gateway name" >&2; exit 1; }
 [[ "$pr_number" =~ ^[0-9]+$ ]] || { echo "invalid PR number" >&2; exit 1; }
-sandbox_name="gator-pr-${pr_number}-gpt56sol-supervised"
-[[ "$sandbox_name" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { echo "invalid sandbox name" >&2; exit 1; }
+sandbox_name="gtr-pr-${pr_number}-exp"
+[[ "$sandbox_name" =~ ^[a-z0-9]([a-z0-9-]{0,17}[a-z0-9])?$ ]] || { echo "invalid sandbox name" >&2; exit 1; }
 
 CODEX_MODEL=gpt-5.6-sol \
-./scripts/agents/run.sh \
-  --agent gator \
+./.agents/agents/gator/run.sh \
   --gateway "$gateway_name" \
   --name "$sandbox_name" \
   --watch \
   "Review and monitor PR #${pr_number} through the gator-gate workflow. Scope this invocation only to PR #${pr_number}. This launch is intentionally testing Codex model gpt-5.6-sol via the CLI launcher."
 ```
 
-If the installed Codex CLI is too old for a model, create a temporary copy of `scripts/agents/gator/`, adjust only that temporary Dockerfile, and launch with that generated context. Keep the repo Dockerfile unchanged unless the version bump is the intended code change.
+If the installed Codex CLI is too old for a model, create a temporary copy of `.agents/agents/gator/`, adjust only that temporary Dockerfile, and launch with that generated context. Keep the repo Dockerfile unchanged unless the version bump is the intended code change.
+The short `-exp` suffix below identifies an experimental watcher; keep its full
+name within 19 characters.
 
 Example shape:
 
@@ -250,14 +347,13 @@ gateway_name="<selected-gateway-name>"
 pr_number="<digits-only>"
 [[ "$gateway_name" =~ ^[A-Za-z0-9_.-]+$ ]] || { echo "invalid gateway name" >&2; exit 1; }
 [[ "$pr_number" =~ ^[0-9]+$ ]] || { echo "invalid PR number" >&2; exit 1; }
-sandbox_name="gator-pr-${pr_number}-gpt56sol-supervised"
-[[ "$sandbox_name" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { echo "invalid sandbox name" >&2; exit 1; }
+sandbox_name="gtr-pr-${pr_number}-exp"
+[[ "$sandbox_name" =~ ^[a-z0-9]([a-z0-9-]{0,17}[a-z0-9])?$ ]] || { echo "invalid sandbox name" >&2; exit 1; }
 tmp_context="$(mktemp -d "${TMPDIR:-/tmp}/gator-codex-XXXXXX")"
-cp -R scripts/agents/gator/. "$tmp_context"/
+cp -R .agents/agents/gator/. "$tmp_context"/
 
 CODEX_MODEL=gpt-5.6-sol \
-./scripts/agents/run.sh \
-  --agent gator \
+./.agents/agents/gator/run.sh \
   --gateway "$gateway_name" \
   --name "$sandbox_name" \
   --from "$tmp_context" \
@@ -280,6 +376,15 @@ The launcher streams image-build and provisioning output to the terminal. Import
 - `/sandbox/.openshell-agent/history.jsonl` contains the latest 100 supervisor transitions, including active-cycle starts and completed cycle results.
 - `openshell-agent: still running watch cycle ...` is a heartbeat during long active model cycles.
 - `review_feedback_lookup_failed` means Gator could not build the required cross-SHA feedback ledger and deliberately skipped a context-free review.
+- Large PRs use local Git trees for patch identity instead of GitHub's
+  size-limited full-diff endpoint. An unavailable patch ID alone does not block
+  the ledger; it disables rebase-equivalence shortcuts. Reviewers should inspect
+  oversized changes file-by-file locally.
+- Security regressions introduced or newly exposed by an unmerged PR belong
+  in its normal review findings. Private follow-up under `SECURITY.md` is for
+  pre-existing vulnerabilities independent of the PR; security classification
+  alone is not a private-triage or test-dispatch gate. Gator must not initiate
+  external security reporting without explicit operator authorization.
 
 ### Inspect Active Sandboxes
 
@@ -287,7 +392,7 @@ The launcher streams image-build and provisioning output to the terminal. Import
 gateway_name="<selected-gateway-name>"
 sandbox_name="<safe-sandbox-name>"
 [[ "$gateway_name" =~ ^[A-Za-z0-9_.-]+$ ]] || { echo "invalid gateway name" >&2; exit 1; }
-[[ "$sandbox_name" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { echo "invalid sandbox name" >&2; exit 1; }
+[[ "$sandbox_name" =~ ^[a-z0-9]([a-z0-9-]{0,17}[a-z0-9])?$ ]] || { echo "invalid sandbox name" >&2; exit 1; }
 
 openshell --gateway "$gateway_name" sandbox list
 openshell --gateway "$gateway_name" sandbox get "$sandbox_name"
@@ -302,7 +407,7 @@ If `sandbox get` is not supported by the local CLI shape, use `openshell sandbox
 | `status=waiting` | Normal watch wait. | Leave sandbox running. |
 | `status=blocked` | Human/process blocker. | Read reason; decide whether a human action is needed. |
 | `status=transient_failure` | Retryable infrastructure/auth/transport issue. | Let supervisor retry unless repeated failures hit the configured cap. |
-| `status=terminal_failure` | Unrecoverable or stale immutable payload. | Inspect the reason; rebuild/relaunch for `stale_gator_payload`. |
+| `status=terminal_failure` | Unrecoverable runtime failure. | Inspect the reason before rebuilding or relaunching. |
 | `status=complete` | Target closed, merged, or one-shot complete. | Delete sandbox if no longer needed. |
 
 Prefer the state snapshot over scraping transient `/tmp` cycle output. Use the
@@ -310,16 +415,26 @@ history file to tell whether a failure is repeating or whether the supervisor
 has begun a fresh cycle. Runtime logs remain useful for full command output and
 transport diagnostics.
 
+For `review_thread_resolution_required`, GitHub will not let the current
+identity resolve a fixed or waived thread. A permitted user can resolve the
+thread in GitHub; Gator keeps watching without repeating the review on that head.
+
+For `test_dispatch_required`, Gator continues due code reviews while testing
+awaits human action. Code approval is independent of CI; GitHub enforces merge
+requirements. A watcher deferring new-head review solely for workflow
+approval needs an updated payload.
+
 ## Restarting A Gator
 
 Restart when the payload must change, the sandbox is wedged without a sentinel, the model/tooling version changed, or a transient failure repeats past the useful retry point.
 
-Increment `payload_version` in `scripts/agents/gator/agent.yaml` whenever a
+Increment `payload_version` in `.agents/agents/gator/agent.yaml` whenever a
 merged change alters the Gator prompt, gate skill, reviewer contract, write
 guard, ledger, thread resolver, or bundled validator. Existing immutable
-watchers cannot replace their own payload. New-version watchers detect later
-published versions and stop with `stale_gator_payload`; relaunch every
-still-active older watcher after the version bump is published.
+watchers cannot replace their own payload, but continue monitoring when newer
+versions are published. Relaunch a watcher when the operator wants it to adopt
+the newer payload; publication alone does not require a restart. Watchers
+launched before this behavior changed may still exit on version drift.
 
 Before deleting, check that the sandbox is truly stale or that the operator asked for a restart. If a bounded review cycle is actively running and still producing useful output, prefer leaving it alone.
 
@@ -327,11 +442,10 @@ Before deleting, check that the sandbox is truly stale or that the operator aske
 gateway_name="<selected-gateway-name>"
 sandbox_name="<safe-sandbox-name>"
 [[ "$gateway_name" =~ ^[A-Za-z0-9_.-]+$ ]] || { echo "invalid gateway name" >&2; exit 1; }
-[[ "$sandbox_name" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { echo "invalid sandbox name" >&2; exit 1; }
+[[ "$sandbox_name" =~ ^[a-z0-9]([a-z0-9-]{0,17}[a-z0-9])?$ ]] || { echo "invalid sandbox name" >&2; exit 1; }
 
 openshell --gateway "$gateway_name" sandbox delete "$sandbox_name"
-./scripts/agents/run.sh \
-  --agent gator \
+./.agents/agents/gator/run.sh \
   --gateway "$gateway_name" \
   --name "$sandbox_name" \
   --watch \
@@ -354,8 +468,8 @@ Symptoms: Dockerfile step failure, missing package, incompatible Codex CLI, regi
 
 Actions:
 
-- Confirm the build context is `scripts/agents/gator/` or the intended temporary `--from` context.
-- Confirm Docker or the selected gateway runtime can pull `nvcr.io/nvidia/base/ubuntu:noble-20251013`.
+- Confirm the build context is `.agents/agents/gator/` or the intended temporary `--from` context.
+- Confirm Docker or the selected gateway runtime can pull `docker.io/library/ubuntu:24.04`.
 - For Codex CLI version experiments, adjust a temporary Docker context first.
 - Do not commit Dockerfile version changes unless the repo should permanently use that version.
 
@@ -366,7 +480,7 @@ Symptoms: host `gh` auth fails, Codex refresh fails, in-sandbox GitHub calls rep
 Actions:
 
 - Re-run the GitHub and Codex preflight checks.
-- Existing refresh-managed providers are reused without an ordinary credential update; the launcher rotates their gateway-managed credential instead.
+- Existing refresh-managed providers are reused without reading host refresh material or forcing rotation. Errors fail closed; the launcher never automatically reseeds from host auth.
 - If host Codex auth changed, relaunch with `--reset-refresh` once.
 - `--reset-refresh` removes the old refresh ownership before rediscovering host credentials, then configures and rotates the replacement refresh state.
 - If Entra or Microsoft auth is involved in a future provider, use the relevant auth skill. Gator's default providers are GitHub and Codex.
@@ -377,13 +491,18 @@ Gator may recover by using supported `gh pr view` fields plus REST calls. If it 
 
 ### Same-SHA Duplicate Guard Blocks A Needed Comment
 
-The wrapper intentionally blocks duplicate same-head-SHA gator dispositions. A relaunch should not post again for the same SHA unless one of these applies:
+The wrapper blocks duplicate same-head code-review dispositions from the active
+GitHub identity. Material changes to outstanding actions use the gate's
+`Gator Status Update` snapshot format on the same SHA; unchanged snapshots stay
+silent. These updates neither rerun review nor reset budgets. For another
+code-review disposition on the same SHA, one of these must apply:
 
 - Maintainer explicitly requests a same-SHA public response.
 - The PR is merged or closed and needs terminal cleanup.
 - The earlier attempt failed before posting.
 - The prior marked disposition was only a reviewer infrastructure failure.
 - The prior marked disposition was only a draft blocker and the PR is now ready for review.
+- A process-only report explicitly deferred review, all process blockers cleared, and no code review exists for that head. The gate and wrapper permit the first `PR Review Status`, not repeated process reports.
 - A state-specific TTL nudge is due after 48 business hours. The nudge may request
   the pending human action, but it must not repeat the review disposition or
   trigger another reviewer run.

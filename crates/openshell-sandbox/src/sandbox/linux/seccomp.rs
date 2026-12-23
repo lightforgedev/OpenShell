@@ -5,7 +5,11 @@
 //!
 //! The filter uses a default-allow policy with targeted blocks:
 //!
-//! 1. **Socket domain blocks** -- prevent raw/kernel sockets that bypass the proxy
+//! 1. **Socket domain allowlist** -- only `AF_UNIX`, `AF_NETLINK`, and (when
+//!    networking is enabled) the brokered `AF_INET`/`AF_INET6` families can be
+//!    created. Every other family is refused, because protocol families such as
+//!    `AF_RXRPC`, `AF_SMC`, and `AF_KCM` carry traffic over kernel-owned
+//!    sockets that the broker never creates or confines to loopback.
 //! 2. **Unconditional syscall blocks** -- block syscalls that enable sandbox escape
 //!    (fileless exec, ptrace, BPF, cross-process memory access, `io_uring`, mount)
 //! 3. **Conditional syscall blocks** -- block dangerous flag combinations on otherwise
@@ -63,20 +67,52 @@ use libc::SYS_kexec_file_load;
 /// longer needs once bootstrap is complete.
 pub fn apply_supervisor_prelude() -> Result<()> {
     let filter = build_supervisor_prelude_filter()?;
-    set_no_new_privs()?;
+    set_no_new_privs().into_diagnostic()?;
     apply_filter_all_threads(&filter).into_diagnostic()?;
     Ok(())
 }
 
-pub fn apply(policy: &SandboxPolicy) -> Result<()> {
+/// Both sandbox seccomp filters, compiled before `fork`.
+///
+/// The forked child only runs [`PreparedSeccomp::install`]; all rule
+/// building, BPF compilation, and logging happen parent-side.
+pub struct PreparedSeccomp {
+    main: seccompiler::BpfProgram,
+    compatibility: seccompiler::BpfProgram,
+}
+
+/// Compile both sandbox seccomp filters parent-side.
+///
+/// This is the pre-fork half of the spawn path; the child installs the
+/// returned programs with [`PreparedSeccomp::install`].
+pub fn prepare(policy: &SandboxPolicy) -> Result<PreparedSeccomp> {
     let allow_inet = matches!(policy.network.mode, NetworkMode::Proxy | NetworkMode::Allow);
-    let main_filter = build_filter(allow_inet)?;
-    let compatibility_filter = build_compatibility_filter()?;
+    Ok(PreparedSeccomp {
+        main: build_filter(allow_inet)?,
+        compatibility: build_compatibility_filter()?,
+    })
+}
 
-    set_no_new_privs()?;
-    apply_runtime_filters(&main_filter, &compatibility_filter)?;
+impl PreparedSeccomp {
+    /// Install the prebuilt filters in the required order.
+    ///
+    /// This runs in the forked child before `exec` and must stay free of
+    /// allocation, tracing, and OCSF emission on the success path. A hard
+    /// failure returns an errno-based `io::Error`: std reports a `pre_exec`
+    /// error by raw errno across a CLOEXEC pipe (non-os errors surface as
+    /// EINVAL), so the real errno reaches the parent without allocating.
+    pub fn install(&self) -> std::io::Result<()> {
+        set_no_new_privs()?;
+        apply_runtime_filters(&self.main, &self.compatibility)
+    }
+}
 
-    Ok(())
+fn allowed_socket_domains(allow_inet: bool) -> Vec<i32> {
+    let mut domains = vec![libc::AF_UNIX, libc::AF_NETLINK];
+    if allow_inet {
+        domains.extend([libc::AF_INET, libc::AF_INET6]);
+    }
+    domains
 }
 
 fn build_filter(allow_inet: bool) -> Result<seccompiler::BpfProgram> {
@@ -119,15 +155,15 @@ fn build_supervisor_prelude_rules() -> BTreeMap<i64, Vec<SeccompRule>> {
     rules
 }
 
-fn set_no_new_privs() -> Result<()> {
+fn set_no_new_privs() -> std::io::Result<()> {
     // libc/syscall FFI requires unsafe
     #[allow(unsafe_code)]
+    // SAFETY: prctl receives only scalar arguments; PR_SET_NO_NEW_PRIVS is
+    // required before an unprivileged seccomp filter load and is
+    // irreversible.
     let rc = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
     if rc != 0 {
-        return Err(miette::miette!(
-            "Failed to set no_new_privs: {}",
-            std::io::Error::last_os_error()
-        ));
+        return Err(std::io::Error::last_os_error());
     }
 
     Ok(())
@@ -175,32 +211,37 @@ fn build_compatibility_filter() -> Result<seccompiler::BpfProgram> {
 fn apply_runtime_filters(
     main_filter: seccompiler::BpfProgramRef<'_>,
     compatibility_filter: seccompiler::BpfProgramRef<'_>,
-) -> Result<()> {
-    apply_filter(compatibility_filter).into_diagnostic()?;
-    apply_filter(main_filter).into_diagnostic()?;
+) -> std::io::Result<()> {
+    apply_filter(compatibility_filter).map_err(seccomp_install_error)?;
+    apply_filter(main_filter).map_err(seccomp_install_error)?;
     Ok(())
+}
+
+/// Map a seccompiler failure to an errno-based `io::Error` for std's
+/// pre-exec error pipe.
+///
+/// The `Prctl` and `Seccomp` variants wrap the kernel's `io::Error`; the
+/// remaining variants (empty filter, thread sync, backend) carry no errno,
+/// and their rendering is lost to the pipe's errno-only transport anyway.
+fn seccomp_install_error(error: seccompiler::Error) -> std::io::Error {
+    match error {
+        seccompiler::Error::Prctl(source) | seccompiler::Error::Seccomp(source) => source,
+        _ => std::io::Error::other(error.to_string()),
+    }
 }
 
 fn build_filter_rules(allow_inet: bool) -> Result<BTreeMap<i64, Vec<SeccompRule>>> {
     let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
 
-    // --- Socket domain blocks ---
-    let mut blocked_domains = vec![
-        libc::AF_PACKET,
-        libc::AF_BLUETOOTH,
-        libc::AF_VSOCK,
-        // AF_NETLINK is handled separately below: NETLINK_ROUTE (protocol 0)
-        // is allowed for getifaddrs(3); all other netlink protocols are blocked.
-    ];
-    if !allow_inet {
-        blocked_domains.push(libc::AF_INET);
-        blocked_domains.push(libc::AF_INET6);
-    }
-
-    for domain in blocked_domains {
-        debug!(domain, "Blocking socket domain via seccomp");
-        add_socket_domain_rule(&mut rules, domain)?;
-    }
+    // --- Socket domain allowlist ---
+    // AF_NETLINK is narrowed further below: only NETLINK_ROUTE (protocol 0)
+    // is allowed, for getifaddrs(3).
+    let allowed_domains = allowed_socket_domains(allow_inet);
+    debug!(?allowed_domains, "Restricting socket domains via seccomp");
+    add_socket_domain_allowlist(&mut rules, libc::SYS_socket, &allowed_domains)?;
+    // socketpair(2) is only meaningful for AF_UNIX here; other families either
+    // reject it or create kernel transport sockets.
+    add_socket_domain_allowlist(&mut rules, libc::SYS_socketpair, &[libc::AF_UNIX])?;
 
     // Allow AF_NETLINK only for NETLINK_ROUTE (protocol 0).
     //
@@ -296,14 +337,27 @@ fn build_filter_rules(allow_inet: bool) -> Result<BTreeMap<i64, Vec<SeccompRule>
     Ok(rules)
 }
 
+/// Refuse `syscall` unless its domain argument is one of `allowed`.
+///
+/// A seccomp rule matches only when all of its conditions hold, so one rule
+/// with a `!=` condition per allowed domain matches exactly the domains
+/// outside the allowlist. The domain is a scalar argument that another thread
+/// cannot replace before the kernel reads it.
 #[allow(clippy::cast_sign_loss)]
-fn add_socket_domain_rule(rules: &mut BTreeMap<i64, Vec<SeccompRule>>, domain: i32) -> Result<()> {
-    let condition =
-        SeccompCondition::new(0, SeccompCmpArgLen::Dword, SeccompCmpOp::Eq, domain as u64)
-            .into_diagnostic()?;
-
-    let rule = SeccompRule::new(vec![condition]).into_diagnostic()?;
-    rules.entry(libc::SYS_socket).or_default().push(rule);
+fn add_socket_domain_allowlist(
+    rules: &mut BTreeMap<i64, Vec<SeccompRule>>,
+    syscall: i64,
+    allowed: &[i32],
+) -> Result<()> {
+    let conditions = allowed
+        .iter()
+        .map(|domain| {
+            SeccompCondition::new(0, SeccompCmpArgLen::Dword, SeccompCmpOp::Ne, *domain as u64)
+                .into_diagnostic()
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let rule = SeccompRule::new(conditions).into_diagnostic()?;
+    rules.entry(syscall).or_default().push(rule);
     Ok(())
 }
 
@@ -374,9 +428,20 @@ fn add_masked_arg_rule(
 )]
 mod tests {
     use super::*;
+    use openshell_core::policy::{FilesystemPolicy, LandlockPolicy, NetworkPolicy, ProcessPolicy};
 
     // These tests cover both filter construction (rule map shape and BPF
     // compilation) and selected runtime behavior on Linux via forked children.
+
+    fn test_policy(mode: NetworkMode) -> SandboxPolicy {
+        SandboxPolicy {
+            version: 1,
+            filesystem: FilesystemPolicy::default(),
+            network: NetworkPolicy { mode, proxy: None },
+            landlock: LandlockPolicy::default(),
+            process: ProcessPolicy::default(),
+        }
+    }
 
     #[test]
     fn build_filter_proxy_mode_compiles() {
@@ -615,12 +680,8 @@ mod tests {
         );
     }
 
-    unsafe fn install_runtime_filters_in_child(
-        main_filter: &seccompiler::BpfProgram,
-        compatibility_filter: &seccompiler::BpfProgram,
-    ) {
-        libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
-        if let Err(err) = apply_runtime_filters(main_filter, compatibility_filter) {
+    unsafe fn install_runtime_filters_in_child(prepared: &PreparedSeccomp) {
+        if let Err(err) = prepared.install() {
             let msg = format!("failed to install runtime seccomp filters: {err}\n");
             libc::write(2, msg.as_ptr().cast(), msg.len());
             libc::_exit(1);
@@ -698,7 +759,7 @@ mod tests {
         let mut status: libc::c_int = 0;
         unsafe { libc::waitpid(pid, &mut status, 0) };
         assert!(
-            unsafe { libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 },
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
             "mount should be blocked by the supervisor prelude filter"
         );
     }
@@ -706,15 +767,14 @@ mod tests {
     #[test]
     fn behavioral_clone3_returns_enosys() {
         // clone3 uses a separate filter that returns ENOSYS (not EPERM) so
-        // glibc falls back to clone.
-        let main_filter = build_filter(true).unwrap();
-        let compatibility_filter = build_compatibility_filter().unwrap();
-        // Apply in the same order as apply(): compatibility filter first, main filter second.
+        // glibc falls back to clone. Compile parent-side with prepare() and
+        // install in the forked child, as the production spawn path does.
+        let prepared = prepare(&test_policy(NetworkMode::Proxy)).unwrap();
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0, "fork failed");
         if pid == 0 {
             unsafe {
-                install_runtime_filters_in_child(&main_filter, &compatibility_filter);
+                install_runtime_filters_in_child(&prepared);
                 let ret = libc::syscall(libc::SYS_clone3, 0 as libc::c_ulong, 0 as libc::c_ulong);
                 let errno = *libc::__errno_location();
                 if ret == -1 && errno == libc::ENOSYS {
@@ -729,7 +789,7 @@ mod tests {
         let mut status: libc::c_int = 0;
         unsafe { libc::waitpid(pid, &mut status, 0) };
         assert!(
-            unsafe { libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 },
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
             "clone3 should be blocked with ENOSYS, not EPERM"
         );
     }
@@ -742,15 +802,14 @@ mod tests {
 
     #[test]
     fn behavioral_third_filter_install_blocked_after_startup() {
-        let main_filter = build_filter(true).unwrap();
-        let compatibility_filter = build_compatibility_filter().unwrap();
+        let prepared = prepare(&test_policy(NetworkMode::Proxy)).unwrap();
         let third_filter = build_compatibility_filter().unwrap();
 
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0, "fork failed");
         if pid == 0 {
             unsafe {
-                install_runtime_filters_in_child(&main_filter, &compatibility_filter);
+                install_runtime_filters_in_child(&prepared);
                 match apply_filter(&third_filter) {
                     Err(seccompiler::Error::Seccomp(e))
                         if e.raw_os_error() == Some(libc::EPERM) =>
@@ -775,8 +834,94 @@ mod tests {
         let mut status: libc::c_int = 0;
         unsafe { libc::waitpid(pid, &mut status, 0) };
         assert!(
-            unsafe { libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 },
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
             "additional seccomp filter installation should be blocked after startup"
+        );
+    }
+
+    #[test]
+    fn behavioral_prepared_filters_install_in_forked_child() {
+        // Reproduces the production child path for #5180: both filters are
+        // compiled in the parent via prepare(), and the forked child only
+        // installs them, child self-protection first, in the
+        // enforce_capability_free order. Each probe targets one filter's
+        // unique outcome so a subset install or an order swap fails the
+        // test instead of merely confirming "some filter is active".
+        const CLOSE_RANGE_UNSHARE: libc::c_ulong = 1 << 1;
+        let prepared = prepare(&test_policy(NetworkMode::Proxy)).unwrap();
+        let mut child_hardening = crate::linux::child_seccomp::prepare(std::process::id())
+            .expect("prepare child self-protection filter");
+
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            unsafe {
+                if let Err(err) = child_hardening.install() {
+                    let msg = format!("failed to install child self-protection filter: {err}\n");
+                    libc::write(2, msg.as_ptr().cast(), msg.len());
+                    libc::_exit(1);
+                }
+                if let Err(err) = prepared.install() {
+                    let msg = format!("failed to install prepared seccomp filters: {err}\n");
+                    libc::write(2, msg.as_ptr().cast(), msg.len());
+                    libc::_exit(1);
+                }
+
+                // Main filter: memfd_create is blocked with EPERM only by
+                // the ordinary workload filter.
+                let ret = libc::syscall(
+                    libc::SYS_memfd_create,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                );
+                let errno = *libc::__errno_location();
+                if ret != -1 || errno != libc::EPERM {
+                    let msg = format!(
+                        "memfd_create: expected EPERM from the main filter, got ret={ret} errno={errno}\n"
+                    );
+                    libc::write(2, msg.as_ptr().cast(), msg.len());
+                    libc::_exit(1);
+                }
+
+                // Compatibility filter: pidfd_open is reported unavailable
+                // with ENOSYS, an errno the EPERM main filter cannot produce.
+                let ret =
+                    libc::syscall(libc::SYS_pidfd_open, 1 as libc::c_ulong, 0 as libc::c_ulong);
+                let errno = *libc::__errno_location();
+                if ret != -1 || errno != libc::ENOSYS {
+                    let msg = format!(
+                        "pidfd_open: expected ENOSYS from the compatibility filter, got ret={ret} errno={errno}\n"
+                    );
+                    libc::write(2, msg.as_ptr().cast(), msg.len());
+                    libc::_exit(1);
+                }
+
+                // Child self-protection filter: close_range with
+                // CLOSE_RANGE_UNSHARE is blocked with EPERM only here.
+                let ret = libc::syscall(
+                    libc::SYS_close_range,
+                    3 as libc::c_ulong,
+                    libc::c_ulong::from(u32::MAX),
+                    CLOSE_RANGE_UNSHARE,
+                );
+                let errno = *libc::__errno_location();
+                if ret != -1 || errno != libc::EPERM {
+                    let msg = format!(
+                        "close_range(CLOSE_RANGE_UNSHARE): expected EPERM from the child self-protection filter, got ret={ret} errno={errno}\n"
+                    );
+                    libc::write(2, msg.as_ptr().cast(), msg.len());
+                    libc::_exit(1);
+                }
+
+                libc::_exit(0);
+            }
+        }
+
+        let mut status: libc::c_int = 0;
+        unsafe { libc::waitpid(pid, &mut status, 0) };
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "prepared filters must install in the forked child with every filter's role intact"
         );
     }
 
@@ -809,7 +954,7 @@ mod tests {
         let mut status: libc::c_int = 0;
         unsafe { libc::waitpid(pid, &mut status, 0) };
         assert!(
-            unsafe { libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 },
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
             "socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE) should be allowed for getifaddrs(3)"
         );
     }
@@ -846,9 +991,83 @@ mod tests {
         let mut status: libc::c_int = 0;
         unsafe { libc::waitpid(pid, &mut status, 0) };
         assert!(
-            unsafe { libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 },
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
             "socket(AF_NETLINK, SOCK_RAW, NETLINK_SOCK_DIAG) should be blocked with EPERM"
         );
+    }
+
+    #[test]
+    fn behavioral_socket_families_are_allowlisted() {
+        // Applying a filter is irreversible, so run the probe in a fresh copy
+        // of this test binary rather than in the harness process.
+        const CHILD_MARKER: &str = "OPENSHELL_SOCKET_FAMILY_ALLOWLIST_CHILD";
+        // libc does not export these family numbers.
+        const AF_KCM: i32 = 41;
+        const AF_SMC: i32 = 43;
+        if std::env::var_os(CHILD_MARKER).is_some() {
+            prepare(&test_policy(NetworkMode::Proxy))
+                .expect("prepare proxy-mode sandbox filters")
+                .install()
+                .expect("install proxy-mode sandbox filters");
+            let create = |domain: i32, kind: socket2::Type| {
+                socket2::Socket::new(socket2::Domain::from(domain), kind, None)
+                    .map(drop)
+                    .map_err(|error| error.raw_os_error())
+            };
+            for (domain, kind) in [
+                (libc::AF_UNIX, socket2::Type::STREAM),
+                (libc::AF_NETLINK, socket2::Type::RAW),
+                (libc::AF_INET, socket2::Type::STREAM),
+                (libc::AF_INET6, socket2::Type::DGRAM),
+            ] {
+                assert_eq!(
+                    create(domain, kind),
+                    Ok(()),
+                    "domain {domain} must be allowed"
+                );
+            }
+            // Families whose kernel transport sockets the broker cannot
+            // confine, plus previously denylisted ones.
+            for (domain, kind) in [
+                (libc::AF_RXRPC, socket2::Type::DGRAM),
+                (AF_SMC, socket2::Type::STREAM),
+                (AF_KCM, socket2::Type::DGRAM),
+                (libc::AF_ALG, socket2::Type::SEQPACKET),
+                (libc::AF_TIPC, socket2::Type::from(libc::SOCK_RDM)),
+                (libc::AF_PACKET, socket2::Type::RAW),
+                (libc::AF_VSOCK, socket2::Type::STREAM),
+            ] {
+                assert_eq!(
+                    create(domain, kind),
+                    Err(Some(libc::EPERM)),
+                    "domain {domain} must be refused by the filter"
+                );
+            }
+            assert!(
+                socket2::Socket::pair(socket2::Domain::UNIX, socket2::Type::STREAM, None).is_ok()
+            );
+            assert_eq!(
+                socket2::Socket::pair(
+                    socket2::Domain::from(libc::AF_TIPC),
+                    socket2::Type::STREAM,
+                    None
+                )
+                .map(drop)
+                .map_err(|error| error.raw_os_error()),
+                Err(Some(libc::EPERM))
+            );
+            return;
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "sandbox::linux::seccomp::tests::behavioral_socket_families_are_allowlisted",
+                "--nocapture",
+            ])
+            .env(CHILD_MARKER, "1")
+            .status()
+            .expect("run isolated socket family test");
+        assert!(status.success(), "isolated socket family test failed");
     }
 
     #[test]
@@ -885,7 +1104,7 @@ mod tests {
         let mut status: libc::c_int = 0;
         unsafe { libc::waitpid(pid, &mut status, 0) };
         assert!(
-            unsafe { libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 },
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
             "block mode must deny IPv4, IPv6, and packet sockets while retaining Unix IPC"
         );
     }

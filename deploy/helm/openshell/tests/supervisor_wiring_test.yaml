@@ -1,0 +1,304 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+suite: supervisor gateway wiring
+templates:
+  - templates/certgen.yaml
+  - templates/peer-role.yaml
+  - templates/statefulset.yaml
+  - templates/gateway-config.yaml
+release:
+  name: openshell
+  namespace: gateway
+tests:
+  - it: renders gateway identity for dedicated supervisors
+    template: templates/gateway-config.yaml
+    values: [../ci/values-dedicated-spiffe.yaml]
+    asserts:
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: 'provider_spiffe_identity_source\s*=\s*"gateway"'
+      - notMatchRegex:
+          path: data["gateway.toml"]
+          pattern: 'supervisor_topology|provider_spiffe_workload_api_socket_path'
+  - it: allows staging the broker without switching dedicated supervisors
+    template: templates/gateway-config.yaml
+    set:
+      gatewayConfig:
+        openshell.gateway.spiffe_broker:
+          spiffe_id_prefix: spiffe://example.org/openshell
+          endpoint: https://spire-broker.spire.svc:8443
+          server_spiffe_id: spiffe://example.org/spire/agent/node
+          workload_api_socket_path: /spiffe-workload-api/spire-agent.sock
+    asserts:
+      - notMatchRegex:
+          path: data["gateway.toml"]
+          pattern: 'provider_spiffe_identity_source'
+  - it: rejects a supervisor socket with gateway identity
+    template: templates/statefulset.yaml
+    values: [../ci/values-dedicated-spiffe.yaml]
+    set:
+      server.providerTokenGrants.spiffe.enabled: true
+    asserts:
+      - failedTemplate:
+          errorMessage: "provider_spiffe_identity_source=gateway conflicts with provider_spiffe_workload_api_socket_path"
+  - it: rejects a plaintext endpoint for gateway provider tokens
+    template: templates/statefulset.yaml
+    values: [../ci/values-dedicated-spiffe.yaml]
+    set:
+      server.grpcEndpoint: http://gateway:8080
+    asserts:
+      - failedTemplate:
+          errorMessage: "provider_spiffe_identity_source=gateway requires gateway TLS and an HTTPS grpc_endpoint"
+  - it: rejects unknown identity source
+    template: templates/statefulset.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          provider_spiffe_identity_source: auto
+    asserts:
+      - failedTemplate:
+          errorMessage: "provider_spiffe_identity_source must be gateway or workload_api"
+  - it: rejects gateway identity without a broker
+    template: templates/statefulset.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          provider_spiffe_identity_source: gateway
+    asserts:
+      - failedTemplate:
+          errorMessage: "provider_spiffe_identity_source=gateway requires openshell.gateway.spiffe_broker"
+  - it: rejects explicit Workload API without a socket
+    template: templates/statefulset.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          provider_spiffe_identity_source: workload_api
+    asserts:
+      - failedTemplate:
+          errorMessage: "provider_spiffe_identity_source=workload_api requires provider_spiffe_workload_api_socket_path"
+  - it: rejects Workload API on a shared supervisor
+    template: templates/statefulset.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          provider_spiffe_identity_source: workload_api
+          supervisor_topology: gateway
+    asserts:
+      - failedTemplate:
+          errorMessage: "provider_spiffe_identity_source=workload_api requires dedicated supervisors"
+  - it: accepts a cluster-scoped Broker peer prefix
+    template: templates/statefulset.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: gateway
+        openshell.gateway.spiffe_broker:
+          spiffe_id_prefix: spiffe://example.org/openshell
+          endpoint: https://spire-broker.spire.svc:8443
+          server_spiffe_id_prefix: spiffe://example.org/spire/agent/k8s_psat/cluster
+          workload_api_socket_path: /spiffe-workload-api/spire-agent.sock
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: spiffe-workload-api
+            csi:
+              driver: csi.spiffe.io
+              readOnly: true
+  - it: refuses ambiguous Broker peer policies
+    template: templates/statefulset.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: gateway
+        openshell.gateway.spiffe_broker:
+          spiffe_id_prefix: spiffe://example.org/openshell
+          endpoint: https://spire-broker.spire.svc:8443
+          server_spiffe_id: spiffe://example.org/agent/node
+          server_spiffe_id_prefix: spiffe://example.org/agent
+          workload_api_socket_path: /spiffe-workload-api/spire-agent.sock
+    asserts:
+      - failedTemplate:
+          errorMessage: spiffe_broker requires exactly one of server_spiffe_id and server_spiffe_id_prefix
+  - it: issues no extra PKI for the shared supervisor
+    template: templates/certgen.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: gateway
+    asserts:
+      - lengthEqual:
+          path: spec.template.spec.containers
+          count: 1
+        documentIndex: 3
+      - equal:
+          path: spec.template.spec.containers[0].name
+          value: certgen
+        documentIndex: 3
+  - it: needs no hook for the shared supervisor when the gateway PKI is external
+    template: templates/certgen.yaml
+    set:
+      pkiInitJob:
+        enabled: false
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: gateway
+    asserts:
+      - hasDocuments:
+          count: 0
+  - it: lets the gateway read only the shared supervisor Service
+    template: templates/peer-role.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: gateway
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups:
+              - ""
+            resources:
+              - services
+            resourceNames:
+              - openshell-supervisor
+            verbs:
+              - get
+        documentIndex: 0
+  - it: lets the gateway replace only the supervisor token in its Secret
+    template: templates/peer-role.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: gateway
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups:
+              - ""
+            resources:
+              - secrets
+            resourceNames:
+              - openshell-supervisor-token
+            verbs:
+              - get
+              - patch
+        documentIndex: 0
+  - it: grants no supervisor Secret access without the topology
+    template: templates/peer-role.yaml
+    asserts:
+      - notContains:
+          path: rules
+          content:
+            apiGroups:
+              - ""
+            resources:
+              - secrets
+            resourceNames:
+              - openshell-supervisor-token
+            verbs:
+              - get
+              - patch
+        documentIndex: 0
+  - it: keeps the supervisor token Secret off the gateway
+    template: templates/statefulset.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: gateway
+    asserts:
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: supervisor-token
+            secret:
+              secretName: openshell-supervisor-token
+  - it: rejects shared supervisor SPIFFE configuration without a broker
+    template: templates/statefulset.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: gateway
+          provider_spiffe_workload_api_socket_path: /spiffe-workload-api/spire-agent.sock
+    asserts:
+      - failedTemplate:
+          errorMessage: "shared supervisor SPIFFE grants require spiffe_broker; remove provider_spiffe_workload_api_socket_path from the shared supervisor"
+  - it: uses only the Workload API CSI mount for broker identity
+    template: templates/statefulset.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: gateway
+        openshell.gateway.spiffe_broker:
+          spiffe_id_prefix: spiffe://example.org/openshell
+          endpoint: https://spire-broker.spire.svc:8443
+          server_spiffe_id: spiffe://example.org/spire/agent/node
+          workload_api_socket_path: /spiffe-workload-api/spire-agent.sock
+    asserts:
+      - notExists:
+          path: spec.template.spec.securityContext.supplementalGroups
+      - notExists:
+          path: spec.template.spec.volumes[*].hostPath
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: spiffe-workload-api
+            csi:
+              driver: csi.spiffe.io
+              readOnly: true
+  - it: injects the node address for node-local Broker transport
+    template: templates/statefulset.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: gateway
+        openshell.gateway.spiffe_broker:
+          spiffe_id_prefix: spiffe://example.org/openshell
+          node_local_port: 8443
+          server_spiffe_id_prefix: spiffe://example.org/spire/agent/k8s_psat/cluster
+          workload_api_socket_path: /spiffe-workload-api/spire-agent.sock
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: OPENSHELL_NODE_IP
+            valueFrom:
+              fieldRef:
+                fieldPath: status.hostIP
+      - notExists:
+          path: spec.template.spec.volumes[*].hostPath
+  - it: rejects ambiguous Broker endpoint selection
+    template: templates/statefulset.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: gateway
+        openshell.gateway.spiffe_broker:
+          endpoint: https://broker:8443
+          node_local_port: 8443
+    asserts:
+      - failedTemplate:
+          errorMessage: spiffe_broker requires exactly one of endpoint and node_local_port
+  - it: rejects an invalid node-local Broker port
+    template: templates/statefulset.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: gateway
+        openshell.gateway.spiffe_broker:
+          node_local_port: 0
+    asserts:
+      - failedTemplate:
+          errorMessage: spiffe_broker.node_local_port must be between 1 and 65535
+  - it: rejects a quoted node-local Broker port before gateway startup
+    template: templates/statefulset.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: gateway
+        openshell.gateway.spiffe_broker:
+          node_local_port: "8443"
+    asserts:
+      - failedTemplate:
+          errorMessage: spiffe_broker.node_local_port must be between 1 and 65535

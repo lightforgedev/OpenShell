@@ -223,28 +223,78 @@ egress_authorization := {
 
 default allow_request = false
 
-# Per-policy helper: true when this single policy has at least one endpoint
-# matching the L4 request whose L7 rules also permit the specific request.
+# Per-policy helper: endpoints whose selectors and L7 rules permit the request.
 # Isolating the endpoint iteration inside a function avoids the regorus
 # "duplicated definition of local variable" error that occurs when the
 # outer `some name` iterates over multiple policies that share a host:port.
-_policy_allows_l7(policy) if {
+_policy_allowed_l7_endpoints(policy) := [ep |
 	some ep
 	ep := policy.endpoints[_]
 	endpoint_matches_l7_request(ep, input.network, input.request)
+	endpoint_uses_selected_request_protocol(ep)
 	request_allowed_for_endpoint(input.request, ep)
+]
+
+# HTTP authorization uses the same parser selection as the relay. A sibling
+# endpoint can contribute an allow only when it uses the selected protocol;
+# all matching endpoints of that protocol retain additive allow semantics.
+# The native selector shares config parsing and path ranking with Rust.
+_selected_l7_request_protocol := openshell.selected_l7_protocol(_matching_endpoint_configs, object.get(input.request, "path", ""))
+
+endpoint_uses_selected_request_protocol(endpoint) if {
+	object.get(input.request, "command", "") == ""
+	lower(endpoint.protocol) == _selected_l7_request_protocol
 }
 
-# L7 request allowed if any matching L4 policy also allows the L7 request
-# AND no deny rule blocks it. Deny rules take precedence over allow rules.
-allow_request if {
+# SQL commands do not use HTTP request-path routing.
+endpoint_uses_selected_request_protocol(_) if {
+	command := object.get(input.request, "command", "")
+	command != ""
+}
+
+# Policies that allow this request. A deny rule on any matching endpoint
+# empties it.
+request_allowing_policies := sort({name |
 	some name
 	policy := data.network_policies[name]
-	endpoint_allowed(policy, input.network)
 	binary_allowed(policy, input.exec)
-	_policy_allows_l7(policy)
+	count(_policy_allowed_l7_endpoints(policy)) > 0
 	not deny_request
+})
+
+allow_request if {
+	count(request_allowing_policies) > 0
 }
+
+# Forwarding and credential selection share endpoint admission.
+_admitted_l7_endpoints := {ep |
+	some name in request_allowing_policies
+	ep := _policy_allowed_l7_endpoints(data.network_policies[name])[_]
+}
+
+# Binary messages have no authored matcher. Restrict them only when every
+# endpoint granting this upgrade uses the read-only preset. Explicit GET
+# rules and other WebSocket presets retain their binary transport.
+websocket_upgrade_only_policies := request_allowing_policies if {
+	count(_admitted_l7_endpoints) > 0
+	every ep in _admitted_l7_endpoints {
+		ep.protocol == "websocket"
+		ep.access == "read-only"
+	}
+} else := []
+
+# Credentials require the admission of their own endpoint. A sibling endpoint's
+# allow can authorize forwarding, but cannot authorize this endpoint's grant.
+# Keep every admitting owner so overlapping allows retain union semantics, and
+# preserve the global deny decision before any caller selects a credential.
+# Missing owner metadata grants no credential authority. Sorting a set gives
+# consumers a deterministic array without duplicate owner identifiers.
+allowed_token_grant_owners := sort({owner |
+	some endpoint in _admitted_l7_endpoints
+	owner := object.get(endpoint, "token_grant_owner", "")
+	is_string(owner)
+	owner != ""
+})
 
 # --- L7 deny rules ---
 #
@@ -271,21 +321,71 @@ deny_request if {
 	_policy_denies_l7(policy)
 }
 
-# --- L7 deny rule matching: REST method + path + query ---
+# Policies whose authored deny rules match this request. A fail-closed denial
+# that no deny rule matched names no policy.
+request_denying_policies := sort({name |
+	some name
+	policy := data.network_policies[name]
+	endpoint_allowed(policy, input.network)
+	binary_allowed(policy, input.exec)
+	_policy_deny_rule_matches_l7(policy)
+})
+
+_policy_deny_rule_matches_l7(policy) if {
+	some ep
+	ep := policy.endpoints[_]
+	endpoint_matches_l7_request(ep, input.network, input.request)
+	request_matches_deny_rule(input.request, ep)
+}
 
 request_denied_for_endpoint(request, endpoint) if {
+	request_matches_deny_rule(request, endpoint)
+}
+
+# --- L7 deny rule matching: REST method + path + query ---
+
+rest_method_path_matches(request, rule) if {
+	method_matches(request.method, rule.method)
+	path_matches(request.path, rule.path)
+}
+
+# The REST inspector asks this only for a query with a literal semicolon.
+# Include any matching sibling whose allow or deny can consult the query.
+default rest_query_rules_apply := false
+
+rest_query_rules_apply if {
+	some name in _matching_policy_names
+	some ep in data.network_policies[name].endpoints
+	endpoint_matches_l7_request(ep, input.network, input.request)
+	endpoint_checks_rest_query(ep)
+}
+
+endpoint_checks_rest_query(ep) if {
+	lower(ep.protocol) == "rest"
+	some rule in ep.rules
+	count(rule.allow.query) > 0
+	rest_method_path_matches(input.request, rule.allow)
+}
+
+endpoint_checks_rest_query(ep) if {
+	not jsonrpc_family_endpoint(ep)
+	some rule in ep.deny_rules
+	count(rule.query) > 0
+	rest_method_path_matches(input.request, rule)
+}
+
+request_matches_deny_rule(request, endpoint) if {
 	not jsonrpc_family_endpoint(endpoint)
 	some deny_rule
 	deny_rule := endpoint.deny_rules[_]
 	deny_rule.method
-	method_matches(request.method, deny_rule.method)
-	path_matches(request.path, deny_rule.path)
+	rest_method_path_matches(request, deny_rule)
 	deny_query_params_match(request, deny_rule)
 }
 
 # --- L7 deny rule matching: SQL command ---
 
-request_denied_for_endpoint(request, endpoint) if {
+request_matches_deny_rule(request, endpoint) if {
 	some deny_rule
 	deny_rule := endpoint.deny_rules[_]
 	deny_rule.command
@@ -294,7 +394,7 @@ request_denied_for_endpoint(request, endpoint) if {
 
 # --- L7 deny rule matching: JSON-RPC method ---
 
-request_denied_for_endpoint(request, endpoint) if {
+request_matches_deny_rule(request, endpoint) if {
 	jsonrpc_family_endpoint(endpoint)
 	request.method == "POST"
 	some deny_rule
@@ -311,7 +411,7 @@ request_denied_for_endpoint(request, endpoint) if {
 
 # --- L7 deny rule matching: GraphQL operation ---
 
-request_denied_for_endpoint(request, endpoint) if {
+request_matches_deny_rule(request, endpoint) if {
 	graphql_request_has_operations(request)
 	some deny_rule
 	deny_rule := endpoint.deny_rules[_]
@@ -424,11 +524,66 @@ request_deny_reason := reason if {
 	reason := "JSON-RPC response frames are not permitted from client to server"
 }
 
+# Explain only parsed MCP calls on an endpoint that matches this request path.
+# The relay evaluates batch members separately. Response frames and protocol
+# errors keep their own diagnostics, and a sibling endpoint must not select
+# the explanation merely because it shares the connection's host and port.
+mcp_policy_request if {
+	input.request.method == "POST"
+	not is_object(object.get(input.request, "graphql", null))
+	not jsonrpc_response_frame_present(input.request)
+	jsonrpc := object.get(input.request, "jsonrpc", null)
+	is_object(jsonrpc)
+	jsonrpc_no_parse_error(jsonrpc)
+	method := object.get(jsonrpc, "method", "")
+	is_string(method)
+	method != ""
+	object.get(jsonrpc, "mcp_method_classification", "") in {"available", "extension"}
+	endpoint := _matching_endpoint_configs[_]
+	endpoint.protocol == "mcp"
+	endpoint_path_matches_request(endpoint, input.request)
+}
+
+# These reasons use fixed text because method names and tool parameters can
+# contain caller data. Deny rules take precedence over missing allow rules.
+request_deny_reason := reason if {
+	mcp_policy_request
+	deny_request
+	reason := "MCP request blocked by a deny rule; ask the policy owner to review deny_rules and tool selectors"
+}
+
+request_deny_reason := reason if {
+	mcp_policy_request
+	not deny_request
+	not allow_request
+	input.request.jsonrpc.mcp_method_classification == "extension"
+	reason := "MCP extension method has no matching exact allow rule; ask the policy owner to review rules with an exact method name and any parameter restrictions; allow_all_known_mcp_methods does not allow extensions"
+}
+
+request_deny_reason := reason if {
+	mcp_policy_request
+	not deny_request
+	not allow_request
+	input.request.jsonrpc.mcp_method_classification == "available"
+	input.request.jsonrpc.method == "tools/call"
+	reason := "MCP tool call has no matching allow rule; ask the policy owner to review rules and tool selectors"
+}
+
+request_deny_reason := reason if {
+	mcp_policy_request
+	not deny_request
+	not allow_request
+	input.request.jsonrpc.mcp_method_classification == "available"
+	input.request.jsonrpc.method != "tools/call"
+	reason := "MCP core method is not permitted by policy; ask the policy owner to review rules for this method in the selected MCP revision"
+}
+
 request_deny_reason := reason if {
 	input.request
 	deny_request
 	not graphql_request_has_operations(input.request)
 	not jsonrpc_response_frame_present(input.request)
+	not mcp_policy_request
 	reason := sprintf("%s %s blocked by deny rule", [input.request.method, input.request.path])
 }
 
@@ -438,6 +593,7 @@ request_deny_reason := reason if {
 	not allow_request
 	not graphql_request_has_operations(input.request)
 	not jsonrpc_response_frame_present(input.request)
+	not mcp_policy_request
 	reason := sprintf("%s %s not permitted by policy", [input.request.method, input.request.path])
 }
 
@@ -448,8 +604,7 @@ request_allowed_for_endpoint(request, endpoint) if {
 	some rule
 	rule := endpoint.rules[_]
 	rule.allow.method
-	method_matches(request.method, rule.allow.method)
-	path_matches(request.path, rule.allow.path)
+	rest_method_path_matches(request, rule.allow)
 	query_params_match(request, rule)
 }
 
@@ -881,13 +1036,37 @@ _policy_endpoint_configs(policy) := [ep |
 	endpoint_has_extended_config(ep)
 ]
 
+# An endpoint that names a host takes precedence over a hostless
+# `allowed_ips` endpoint. When any host-naming endpoint in a binary-matched
+# policy matches the request, hostless configs are dropped, even if the
+# hosted endpoint has no extended config. Otherwise a plain `host:port`
+# endpoint would inherit the hostless endpoint's SSRF allowlist. Allow and
+# deny decisions still union over every matching policy.
+# The validator checks every endpoint pair regardless of binaries. Keep that
+# invariant: this shadowing spans policies and must never discard restrictions
+# on the basis of a narrower binary selector. Path selection happens later in
+# the relay; the host match here intentionally uses only host and port.
+_hosted_endpoint_matches if {
+	some pname
+	_matching_policy_names[pname]
+	ep := data.network_policies[pname].endpoints[_]
+	object.get(ep, "host", "") != ""
+	endpoint_matches_request(ep, input.network)
+}
+
 _matching_endpoint_configs := [cfg |
 	some pname
 	_matching_policy_names[pname]
 	cfgs := _policy_endpoint_configs(data.network_policies[pname])
 	cfg := cfgs[_]
 	endpoint_has_extended_config(cfg)
+	not _hostless_config_shadowed(cfg)
 ]
+
+_hostless_config_shadowed(cfg) if {
+	object.get(cfg, "host", "") == ""
+	_hosted_endpoint_matches
+}
 
 # Full matched endpoint records are kept separate from the legacy
 # endpoint-config list, which intentionally contains only connection/L7
@@ -1014,7 +1193,9 @@ endpoint_path_matches_request(ep, request) if {
 endpoint_path_matches_request(ep, request) if {
 	path := object.get(ep, "path", "")
 	path != ""
-	path_matches(request.path, path)
+	# Registered by the embedded engine; use the same Rust matcher as route
+	# selection. Rule paths retain the distinct path_matches semantics above.
+	openshell.endpoint_path_matches(path, request.path)
 }
 
 # An endpoint has extended config if it specifies an L7 protocol, allowed_ips,

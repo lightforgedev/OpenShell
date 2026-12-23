@@ -3,20 +3,32 @@
 
 //! Persistence layer for `OpenShell` Server.
 
+mod azure_workload_identity;
+mod image_activation;
 mod legacy_time_wire;
+pub mod lock_order;
+pub mod metrics;
+mod mutation_admission;
+pub mod mutation_lock;
+pub mod object_view;
 mod postgres;
+#[cfg(test)]
+mod refresh_lock_tests;
+mod sandbox_image;
 mod sqlite;
 
 pub use crate::storage_proto::{
     StoredDraftChunk as DraftChunkRecord, StoredPolicyRevision as PolicyRecord,
 };
+pub use mutation_admission::ADMISSION_OBJECT_TYPE as MUTATION_ADMISSION_OBJECT_TYPE;
 
 use openshell_core::{Error as CoreError, Result as CoreResult};
 use prost::Message;
 use rand::Rng;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 
+pub use mutation_lock::{LockMode, MutationLockKey, MutationLockSet};
 pub use postgres::PostgresStore;
 pub use sqlite::SqliteStore;
 
@@ -32,6 +44,11 @@ pub type PersistenceResult<T> = Result<T, PersistenceError>;
 /// Keep this well below `SQLite`'s bind-variable limit. Backends split larger
 /// requests into independently retryable, bounded write statements.
 pub const DELETE_MANY_BATCH_SIZE: usize = 128;
+
+/// Maximum number of object ids sent in one existence lookup.
+///
+/// Keep this well below `SQLite`'s bind-variable limit.
+pub const EXISTING_IDS_BATCH_SIZE: usize = 500;
 
 /// Persistence-layer error type.
 #[derive(Debug, Error, Clone)]
@@ -58,6 +75,17 @@ pub enum PersistenceError {
     Conflict {
         current_resource_version: Option<u64>,
     },
+    /// The mutation lock was not acquired before its deadline, so this
+    /// request's guarded writes did not run; the operation is safe to retry.
+    #[error("mutation lock timeout: {0}")]
+    LockTimeout(String),
+    /// The database is not serving. At request time, no connection was
+    /// available before the pool's acquire timeout, so the failed statement
+    /// was never sent.
+    #[error("database unavailable: {0}")]
+    Unavailable(String),
+    #[error("object view cache budget exceeded")]
+    ViewCapacity,
 }
 
 impl PersistenceError {
@@ -109,6 +137,16 @@ pub struct ObjectRecord {
     /// Incremented on each update for compare-and-swap operations.
     pub resource_version: u64,
 }
+
+/// Identifies one persisted object revision, including replacement of its row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectStamp {
+    pub id: String,
+    pub resource_version: u64,
+}
+
+/// Keep version observations below both backends' bind-parameter limits.
+const OBJECT_STAMPS_BATCH_SIZE: usize = 256;
 
 /// Stable position in the global object-listing order.
 ///
@@ -171,6 +209,66 @@ pub struct MessagePage<T> {
 
 const FULL_SCAN_PAGE_SIZE: u32 = 1000;
 
+/// One operation of a [`Store::write_atomically`] group.
+#[derive(Debug, Clone)]
+pub enum AtomicWrite {
+    /// Require the object at `expected_version` without changing it.
+    CheckVersion {
+        object_type: String,
+        id: String,
+        expected_version: u64,
+    },
+    /// Insert a new object at resource version 1; the group fails when it
+    /// exists (or its name is taken).
+    Create {
+        object_type: String,
+        id: String,
+        name: String,
+        workspace: String,
+        payload: Vec<u8>,
+    },
+    /// Replace an object's payload at exactly `expected_version`.
+    Update {
+        object_type: String,
+        id: String,
+        payload: Vec<u8>,
+        expected_version: u64,
+    },
+    /// Delete an object at exactly `expected_version`.
+    Delete {
+        object_type: String,
+        id: String,
+        expected_version: u64,
+    },
+}
+
+impl AtomicWrite {
+    fn key(&self) -> (&str, &str) {
+        match self {
+            Self::CheckVersion {
+                object_type, id, ..
+            }
+            | Self::Create {
+                object_type, id, ..
+            }
+            | Self::Update {
+                object_type, id, ..
+            }
+            | Self::Delete {
+                object_type, id, ..
+            } => (object_type, id),
+        }
+    }
+}
+
+/// The order a group's writes run in: by `(object_type, id)`, so groups that
+/// share rows take their row locks in one order and cannot deadlock.
+fn atomic_write_order(writes: &[AtomicWrite]) -> Vec<usize> {
+    let mut order = (0..writes.len()).collect::<Vec<_>>();
+    order.sort_by(|left, right| writes[*left].key().cmp(&writes[*right].key()));
+    order
+}
+
 /// Write condition for compare-and-swap operations.
 #[derive(Debug, Clone, Copy)]
 pub enum WriteCondition {
@@ -200,6 +298,31 @@ pub enum Store {
 /// RAII guard for the database-backed cross-object mutation lock.
 pub struct DistributedMutationGuard {
     _postgres: Option<postgres::PostgresAdvisoryLockGuard>,
+}
+
+/// RAII guard for the database-backed SSH identity lock.
+pub struct SshIdentityMutationGuard {
+    _postgres: Option<postgres::PostgresDataPoolLockGuard>,
+    _order: lock_order::Held,
+}
+
+pub struct RefreshMutationGuard {
+    _postgres: Option<postgres::PostgresDataPoolLockGuard>,
+}
+
+#[cfg(test)]
+impl DistributedMutationGuard {
+    /// Backend process id of the `PostgreSQL` session holding the locks, or
+    /// `None` on `SQLite`.
+    pub(crate) async fn postgres_backend_pid(&mut self) -> Option<i32> {
+        let Self {
+            _postgres: postgres,
+        } = self;
+        match postgres {
+            Some(guard) => Some(guard.backend_pid().await),
+            None => None,
+        }
+    }
 }
 
 /// Trait for inferring an object type string from a message type.
@@ -237,7 +360,7 @@ pub fn generate_name() -> String {
 /// Extracted to avoid repeating the identical decode-and-hydrate block across
 /// `get_message`, `get_message_by_name`, `list_messages`, and
 /// `list_messages_with_selector`.
-fn decode_record<T: Message + Default + SetResourceVersion + ObjectType>(
+pub fn decode_record<T: Message + Default + SetResourceVersion + ObjectType>(
     record: ObjectRecord,
 ) -> PersistenceResult<T> {
     let payload = legacy_time_wire::migrate(T::object_type(), &record.payload)?;
@@ -264,8 +387,10 @@ macro_rules! store_dispatch {
 /// [`store_dispatch`] for methods carrying a span, marking that span failed
 /// unless the error is one the caller is expected to act on.
 macro_rules! store_dispatch_traced {
-    ($self:ident . $method:ident ( $($arg:expr),* )) => {{
-        let result = store_dispatch!($self.$method($($arg),*));
+    ($self:ident . $method:ident ( $($arg:expr),* ), $object_type:expr) => {{
+        let result = metrics::observe($self.backend_name(), stringify!($method), $object_type, async {
+            store_dispatch!($self.$method($($arg),*))
+        }).await;
         if let Err(err) = &result
             && !err.is_expected()
         {
@@ -276,49 +401,228 @@ macro_rules! store_dispatch_traced {
 }
 
 impl Store {
+    /// Stable identifier supplied to backend-independent instrumentation.
+    pub fn backend_name(&self) -> &'static str {
+        match self {
+            Self::Postgres(_) => "postgres",
+            Self::Sqlite(_) => "sqlite",
+        }
+    }
+
     /// Returns `true` for single-replica backends (`SQLite`) where no lease
     /// coordination is needed, `false` for multi-replica backends (`Postgres`).
     pub fn is_single_replica(&self) -> bool {
         matches!(self, Self::Sqlite(_))
     }
 
+    /// Maximum number of pooled database connections for this backend.
+    pub fn max_connections(&self) -> u32 {
+        match self {
+            Self::Postgres(store) => store.max_connections(),
+            Self::Sqlite(store) => store.max_connections(),
+        }
+    }
+
+    /// Configured size of the `PostgreSQL` mutation lock pool, or `None` on
+    /// `SQLite`, which has no lock pool.
+    pub fn mutation_lock_connections(&self) -> Option<u32> {
+        match self {
+            Self::Postgres(store) => Some(store.lock_connection_capacity()),
+            Self::Sqlite(_) => None,
+        }
+    }
+
     /// Serialize mutations whose invariants span multiple persisted objects.
     ///
     /// `SQLite` deployments are single-replica and use only the caller's local
-    /// mutex. `PostgreSQL` deployments additionally hold a session-level
-    /// advisory lock so concurrent gateway replicas cannot validate and write
-    /// the same cross-object invariant independently.
+    /// locks. `PostgreSQL` deployments additionally hold `locks` as
+    /// session-level advisory locks, taken in ascending key order on one
+    /// connection from the dedicated lock pool, so concurrent gateway replicas
+    /// cannot validate and write the same cross-object invariant
+    /// independently. Fails with [`PersistenceError::LockTimeout`] when the
+    /// locks are not acquired by `deadline`, and with
+    /// [`PersistenceError::Database`] when `PostgreSQL` does not open a lock
+    /// connection in at least [`mutation_lock::LOCK_CONNECTION_MIN_BUDGET`].
     pub async fn acquire_distributed_mutation_guard(
         &self,
+        locks: &MutationLockSet,
+        deadline: tokio::time::Instant,
     ) -> PersistenceResult<DistributedMutationGuard> {
         match self {
             Self::Postgres(store) => Ok(DistributedMutationGuard {
-                _postgres: Some(store.acquire_cross_object_lock().await?),
+                _postgres: Some(store.acquire_mutation_locks(locks, deadline).await?),
             }),
             Self::Sqlite(_) => Ok(DistributedMutationGuard { _postgres: None }),
         }
     }
 
-    /// Connect to a persistence store based on the database URL.
+    /// Independent of the mutation locks: creation already holds its sandbox
+    /// mutation guard when it provisions a supervisor's durable SSH identity.
+    ///
+    /// On `PostgreSQL` it takes the legacy
+    /// [`mutation_lock::SSH_IDENTITY_LOCK_KEY`] shared and then the sandbox's
+    /// [`mutation_lock::sandbox_ssh_identity_lock_key`] exclusively, in that
+    /// order on one data-pool connection. Steps for different sandboxes run at
+    /// once, and gateways from earlier releases, which hold the legacy key
+    /// exclusively, still exclude every one of them.
+    pub(crate) async fn acquire_ssh_identity_mutation_guard(
+        &self,
+        sandbox_id: &str,
+    ) -> PersistenceResult<SshIdentityMutationGuard> {
+        lock_order::check(lock_order::Lock::SshIdentity);
+        match self {
+            Self::Postgres(store) => Ok(SshIdentityMutationGuard {
+                _postgres: Some(
+                    store
+                        .acquire_data_pool_locks(&[
+                            (mutation_lock::SSH_IDENTITY_LOCK_KEY, LockMode::Shared),
+                            (
+                                mutation_lock::sandbox_ssh_identity_lock_key(sandbox_id),
+                                LockMode::Exclusive,
+                            ),
+                        ])
+                        .await?,
+                ),
+                _order: lock_order::hold(lock_order::Lock::SshIdentity),
+            }),
+            Self::Sqlite(_) => Ok(SshIdentityMutationGuard {
+                _postgres: None,
+                _order: lock_order::hold(lock_order::Lock::SshIdentity),
+            }),
+        }
+    }
+
+    /// Independent per-credential lock, shared across `PostgreSQL` replicas.
+    /// Callers also hold a local keyed mutex on `SQLite`.
+    pub(crate) async fn acquire_refresh_guard(
+        &self,
+        provider_id: &str,
+        credential_key: &str,
+    ) -> PersistenceResult<RefreshMutationGuard> {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        digest.update(b"openshell-provider-refresh-lock-v1\0");
+        digest.update(provider_id.as_bytes());
+        digest.update(b"\0");
+        digest.update(credential_key.as_bytes());
+        let hash = digest.finalize();
+        let key = i64::from_be_bytes(hash[..8].try_into().expect("eight digest bytes"));
+        match self {
+            Self::Postgres(store) => Ok(RefreshMutationGuard {
+                _postgres: Some(
+                    store
+                        .acquire_data_pool_locks(&[(key, LockMode::Exclusive)])
+                        .await?,
+                ),
+            }),
+            Self::Sqlite(_) => Ok(RefreshMutationGuard { _postgres: None }),
+        }
+    }
+
+    /// Connect to a persistence store based on the database URL, leaving pool
+    /// sizing at the backend default.
     pub async fn connect(url: &str) -> CoreResult<Self> {
+        Self::connect_with_pool_sizes(url, None, None).await
+    }
+
+    /// Connect to a persistence store based on the database URL.
+    ///
+    /// `max_connections` overrides the backend's pool ceiling, which stays at
+    /// its built-in default when `None`. The two backends have different
+    /// defaults, and an in-memory `SQLite` database ignores the override
+    /// entirely — it must be held by exactly one connection.
+    /// `lock_max_connections` sizes the `PostgreSQL` mutation lock pool the
+    /// same way; `SQLite` has no lock pool and ignores it. A `PostgreSQL`
+    /// data pool below 2 is rejected before any connection opens.
+    pub async fn connect_with_pool_sizes(
+        url: &str,
+        max_connections: Option<u32>,
+        lock_max_connections: Option<u32>,
+    ) -> CoreResult<Self> {
+        Self::try_connect_with_pool_sizes(url, max_connections, lock_max_connections)
+            .await?
+            .map_err(|e| CoreError::execution(e.to_string()))
+    }
+
+    /// One attempt of [`Self::connect_with_pool_sizes`].
+    ///
+    /// Configuration errors fail the outer result. Connection and migration
+    /// errors keep their [`PersistenceError`] kind in the inner result, so a
+    /// caller can retry [`PersistenceError::Unavailable`] until the database
+    /// is reachable.
+    pub(crate) async fn try_connect_with_pool_sizes(
+        url: &str,
+        max_connections: Option<u32>,
+        lock_max_connections: Option<u32>,
+    ) -> CoreResult<PersistenceResult<Self>> {
+        Self::try_connect_with_database_auth(
+            url,
+            max_connections,
+            lock_max_connections,
+            openshell_core::config::DatabaseAuthMode::Default,
+        )
+        .await
+    }
+
+    pub(crate) async fn try_connect_with_database_auth(
+        url: &str,
+        max_connections: Option<u32>,
+        lock_max_connections: Option<u32>,
+        auth: openshell_core::config::DatabaseAuthMode,
+    ) -> CoreResult<PersistenceResult<Self>> {
+        if auth == openshell_core::config::DatabaseAuthMode::AzureWorkloadIdentity
+            && !(url.starts_with("postgres://") || url.starts_with("postgresql://"))
+        {
+            return Err(CoreError::config(
+                "azure-workload-identity database authentication requires PostgreSQL",
+            ));
+        }
         if url.starts_with("postgres://") || url.starts_with("postgresql://") {
-            let store = PostgresStore::connect(url)
-                .await
-                .map_err(|e| CoreError::execution(e.to_string()))?;
-            store
-                .migrate()
-                .await
-                .map_err(|e| CoreError::execution(e.to_string()))?;
-            Ok(Self::Postgres(store))
+            if let Some(configured) = max_connections
+                && configured < postgres::MIN_MAX_CONNECTIONS
+            {
+                return Err(CoreError::config(format!(
+                    "database_max_connections (--db-max-connections, OPENSHELL_DB_MAX_CONNECTIONS) \
+                     is {configured}, but PostgreSQL needs at least {}: an SSH identity or \
+                     provider-refresh lock holder keeps one data connection for its lock and \
+                     queries the pool on another",
+                    postgres::MIN_MAX_CONNECTIONS
+                )));
+            }
+            Ok(async {
+                let identity =
+                    if auth == openshell_core::config::DatabaseAuthMode::AzureWorkloadIdentity {
+                        Some(
+                            azure_workload_identity::AzureWorkloadIdentity::from_env()
+                                .map_err(|error| PersistenceError::Config(error.to_string()))?,
+                        )
+                    } else {
+                        None
+                    };
+                let store = PostgresStore::connect_with_identity(
+                    url,
+                    max_connections,
+                    lock_max_connections
+                        .unwrap_or(mutation_lock::MUTATION_LOCK_POOL_MAX_CONNECTIONS),
+                    identity,
+                )
+                .await?;
+                store.migrate().await?;
+                Ok(Self::Postgres(store))
+            }
+            .await)
         } else if url.starts_with("sqlite:") {
-            let store = SqliteStore::connect(url)
-                .await
-                .map_err(|e| CoreError::execution(e.to_string()))?;
-            store
-                .migrate()
-                .await
-                .map_err(|e| CoreError::execution(e.to_string()))?;
-            Ok(Self::Sqlite(store))
+            if lock_max_connections.is_some() {
+                tracing::warn!(
+                    "ignoring the configured mutation lock pool ceiling: SQLite has no lock pool"
+                );
+            }
+            Ok(async {
+                let store = SqliteStore::connect(url, max_connections).await?;
+                store.migrate().await?;
+                Ok(Self::Sqlite(store))
+            }
+            .await)
         } else {
             Err(CoreError::config(format!(
                 "unsupported database URL scheme: {url}"
@@ -360,6 +664,7 @@ impl Store {
     #[allow(clippy::too_many_arguments)]
     #[tracing::instrument(
         name = "store",
+        level = "debug",
         skip_all,
         fields(otel.name = "store.put_if", otel.status_code = tracing::field::Empty,  object_type = %object_type, object.id = %id, object.name = %name, workspace = %workspace)
     )]
@@ -373,15 +678,10 @@ impl Store {
         labels: Option<&str>,
         condition: WriteCondition,
     ) -> PersistenceResult<WriteResult> {
-        store_dispatch_traced!(self.put_if(
-            object_type,
-            id,
-            name,
-            workspace,
-            payload,
-            labels,
-            condition
-        ))
+        store_dispatch_traced!(
+            self.put_if(object_type, id, name, workspace, payload, labels, condition),
+            object_type
+        )
     }
 
     /// Create an object that is safe to lose in a crash.
@@ -394,6 +694,7 @@ impl Store {
     /// anything must use [`Self::put_if`], which is always durable.
     #[tracing::instrument(
         name = "store",
+        level = "debug",
         skip_all,
         fields(otel.name = "store.create_relaxed", otel.status_code = tracing::field::Empty,  object_type = %object_type, object.id = %id, object.name = %name, workspace = %workspace)
     )]
@@ -406,14 +707,10 @@ impl Store {
         payload: &[u8],
         labels: Option<&str>,
     ) -> PersistenceResult<WriteResult> {
-        store_dispatch_traced!(self.create_relaxed(
-            object_type,
-            id,
-            name,
-            workspace,
-            payload,
-            labels
-        ))
+        store_dispatch_traced!(
+            self.create_relaxed(object_type, id, name, workspace, payload, labels),
+            object_type
+        )
     }
 
     /// Delete an object by id with compare-and-swap support.
@@ -429,6 +726,7 @@ impl Store {
     /// * `Err(Conflict)` - Resource version mismatch
     #[tracing::instrument(
         name = "store",
+        level = "debug",
         skip_all,
         fields(otel.name = "store.delete_if", otel.status_code = tracing::field::Empty,  object_type = %object_type, object.id = %id)
     )]
@@ -438,13 +736,37 @@ impl Store {
         id: &str,
         expected_resource_version: u64,
     ) -> PersistenceResult<bool> {
-        store_dispatch_traced!(self.delete_if(object_type, id, expected_resource_version))
+        store_dispatch_traced!(
+            self.delete_if(object_type, id, expected_resource_version),
+            object_type
+        )
+    }
+
+    /// Apply conditional writes to several objects all together or not at
+    /// all, in one transaction on one connection. A create whose object or
+    /// name exists fails the group with `UniqueViolation`. A version check,
+    /// update, or delete whose object is absent or at another version fails
+    /// it with `Conflict` (with no current version). Returns each operation's
+    /// result in input order, `None` for checks and deletes.
+    #[tracing::instrument(
+        name = "store",
+        level = "debug",
+        skip_all,
+        fields(otel.name = "store.write_atomically", otel.status_code = tracing::field::Empty, writes = writes.len())
+    )]
+    pub async fn write_atomically(
+        &self,
+        writes: &[AtomicWrite],
+    ) -> PersistenceResult<Vec<Option<WriteResult>>> {
+        let object_type = metrics::batch_object_label(writes.iter().map(|write| write.key().0));
+        store_dispatch_traced!(self.write_atomically(writes), object_type)
     }
 
     /// Insert or update a generic named object with an application-owned scope.
     #[allow(clippy::too_many_arguments)]
     #[tracing::instrument(
         name = "store",
+        level = "debug",
         skip_all,
         fields(otel.name = "store.put_scoped", otel.status_code = tracing::field::Empty,  object_type = %object_type, object.id = %id, object.name = %name, workspace = %workspace, scope = %scope)
     )]
@@ -458,15 +780,10 @@ impl Store {
         payload: &[u8],
         labels: Option<&str>,
     ) -> PersistenceResult<()> {
-        store_dispatch_traced!(self.put_scoped(
-            object_type,
-            id,
-            name,
-            workspace,
-            scope,
-            payload,
-            labels
-        ))
+        store_dispatch_traced!(
+            self.put_scoped(object_type, id, name, workspace, scope, payload, labels),
+            object_type
+        )
     }
 
     /// Atomically insert a generic named object with an application-owned scope.
@@ -477,6 +794,7 @@ impl Store {
     #[allow(clippy::too_many_arguments)]
     #[tracing::instrument(
         name = "store",
+        level = "debug",
         skip_all,
         fields(otel.name = "store.create_scoped", otel.status_code = tracing::field::Empty, object_type = %object_type, object.id = %id, object.name = %name, workspace = %workspace, scope = %scope)
     )]
@@ -490,15 +808,10 @@ impl Store {
         payload: &[u8],
         labels: Option<&str>,
     ) -> PersistenceResult<WriteResult> {
-        store_dispatch_traced!(self.create_scoped(
-            object_type,
-            id,
-            name,
-            workspace,
-            scope,
-            payload,
-            labels
-        ))
+        store_dispatch_traced!(
+            self.create_scoped(object_type, id, name, workspace, scope, payload, labels),
+            object_type
+        )
     }
 
     /// Atomically insert a named object only if its workspace has fewer than
@@ -510,6 +823,7 @@ impl Store {
     #[allow(clippy::too_many_arguments)]
     #[tracing::instrument(
         name = "store",
+        level = "debug",
         skip_all,
         fields(otel.name = "store.create_if_workspace_count_below", otel.status_code = tracing::field::Empty, object_type = %object_type, object.id = %id, object.name = %name, workspace = %workspace, max_count = max_count)
     )]
@@ -523,20 +837,88 @@ impl Store {
         labels: Option<&str>,
         max_count: u64,
     ) -> PersistenceResult<Option<WriteResult>> {
-        store_dispatch_traced!(self.create_if_workspace_count_below(
-            object_type,
-            id,
-            name,
-            workspace,
-            payload,
-            labels,
-            max_count
-        ))
+        store_dispatch_traced!(
+            self.create_if_workspace_count_below(
+                object_type,
+                id,
+                name,
+                workspace,
+                payload,
+                labels,
+                max_count
+            ),
+            object_type
+        )
+    }
+
+    /// Insert a durable mutation admission unless its caller bucket already
+    /// holds `limit` admissions. Returns `Ok(None)` when the bucket is full.
+    #[tracing::instrument(
+        name = "store",
+        level = "debug",
+        skip_all,
+        fields(otel.name = "store.create_mutation_admission", otel.status_code = tracing::field::Empty, object.id = %id, workspace = %bucket, max_count = limit)
+    )]
+    pub async fn create_mutation_admission(
+        &self,
+        id: &str,
+        name: &str,
+        bucket: &str,
+        payload: &[u8],
+        limit: u32,
+    ) -> PersistenceResult<Option<WriteResult>> {
+        store_dispatch_traced!(
+            self.create_mutation_admission(id, name, bucket, payload, limit),
+            MUTATION_ADMISSION_OBJECT_TYPE
+        )
+    }
+
+    /// List completed mutation admissions last written at or before
+    /// `cutoff_ms`, oldest first, optionally for one bucket. Admissions are
+    /// rewritten only once, on completion, so `resource_version > 1` marks them
+    /// for every gateway version.
+    #[tracing::instrument(
+        name = "store",
+        level = "debug",
+        skip_all,
+        fields(otel.name = "store.list_completed_mutation_admissions", otel.status_code = tracing::field::Empty, limit = limit)
+    )]
+    pub async fn list_completed_mutation_admissions(
+        &self,
+        bucket: Option<&str>,
+        cutoff_ms: i64,
+        limit: u32,
+    ) -> PersistenceResult<Vec<mutation_admission::CompletedAdmission>> {
+        store_dispatch_traced!(
+            self.list_completed_mutation_admissions(bucket, cutoff_ms, limit),
+            MUTATION_ADMISSION_OBJECT_TYPE
+        )
+    }
+
+    /// Delete mutation admissions by id and mark their buckets for recount.
+    #[tracing::instrument(
+        name = "store",
+        level = "debug",
+        skip_all,
+        fields(otel.name = "store.delete_mutation_admissions", otel.status_code = tracing::field::Empty, object_count = ids.len())
+    )]
+    pub async fn delete_mutation_admissions(&self, ids: &[String]) -> PersistenceResult<u64> {
+        store_dispatch_traced!(
+            self.delete_mutation_admissions(ids),
+            MUTATION_ADMISSION_OBJECT_TYPE
+        )
+    }
+
+    /// Backdate an object's last write to exercise expiry.
+    #[cfg(test)]
+    pub async fn backdate(&self, id: &str, updated_at_ms: i64) -> PersistenceResult<()> {
+        store_dispatch!(self.backdate(id, updated_at_ms))
     }
 
     /// Fetch an object by id.
     #[tracing::instrument(
         name = "store",
+        level = "debug",
         skip_all,
         fields(otel.name = "store.get", otel.status_code = tracing::field::Empty,  object_type = %object_type, object.id = %id)
     )]
@@ -545,12 +927,13 @@ impl Store {
         object_type: &str,
         id: &str,
     ) -> PersistenceResult<Option<ObjectRecord>> {
-        store_dispatch_traced!(self.get(object_type, id))
+        store_dispatch_traced!(self.get(object_type, id), object_type)
     }
 
     /// Fetch an object by name within an object type and workspace.
     #[tracing::instrument(
         name = "store",
+        level = "debug",
         skip_all,
         fields(
             otel.name = "store.get_by_name", otel.status_code = tracing::field::Empty,
@@ -565,22 +948,46 @@ impl Store {
         workspace: &str,
         name: &str,
     ) -> PersistenceResult<Option<ObjectRecord>> {
-        store_dispatch_traced!(self.get_by_name(object_type, workspace, name))
+        store_dispatch_traced!(self.get_by_name(object_type, workspace, name), object_type)
+    }
+
+    /// Read only row identities and versions for the requested names. Missing
+    /// names are omitted; a failed batch fails the entire observation.
+    #[tracing::instrument(
+        name = "store", level = "debug", skip_all,
+        fields(otel.name = "store.object_stamps", otel.status_code = tracing::field::Empty,
+            object_type = %object_type, workspace = %workspace)
+    )]
+    pub(crate) async fn object_stamps(
+        &self,
+        object_type: &str,
+        workspace: &str,
+        names: &[String],
+    ) -> PersistenceResult<HashMap<String, ObjectStamp>> {
+        if names.is_empty() {
+            return Ok(HashMap::new());
+        }
+        store_dispatch_traced!(
+            self.object_stamps(object_type, workspace, names),
+            object_type
+        )
     }
 
     /// Delete an object by id.
     #[tracing::instrument(
         name = "store",
+        level = "debug",
         skip_all,
         fields(otel.name = "store.delete", otel.status_code = tracing::field::Empty,  object_type = %object_type, object.id = %id)
     )]
     pub async fn delete(&self, object_type: &str, id: &str) -> PersistenceResult<bool> {
-        store_dispatch_traced!(self.delete(object_type, id))
+        store_dispatch_traced!(self.delete(object_type, id), object_type)
     }
 
     /// Delete objects of one type by id in bounded, set-based statements.
     #[tracing::instrument(
         name = "store",
+        level = "debug",
         skip_all,
         fields(
             otel.name = "store.delete_many",
@@ -591,12 +998,41 @@ impl Store {
         )
     )]
     pub async fn delete_many(&self, object_type: &str, ids: &[String]) -> PersistenceResult<u64> {
-        store_dispatch_traced!(self.delete_many(object_type, ids))
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        store_dispatch_traced!(self.delete_many(object_type, ids), object_type)
+    }
+
+    /// Return the subset of `ids` that exist for an object type, using bounded
+    /// primary-key lookups.
+    #[tracing::instrument(
+        name = "store",
+        level = "debug",
+        skip_all,
+        fields(
+            otel.name = "store.existing_ids",
+            otel.status_code = tracing::field::Empty,
+            object_type = %object_type,
+            object_count = ids.len(),
+            batch_count = ids.len().div_ceil(EXISTING_IDS_BATCH_SIZE),
+        )
+    )]
+    pub async fn existing_ids(
+        &self,
+        object_type: &str,
+        ids: &[String],
+    ) -> PersistenceResult<HashSet<String>> {
+        if ids.is_empty() {
+            return Ok(HashSet::new());
+        }
+        store_dispatch_traced!(self.existing_ids(object_type, ids), object_type)
     }
 
     /// Count objects of a given type within a workspace.
     #[tracing::instrument(
         name = "store",
+        level = "debug",
         skip_all,
         fields(otel.name = "store.count_in_workspace", otel.status_code = tracing::field::Empty,  object_type = %object_type, workspace = %workspace)
     )]
@@ -605,12 +1041,13 @@ impl Store {
         object_type: &str,
         workspace: &str,
     ) -> PersistenceResult<u64> {
-        store_dispatch_traced!(self.count_in_workspace(object_type, workspace))
+        store_dispatch_traced!(self.count_in_workspace(object_type, workspace), object_type)
     }
 
     /// Delete all objects of a given type within a workspace.
     #[tracing::instrument(
         name = "store",
+        level = "debug",
         skip_all,
         fields(otel.name = "store.delete_all_in_workspace", otel.status_code = tracing::field::Empty,  object_type = %object_type, workspace = %workspace)
     )]
@@ -619,22 +1056,27 @@ impl Store {
         object_type: &str,
         workspace: &str,
     ) -> PersistenceResult<u64> {
-        store_dispatch_traced!(self.delete_all_in_workspace(object_type, workspace))
+        store_dispatch_traced!(
+            self.delete_all_in_workspace(object_type, workspace),
+            object_type
+        )
     }
 
     /// Delete all objects of a given type with a matching scope.
     #[tracing::instrument(
         name = "store",
+        level = "debug",
         skip_all,
         fields(otel.name = "store.delete_by_scope", otel.status_code = tracing::field::Empty,  object_type = %object_type, scope = %scope)
     )]
     pub async fn delete_by_scope(&self, object_type: &str, scope: &str) -> PersistenceResult<u64> {
-        store_dispatch_traced!(self.delete_by_scope(object_type, scope))
+        store_dispatch_traced!(self.delete_by_scope(object_type, scope), object_type)
     }
 
     /// Delete an object by name within an object type and workspace.
     #[tracing::instrument(
         name = "store",
+        level = "debug",
         skip_all,
         fields(otel.name = "store.delete_by_name", otel.status_code = tracing::field::Empty,  object_type = %object_type, workspace = %workspace, object.name = %name)
     )]
@@ -644,12 +1086,16 @@ impl Store {
         workspace: &str,
         name: &str,
     ) -> PersistenceResult<bool> {
-        store_dispatch_traced!(self.delete_by_name(object_type, workspace, name))
+        store_dispatch_traced!(
+            self.delete_by_name(object_type, workspace, name),
+            object_type
+        )
     }
 
     /// List objects by type and workspace.
     #[tracing::instrument(
         name = "store",
+        level = "debug",
         skip_all,
         fields(otel.name = "store.list", otel.status_code = tracing::field::Empty,  object_type = %object_type, workspace = %workspace)
     )]
@@ -660,12 +1106,16 @@ impl Store {
         limit: u32,
         offset: u32,
     ) -> PersistenceResult<Vec<ObjectRecord>> {
-        store_dispatch_traced!(self.list(object_type, workspace, limit, offset))
+        store_dispatch_traced!(
+            self.list(object_type, workspace, limit, offset),
+            object_type
+        )
     }
 
     /// List objects by type across all workspaces.
     #[tracing::instrument(
         name = "store",
+        level = "debug",
         skip_all,
         fields(otel.name = "store.list_by_type", otel.status_code = tracing::field::Empty,  object_type = %object_type)
     )]
@@ -675,12 +1125,13 @@ impl Store {
         limit: u32,
         offset: u32,
     ) -> PersistenceResult<Vec<ObjectRecord>> {
-        store_dispatch_traced!(self.list_by_type(object_type, limit, offset))
+        store_dispatch_traced!(self.list_by_type(object_type, limit, offset), object_type)
     }
 
     /// List workspace objects after a stable cursor, without offset drift.
     #[tracing::instrument(
         name = "store",
+        level = "debug",
         skip_all,
         fields(
             otel.name = "store.list_after",
@@ -696,12 +1147,16 @@ impl Store {
         after: Option<&ObjectCursor>,
         limit: u32,
     ) -> PersistenceResult<Vec<ObjectRecord>> {
-        store_dispatch_traced!(self.list_after(object_type, workspace, after, limit))
+        store_dispatch_traced!(
+            self.list_after(object_type, workspace, after, limit),
+            object_type
+        )
     }
 
     /// List objects across workspaces after a stable cursor, without offset drift.
     #[tracing::instrument(
         name = "store",
+        level = "debug",
         skip_all,
         fields(
             otel.name = "store.list_by_type_after",
@@ -715,7 +1170,25 @@ impl Store {
         after: Option<&ObjectCursor>,
         limit: u32,
     ) -> PersistenceResult<Vec<ObjectRecord>> {
-        store_dispatch_traced!(self.list_by_type_after(object_type, after, limit))
+        store_dispatch_traced!(
+            self.list_by_type_after(object_type, after, limit),
+            object_type
+        )
+    }
+
+    pub(crate) async fn expired_supervisor_retirements(
+        &self,
+        cutoff: i64,
+        after: Option<&(i64, String)>,
+        limit: u32,
+    ) -> PersistenceResult<Vec<ObjectRecord>> {
+        metrics::observe(
+            self.backend_name(),
+            "expired_supervisor_retirements",
+            "supervisor_instance_retired",
+            async { store_dispatch!(self.expired_supervisor_retirements(cutoff, after, limit)) },
+        )
+        .await
     }
 
     /// Return one keyset page for an explicit query shape.
@@ -738,18 +1211,13 @@ impl Store {
         let fetch_size = page_size.checked_add(1).ok_or_else(|| {
             PersistenceError::Pagination("page size overflow while probing next page".into())
         })?;
-        let mut records = match self {
-            Self::Postgres(store) => {
-                store
-                    .list_object_page(object_type, query, after, fetch_size)
-                    .await
-            }
-            Self::Sqlite(store) => {
-                store
-                    .list_object_page(object_type, query, after, fetch_size)
-                    .await
-            }
-        }?;
+        let mut records = metrics::observe(
+            self.backend_name(),
+            "list_object_page",
+            object_type,
+            async { store_dispatch!(self.list_object_page(object_type, query, after, fetch_size)) },
+        )
+        .await?;
         let has_more = records.len()
             > usize::try_from(page_size)
                 .map_err(|_| PersistenceError::Pagination("page size does not fit usize".into()))?;
@@ -827,6 +1295,7 @@ impl Store {
     /// UUIDs which are globally unique. Revisit if non-UUID scopes are introduced.
     #[tracing::instrument(
         name = "store",
+        level = "debug",
         skip_all,
         fields(otel.name = "store.list_by_scope", otel.status_code = tracing::field::Empty,  object_type = %object_type, scope = %scope)
     )]
@@ -837,13 +1306,17 @@ impl Store {
         limit: u32,
         offset: u32,
     ) -> PersistenceResult<Vec<ObjectRecord>> {
-        store_dispatch_traced!(self.list_by_scope(object_type, scope, limit, offset))
+        store_dispatch_traced!(
+            self.list_by_scope(object_type, scope, limit, offset),
+            object_type
+        )
     }
 
     /// List objects by type and workspace with label selector filtering.
     /// Label selector format: "key1=value1,key2=value2" (comma-separated equality matches).
     #[tracing::instrument(
         name = "store",
+        level = "debug",
         skip_all,
         fields(
             otel.name = "store.list_with_selector", otel.status_code = tracing::field::Empty,
@@ -860,13 +1333,10 @@ impl Store {
         limit: u32,
         offset: u32,
     ) -> PersistenceResult<Vec<ObjectRecord>> {
-        store_dispatch_traced!(self.list_with_selector(
-            object_type,
-            workspace,
-            label_selector,
-            limit,
-            offset
-        ))
+        store_dispatch_traced!(
+            self.list_with_selector(object_type, workspace, label_selector, limit, offset),
+            object_type
+        )
     }
 
     /// List objects of `object_type` that have a related `member_type` record
@@ -879,13 +1349,21 @@ impl Store {
         limit: u32,
         offset: u32,
     ) -> PersistenceResult<Vec<ObjectRecord>> {
-        store_dispatch!(self.list_with_membership(
+        metrics::observe(
+            self.backend_name(),
+            "list_with_membership",
             object_type,
-            member_type,
-            member_name,
-            limit,
-            offset
-        ))
+            async {
+                store_dispatch!(self.list_with_membership(
+                    object_type,
+                    member_type,
+                    member_name,
+                    limit,
+                    offset
+                ))
+            },
+        )
+        .await
     }
 
     /// List objects of `object_type` that have a related `member_type` record
@@ -899,19 +1377,28 @@ impl Store {
         limit: u32,
         offset: u32,
     ) -> PersistenceResult<Vec<ObjectRecord>> {
-        store_dispatch!(self.list_with_membership_and_selector(
+        metrics::observe(
+            self.backend_name(),
+            "list_with_membership_and_selector",
             object_type,
-            member_type,
-            member_name,
-            label_selector,
-            limit,
-            offset
-        ))
+            async {
+                store_dispatch!(self.list_with_membership_and_selector(
+                    object_type,
+                    member_type,
+                    member_name,
+                    label_selector,
+                    limit,
+                    offset
+                ))
+            },
+        )
+        .await
     }
 
     /// List objects by type across all workspaces with label selector filtering.
     #[tracing::instrument(
         name = "store",
+        level = "debug",
         skip_all,
         fields(otel.name = "store.list_all_with_selector", otel.status_code = tracing::field::Empty,  object_type = %object_type, label_selector = %label_selector)
     )]
@@ -922,12 +1409,10 @@ impl Store {
         limit: u32,
         offset: u32,
     ) -> PersistenceResult<Vec<ObjectRecord>> {
-        store_dispatch_traced!(self.list_all_with_selector(
-            object_type,
-            label_selector,
-            limit,
-            offset
-        ))
+        store_dispatch_traced!(
+            self.list_all_with_selector(object_type, label_selector, limit, offset),
+            object_type
+        )
     }
 
     // -----------------------------------------------------------------------
@@ -1001,20 +1486,6 @@ impl Store {
         offset: u32,
     ) -> PersistenceResult<Vec<T>> {
         self.list(T::object_type(), workspace, limit, offset)
-            .await?
-            .into_iter()
-            .map(decode_record)
-            .collect()
-    }
-
-    /// List and decode protobuf messages across all workspaces, hydrating
-    /// `resource_version` from the authoritative DB row.
-    pub async fn list_all_messages<T: Message + Default + ObjectType + SetResourceVersion>(
-        &self,
-        limit: u32,
-        offset: u32,
-    ) -> PersistenceResult<Vec<T>> {
-        self.list_by_type(T::object_type(), limit, offset)
             .await?
             .into_iter()
             .map(decode_record)
@@ -1231,6 +1702,18 @@ pub fn current_time_ms() -> i64 {
 }
 
 fn map_db_error(error: &sqlx::Error) -> PersistenceError {
+    let unavailable = match error {
+        sqlx::Error::PoolTimedOut => true,
+        sqlx::Error::Io(error) => error.get_ref().is_some_and(
+            <dyn std::error::Error + Send + Sync + 'static>::is::<
+                azure_workload_identity::CredentialUnavailable,
+            >,
+        ),
+        _ => false,
+    };
+    if unavailable {
+        return PersistenceError::Unavailable(error.to_string());
+    }
     if let sqlx::Error::Database(db) = error
         && db.is_unique_violation()
     {
@@ -1310,6 +1793,7 @@ pub fn parse_label_selector(selector: &str) -> PersistenceResult<HashMap<String,
 impl Store {
     #[tracing::instrument(
         name = "store",
+        level = "debug",
         skip_all,
         fields(otel.name = "store.put", otel.status_code = tracing::field::Empty,  object_type = %object_type, object.id = %id, object.name = %name, workspace = %workspace)
     )]
@@ -1322,7 +1806,10 @@ impl Store {
         payload: &[u8],
         labels: Option<&str>,
     ) -> PersistenceResult<()> {
-        store_dispatch_traced!(self.put(object_type, id, name, workspace, payload, labels))
+        store_dispatch_traced!(
+            self.put(object_type, id, name, workspace, payload, labels),
+            object_type
+        )
     }
 
     pub async fn put_message<
@@ -1366,6 +1853,14 @@ impl Store {
             Self::Postgres(_) => unreachable!("tests use SQLite"),
         }
     }
+
+    /// Runs raw SQL against the test database.
+    pub(crate) async fn execute_for_test(&self, sql: &'static str) {
+        match self {
+            Self::Sqlite(store) => store.execute_for_test(sql).await,
+            Self::Postgres(_) => unreachable!("tests use SQLite"),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1374,6 +1869,12 @@ pub async fn test_store() -> Store {
         .await
         .expect("in-memory SQLite store should connect")
 }
+
+#[cfg(test)]
+pub mod test_postgres;
+
+#[cfg(test)]
+mod mutation_lock_pg_tests;
 
 #[cfg(test)]
 mod tests;

@@ -5,6 +5,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::User;
+
 /// OCSF Process object.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Process {
@@ -21,6 +23,14 @@ pub struct Process {
     /// Parent process.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_process: Option<Box<Self>>,
+
+    /// Process start time, in milliseconds since the Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_time: Option<i64>,
+
+    /// The account the process runs as.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<User>,
 }
 
 impl Process {
@@ -32,6 +42,8 @@ impl Process {
             pid,
             cmd_line: None,
             parent_process: None,
+            created_time: None,
+            user: None,
         }
     }
 
@@ -46,6 +58,16 @@ impl Process {
     #[must_use]
     pub fn with_parent(mut self, parent: Self) -> Self {
         self.parent_process = Some(Box::new(parent));
+        self
+    }
+
+    /// Set the start time and the pid of the direct parent, when one is named.
+    #[must_use]
+    pub fn with_instance(mut self, parent_pid: u32, created_time: i64) -> Self {
+        self.created_time = Some(created_time);
+        if let Some(parent) = self.parent_process.as_mut() {
+            parent.pid = i64::from(parent_pid);
+        }
         self
     }
 
@@ -74,10 +96,38 @@ impl Process {
 }
 
 /// OCSF Actor object — the entity that initiated the event.
+///
+/// The schema requires at least one attribute; the constructors set exactly
+/// one of `process` or `user`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Actor {
     /// The process that performed the action.
-    pub process: Process,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process: Option<Process>,
+
+    /// The principal that performed the action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<User>,
+}
+
+impl Actor {
+    /// An actor identified by the process that performed the action.
+    #[must_use]
+    pub fn process(process: Process) -> Self {
+        Self {
+            process: Some(process),
+            user: None,
+        }
+    }
+
+    /// An actor identified by an authenticated principal.
+    #[must_use]
+    pub fn user(user: User) -> Self {
+        Self {
+            process: None,
+            user: Some(user),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -90,6 +140,21 @@ mod tests {
         assert_eq!(proc.name, "python3");
         assert_eq!(proc.pid, 42);
         assert_eq!(proc.cmd_line.as_deref(), Some("python3 /app/main.py"));
+    }
+
+    #[test]
+    fn process_instance_sets_start_time_and_parent_pid() {
+        let proc = Process::from_bypass("/usr/bin/curl", "57", "/usr/bin/sh")
+            .with_instance(42, 1_793_750_400_123);
+        let json = serde_json::to_value(&proc).unwrap();
+        assert_eq!(json["pid"], 57);
+        assert_eq!(json["created_time"], 1_793_750_400_123_i64);
+        assert_eq!(json["parent_process"]["name"], "/usr/bin/sh");
+        assert_eq!(json["parent_process"]["pid"], 42);
+
+        let orphan = Process::new("/usr/bin/curl", 57).with_instance(42, 1);
+        assert!(orphan.parent_process.is_none());
+        assert_eq!(orphan.created_time, Some(1));
     }
 
     #[test]
@@ -131,10 +196,17 @@ mod tests {
 
     #[test]
     fn test_actor_serialization() {
-        let actor = Actor {
-            process: Process::new("python3", 42),
-        };
+        let actor = Actor::process(Process::new("python3", 42));
         let json = serde_json::to_value(&actor).unwrap();
         assert_eq!(json["process"]["name"], "python3");
+        assert!(json.get("user").is_none());
+    }
+
+    #[test]
+    fn test_user_actor_serialization() {
+        let actor = Actor::user(User::new("alice", crate::enums::UserTypeId::User));
+        let json = serde_json::to_value(&actor).unwrap();
+        assert_eq!(json["user"]["uid"], "alice");
+        assert!(json.get("process").is_none());
     }
 }

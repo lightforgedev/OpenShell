@@ -10,7 +10,7 @@ replicaCount: 1
 global:
   image:
     # -- Shared OpenShell image registry. Individual image registries take precedence.
-    registry: ghcr.io/nvidia
+    registry: quay.io
     # -- Shared OpenShell image tag. Defaults to the chart appVersion when empty.
     tag: ""
     # -- Shared OpenShell image pull policy. Individual image pull policies take precedence.
@@ -26,19 +26,28 @@ workload:
   # gateways; this override exists for operators who explicitly require
   # StatefulSet identity or storage semantics.
   allowMultiReplicaStatefulSet: false
+  rollout:
+    # -- Extra gateway pods allowed during a Deployment rollout (integer or percentage). Requires spare pod and database capacity.
+    maxSurge: 1
+    # -- Gateway pods allowed to be unavailable during a Deployment rollout (integer or percentage).
+    maxUnavailable: 0
+    # -- Seconds a replacement Deployment gateway must remain ready before replacing an old pod.
+    minReadySeconds: 10
 
 gateway:
   image:
     # -- Gateway image registry. Empty uses global.image.registry.
     registry: ""
     # -- Gateway image repository.
-    repository: openshell/gateway
+    repository: ai-openshell/gateway
     # -- Gateway image pull policy. Empty uses global.image.pullPolicy.
     pullPolicy: null
     # -- Gateway image tag. Defaults to the chart appVersion when empty.
     tag: ""
     # -- Gateway image digest. When set, this takes precedence over tag.
     digest: ""
+  # -- Gateway listener IP. Use `::` for IPv6.
+  listenAddress: 0.0.0.0
 
 # Trusted workload-side runtime image.
 sandboxRuntime:
@@ -46,7 +55,7 @@ sandboxRuntime:
     # -- Sandbox runtime image registry. Empty uses global.image.registry.
     registry: ""
     # -- Sandbox runtime image repository.
-    repository: openshell/sandbox
+    repository: ai-openshell/sandbox
     # -- Sandbox runtime image pull policy. Empty uses global.image.pullPolicy.
     pullPolicy: null
     # -- Sandbox runtime image tag. Defaults to the chart appVersion when empty.
@@ -60,7 +69,7 @@ supervisor:
     # -- Supervisor image registry. Empty uses global.image.registry.
     registry: ""
     # -- Supervisor image repository.
-    repository: openshell/supervisor
+    repository: ai-openshell/supervisor
     # -- Supervisor image pull policy. Empty uses global.image.pullPolicy.
     # Prefer always, if_not_present, or never; the chart also accepts legacy
     # Kubernetes spellings Always, IfNotPresent, and Never.
@@ -69,6 +78,129 @@ supervisor:
     tag: ""
     # -- Supervisor image digest. When set, this takes precedence over tag.
     digest: ""
+  # -- Shared supervisor listener IP. Use `::` for IPv6.
+  listenAddress: 0.0.0.0
+  metrics:
+    # -- Enable the Prometheus listener on shared supervisor Pods.
+    enabled: false
+    # -- Pod port for the supervisor's Prometheus listener.
+    port: 9090
+  # -- Additional environment variables for shared supervisors, such as OPENSHELL_OTLP_METRICS_ENDPOINT. Entries can read from a Secret with valueFrom. The chart reserves OPENSHELL_METRICS_PORT and OPENSHELL_METRICS_BIND_ADDRESS.
+  extraEnv: []
+  # -- Refuse gateway-topology supervisors that attach without their
+  # pod-bound identity token. The node topology always requires it.
+  requireIdentityToken: false
+  # -- Shared supervisor pool members, used only when gatewayConfig selects
+  # supervisor_topology = "gateway". The gateway always coordinates the shared
+  # supervisor as a high-availability pool: when a member fails or leaves,
+  # another member takes over its sandboxes without restarting their
+  # workloads. 1 has no failover; use 2 or more to survive losing a member.
+  # Only the supervisor Deployment's replica count depends on this value, so
+  # changing it neither restarts the gateway nor replaces running members.
+  # Ignored when supervisor.autoscaling.enabled is true or supervisor_topology
+  # = "node". Must fit the gateway capacity bound described in the High Availability guide.
+  replicas: 1
+  pool:
+    # -- (int) Most sandboxes one supervisor runs, rendered as
+    # [openshell.gateway.supervisor_pool] max_instances_per_member and passed
+    # to each supervisor. Must be an integer from 1 to 1024. The gateway
+    # refuses a sandbox when every supervisor is full. With
+    # supervisor_topology = "node", set it to at least the kubelet maxPods of
+    # your sandbox nodes.
+    # @default -- 128, or 300 with supervisor_topology = "node"
+    maxInstancesPerMember: null
+    # -- Most supervisors one gateway replica serves, rendered as
+    # [openshell.gateway.supervisor_pool] max_members_per_gateway. Must be a
+    # positive integer. The pool runs at most gateway replicas times
+    # maxMembersPerGateway times maxInstancesPerMember sandboxes, never more
+    # than 131072.
+    maxMembersPerGateway: 32
+  # -- Resources of each shared supervisor container, unset by default.
+  # Memory grows with the sandboxes a supervisor runs; for the default of 128
+  # sandboxes, request 250m CPU and 768Mi memory, and allow for failover.
+  # Refer to Size Sandbox Capacity in the High Availability guide.
+  resources: {}
+  autoscaling:
+    # -- Enable CPU/memory autoscaling of the shared supervisor Deployment, with capacity scaling when provider is keda.
+    # Requires supervisor_topology = "gateway". CPU/memory triggers use the
+    # resource metrics API (usually Metrics Server). When enabled, the HPA owns the
+    # replica count and supervisor.replicas is ignored.
+    enabled: false
+    # -- Replica controller: hpa (CPU/memory) or keda (CPU, memory, and allocated sandbox capacity).
+    provider: hpa
+    # -- Minimum supervisor replicas. Keep at least 2 for failover capacity.
+    minReplicas: 2
+    # -- Maximum supervisor replicas. Must fit the minimum gateway count's capacity unless gateway KEDA capacity scaling is enabled, which uses the maximum gateway count.
+    maxReplicas: 4
+    # -- Target CPU utilization against supervisor.resources.requests.cpu for either provider. Null disables the CPU trigger.
+    targetCPUUtilizationPercentage: null
+    # -- KEDA target allocated sandbox slots as a percentage of maxInstancesPerMember per replica.
+    targetCapacityUtilizationPercentage: 75
+    # -- Target average memory working set per supervisor Pod, as a positive
+    # Kubernetes quantity. This is an absolute value, not a percentage of
+    # requests. Scaling up adds capacity for new sandboxes; it does not move
+    # existing sandboxes away from a busy member.
+    targetMemoryAverageValue: 512Mi
+    # -- HPA scaling behavior. Remove at most one member every two minutes,
+    # after a five-minute stabilization window, to allow ownership handoff.
+    behavior:
+      scaleDown:
+        stabilizationWindowSeconds: 300
+        policies:
+          - type: Pods
+            value: 1
+            periodSeconds: 120
+  podDisruptionBudget:
+    # -- Render a PodDisruptionBudget with maxUnavailable 1 for the shared
+    # supervisor, used only when gatewayConfig selects supervisor_topology =
+    # "gateway". Disable it only when maintenance must evict more than one
+    # supervisor Pod at a time, or evict a member while another is unavailable.
+    enabled: true
+  updateStrategy:
+    # -- Most node supervisors replaced at once during a rollout, used only
+    # with supervisor_topology = "node": an integer or a percentage such as
+    # "10%". Sandboxes on a node pause while its supervisor is replaced.
+    maxUnavailable: 1
+  # -- PriorityClass of the shared supervisor Pods, such as
+  # system-node-critical for node supervisors; empty omits it.
+  priorityClassName: ""
+  # -- Seconds a sandbox workload stays frozen after losing its pool member's
+  # supervision before the sandbox runtime terminates it, rendered as
+  # [openshell.gateway.supervisor_pool] recovery_timeout_secs. Must be an
+  # integer from 30 to 300. Null leaves the gateway's pool default of 60
+  # seconds.
+  recoveryTimeoutSeconds: 60
+  # Pod security context for the shared supervisor Deployment or DaemonSet,
+  # rendered only when gatewayConfig selects supervisor_topology = "gateway" or
+  # "node". On OpenShift, set the user and group IDs to null so the
+  # restricted-v2 SCC can assign the namespace range;
+  # ci/values-openshift-scc.yaml does this.
+  podSecurityContext:
+    # -- Require the shared supervisor to run as a non-root user.
+    runAsNonRoot: true
+    # -- UID assigned to the shared supervisor pod.
+    runAsUser: 65534
+    # -- Primary GID assigned to the shared supervisor pod.
+    runAsGroup: 65534
+    # -- fsGroup assigned to the shared supervisor pod.
+    fsGroup: 65534
+    seccompProfile:
+      # -- Seccomp profile applied to the shared supervisor pod.
+      type: RuntimeDefault
+  # -- Affinity rules for the shared supervisor pod, rendered only when
+  # gatewayConfig selects supervisor_topology = "gateway" or "node". Top-level
+  # affinity applies only to the gateway pod.
+  affinity: {}
+  # -- Node selector for the shared supervisor pod. With
+  # supervisor_topology = "node", it must cover every node that can host
+  # sandboxes.
+  nodeSelector: {}
+  # -- Tolerations for the shared supervisor pod. With
+  # supervisor_topology = "node", tolerate every taint sandboxes tolerate.
+  tolerations: []
+  network:
+    # -- Name of an operator-owned ConfigMap with a `ca.crt` key containing additional destination CA certificates for sandbox supervisors. Empty disables additional destination trust.
+    additionalCaConfigMapName: ""
   sandboxRuntime:
     # -- Workload boundary TLS listener port.
     boundaryPort: 5500
@@ -179,6 +311,9 @@ podSecurityContext:
   fsGroup: 1000
 
 securityContext:
+  # -- Mount the gateway container root filesystem read-only. Mount additional
+  # writable paths with server.extraVolumes and server.extraVolumeMounts.
+  readOnlyRootFilesystem: true
   # -- Require the gateway container to run as a non-root user.
   runAsNonRoot: true
   # -- UID assigned to the gateway container.
@@ -189,16 +324,46 @@ securityContext:
     # -- Linux capabilities dropped from the gateway container.
     drop:
       - ALL
+  seccompProfile:
+    # -- Seccomp profile applied to the gateway container.
+    type: RuntimeDefault
 
 service:
   # -- Kubernetes Service type for the gateway.
   type: ClusterIP
-  # -- Gateway gRPC/HTTP service port.
+  # -- Gateway gRPC/HTTP listener port. The Service exposes this port unless service.servicePort is set.
   port: 8080
+  # -- (int) Gateway Service port. Null exposes service.port. Set before creating sandboxes; changing it requires recreating existing sandboxes to update their callback endpoint.
+  servicePort: null
+  # -- Annotations for the gateway Service, such as cloud load balancer settings.
+  annotations: {}
+  # -- Load balancer implementation (spec.loadBalancerClass). Requires service.type=LoadBalancer. Immutable while the Service remains a LoadBalancer, including an unset class; choose at creation or when converting another Service type.
+  loadBalancerClass: ""
+  # -- Client CIDR ranges for the load balancer. Requires service.type=LoadBalancer. Enforcement depends on the controller and does not restrict allocated node ports.
+  loadBalancerSourceRanges: []
+  # -- appProtocol on the gateway, peer, and per-replica Service API ports. Gateway API implementations read it to pick the backend protocol. Envoy Gateway accepts `grpc`. Traefik needs `kubernetes.io/h2c` when the pod serves plaintext (server.disableTls=true) and `https` when the pod serves TLS. For native gateway TLS through Istio sidecars, use `tcp`. Set to "" to omit the field.
+  appProtocol: grpc
   # -- Gateway health service port.
   healthPort: 8081
-  # -- Gateway metrics service port.
+  # -- Gateway metrics service port (1-65535). Disable the endpoint with metrics.enabled, not port 0 or false.
   metricsPort: 9090
+
+# Optional TLS and mTLS configuration for the dedicated metrics listener.
+# Plaintext metrics remain the default for compatibility with existing
+# Prometheus deployments. Secrets are supplied by the operator; the chart does
+# not generate metrics-specific PKI in this initial integration.
+metrics:
+  # -- Enable the dedicated Prometheus metrics listener and its container and Service ports.
+  enabled: true
+  tls:
+    # -- Enable TLS for the dedicated metrics listener.
+    enabled: false
+    # -- Kubernetes TLS Secret with tls.crt and tls.key. Empty reuses server.tls.certSecretName.
+    certSecretName: ""
+    # -- Secret with ca.crt for verifying metrics scraper client certificates. It must not contain the gateway client CA. The chart rejects reusing the gateway client CA and client TLS Secret names; the check is by name only and cannot detect a different Secret holding the same CA. Required when requireClientCert is true.
+    clientCaSecretName: ""
+    # -- Require a client certificate signed by clientCaSecretName to scrape metrics.
+    requireClientCert: false
 
 # Agent Sandbox is a cluster-scoped prerequisite for the Kubernetes compute
 # driver. OpenShell deliberately does not install its CRDs or controller.
@@ -210,10 +375,86 @@ agentSandbox:
     # -- Check the live cluster for a supported Agent Sandbox API before rendering gateway resources. Disable only for offline rendering and linting.
     enabled: true
 
+storageClass:
+  preflight:
+    # -- On a fresh StatefulSet install with no server.dataStorageClass, check for a default StorageClass. The Helm identity must be allowed to list StorageClasses.
+    enabled: false
+
 # Pod restart behavior and health probe tuning.
 podLifecycle:
-  # -- Grace period, in seconds, before Kubernetes terminates the gateway pod.
-  terminationGracePeriodSeconds: 5
+  # -- Maximum time, in seconds, Kubernetes waits for the gateway to exit before
+  # killing it. The gateway exits as soon as shutdown completes; the limit
+  # covers supervisor session cleanup and draining queued OCSF records.
+  terminationGracePeriodSeconds: 60
+
+# Optional HorizontalPodAutoscaler (autoscaling/v2) for the gateway workload.
+# When enabled, the Deployment or StatefulSet omits spec.replicas and the HPA
+# owns the replica count; replicaCount is ignored. Multi-replica limits
+# (server.externalDbSecret, and workload.allowMultiReplicaStatefulSet for a
+# StatefulSet) apply to maxReplicas. Idle supervisor sessions rebalance gradually;
+# read the High Availability guide before choosing metrics.
+# The workload can drop to one replica when you enable this on an existing
+# release, until the HPA scales it back up; read the chart README before you
+# upgrade.
+autoscaling:
+  # -- Enable autoscaling and stop rendering spec.replicas. The selected provider renders a native HPA or a KEDA ScaledObject.
+  enabled: false
+  # -- Replica controller: hpa or keda, independent of supervisor topology. KEDA supports CPU/memory and optional shared supervisor capacity.
+  provider: hpa
+  # -- Minimum gateway replicas. Use 2 or more to survive a pod failure.
+  minReplicas: 2
+  # -- Maximum gateway replicas. Each replica opens up to
+  # database_max_connections + database_lock_max_connections PostgreSQL
+  # connections (14 with the defaults; set them under
+  # gatewayConfig.openshell.gateway); size the database for rollouts at this
+  # count, as the High Availability guide describes. With a Deployment and the
+  # default pool sizes, the default of 4 needs `max_connections` of at least
+  # 126, more than the PostgreSQL default of 100.
+  maxReplicas: 4
+  # -- Target average CPU utilization, as a percentage of
+  # resources.requests.cpu. Set to null to disable. Requires
+  # resources.requests.cpu, or resources.limits.cpu, which Kubernetes copies
+  # into the request.
+  targetCPUUtilizationPercentage: 80
+  # -- (int) Target average memory utilization, as a percentage of
+  # resources.requests.memory. Null disables it. Requires
+  # resources.requests.memory, or resources.limits.memory, which Kubernetes
+  # copies into the request.
+  targetMemoryUtilizationPercentage: null
+  # -- Absolute average memory working set per gateway container for either provider. Mutually exclusive with targetMemoryUtilizationPercentage.
+  targetMemoryAverageValue: null
+  # -- KEDA target shared supervisor members as a percentage of maxMembersPerGateway per gateway replica. Defaults to 75 for shared supervisor Deployments and DaemonSets; null disables the capacity trigger. Omitted automatically for dedicated supervisors, which use gateway CPU/memory scaling.
+  targetCapacityUtilizationPercentage: 75
+  # -- Additional autoscaling/v2 MetricSpec entries appended verbatim, such as
+  # Pods metrics served by prometheus-adapter.
+  metrics: []
+  # -- HPA scaling behavior. Scale-down hands the removed pod's supervisor
+  # sessions to the remaining replicas, so the default removes at most one
+  # replica every two minutes after a five-minute stabilization window. Helm
+  # merges maps: set autoscaling.behavior.scaleDown to null to drop the default.
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 120
+
+# Optional KEDA operator and Prometheus are installed separately from this chart.
+keda:
+  prometheus:
+    # -- Prometheus query API base URL, required when either autoscaling provider is keda.
+    serverAddress: ""
+    # -- Optional existing KEDA TriggerAuthentication reference (name and optional kind).
+    authenticationRef: {}
+    # -- Prometheus authentication modes when authenticationRef is set, e.g. bearer, basic, or tls.
+    authModes: bearer
+    # -- Additional exact-match labels applied to OpenShell membership and capacity queries, such as cluster for a multi-cluster Prometheus.
+    metricLabels: {}
+    # -- Maximum age of successfully refreshed OpenShell gateway membership and pool snapshots, in seconds.
+    snapshotMaxAgeSeconds: 60
+  # -- KEDA polling interval in seconds. Active replica scaling also follows the HPA sync interval.
+  pollingInterval: 15
 
 probes:
   startup:
@@ -242,7 +483,10 @@ probes:
     # -- Readiness probe failure threshold before the pod is marked not ready.
     failureThreshold: 3
 
-# -- Gateway pod resource requests and limits.
+# -- Gateway container resources, unset by default. Size them for the number of
+# sandboxes, retained logs, traffic, and failover; 500m CPU and 512Mi memory
+# requests suit an initial deployment. autoscaling.targetCPUUtilizationPercentage
+# requires resources.requests.cpu.
 resources: {}
 
 # -- Node selector for the gateway pod.
@@ -254,6 +498,30 @@ tolerations: []
 # -- Affinity rules for the gateway pod.
 affinity: {}
 
+# -- PriorityClass for the gateway pod. The gateway is a control-plane
+# component; when it shares nodes with the workloads it serves, the default
+# priority gives it no advantage under node pressure. Empty = omit the field.
+priorityClassName: ""
+
+# -- Topology spread constraints for the gateway pod, used to spread replicas
+# across zones or nodes. Empty = omit the field.
+topologySpreadConstraints: []
+
+# -- Non-secret gateway application configuration. Top-level keys name TOML
+# tables and are rendered into the mounted gateway.toml file. Kubernetes
+# resource inputs remain outside this map; template expressions derive the
+# corresponding runtime values from their resource owner.
+gatewayConfig:
+  openshell:
+    version: 2
+  openshell.gateway:
+    # openshell.gateway.spiffe_broker enables gateway-owned sandbox JWT-SVID
+    # acquisition over mTLS. Configure node_local_port or endpoint, an exact or
+    # cluster-scoped peer identity, the Workload API socket, and the stable sandbox
+    # SPIFFE ID prefix. SPIRE must authorize the gateway and attest its Sandbox references.
+    # -- Opt in to gateway-mediated sandbox service URLs and forwarding. Disabled for Kubernetes; configure application-listener ingress or explicitly enable this path.
+    enable_gateway_service_routing: false
+
 # Server configuration
 server:
   # -- Operator-facing gateway name. Defaults to the chart fullname so all
@@ -262,12 +530,42 @@ server:
   name: ""
   # -- Gateway log level.
   logLevel: info
-  # OpenTelemetry trace export over OTLP/gRPC. Leave endpoint empty to disable.
+  # OpenTelemetry trace export over OTLP. Leave endpoint empty to disable.
   otlp:
-    # -- OTLP/gRPC collector endpoint, conventionally using port 4317.
+    # -- OTLP/gRPC collector endpoint, conventionally port 4317. For an
+    # `http/protobuf` collector, also set protocol under
+    # gatewayConfig."openshell.gateway.otlp".
     endpoint: ""
     # -- Gateway OpenTelemetry service name. Empty uses openshell-gateway.
     serviceName: ""
+  # Gateway-native OCSF JSONL output.
+  ocsfLog:
+    # -- Write gateway OCSF events as JSONL.
+    enabled: false
+    # -- OCSF JSONL path. The default is writable in the gateway container but
+    # does not persist across restarts. To keep records, mount a volume with
+    # server.extraVolumes and server.extraVolumeMounts and set a path on it.
+    # When replicas share the volume, set subPathExpr: $(OPENSHELL_POD_NAME)
+    # on the mount so each replica writes its own file.
+    path: /tmp/gateway-ocsf.jsonl
+    # -- Deprecated and ignored: the gateway emits native OCSF 1.8.0 and logs
+    # a warning at startup when this is set.
+    schemaVersion: ""
+    # -- Rotate the active file daily in UTC, or never.
+    rotation: daily
+    # -- Rotated files retained when rotation is daily.
+    maxFiles: 7
+    # -- Maximum records waiting for the file writer.
+    queueCapacity: 10000
+    # -- Maximum encoded bytes waiting for the file writer.
+    queueMaxBytes: 16777216
+  # -- Additional volumes for the gateway pod.
+  extraVolumes: []
+  # -- Additional volume mounts for the gateway container.
+  extraVolumeMounts: []
+  # -- Additional environment variables for the gateway container, such as
+  # OTEL_* exporter settings. Entries can read from a Secret with valueFrom.
+  extraEnv: []
   # -- Enable anonymous OpenShell telemetry from the gateway and the sandbox
   # supervisors it launches.
   telemetryEnabled: true
@@ -278,6 +576,17 @@ server:
   # in WAL mode and needs a local block-backed volume, not NFS or other network
   # filesystems.
   dbUrl: "sqlite:/var/openshell/openshell.db"
+  # -- Storage request for the gateway data PVC, `openshell-data` (StatefulSet
+  # workload only). Uses Kubernetes quantity syntax and requires an explicit unit
+  # ("20Gi", not "20"). Empty = built-in default (1Gi). Growing an existing
+  # release's claim is PVC expansion, not a values change.
+  dataStorageSize: ""
+  # -- Kubernetes StorageClass for the gateway data PVC (StatefulSet workload
+  # only). Empty (default) = omit storageClassName, using the cluster's default
+  # StorageClass. Set this on clusters with no default StorageClass, otherwise
+  # the gateway PVC stays Pending. Use a block-backed class, not NFS or other
+  # network filesystems. Immutable after install.
+  dataStorageClass: ""
   # -- Name of a pre-existing Opaque Secret containing a PostgreSQL
   # connection URI (key: uri). When set, the gateway reads OPENSHELL_DB_URL
   # from this Secret instead of using dbUrl. The Secret must contain a
@@ -301,6 +610,13 @@ server:
   # Set to a RuntimeClass name (e.g. "kata-containers", "nvidia") to apply it
   # to all sandboxes that don't explicitly override it.
   defaultRuntimeClassName: ""
+  # -- UID for sandbox pods (`sandbox_uid`). Empty (default) = use the OpenShift
+  # SCC namespace annotation if present, otherwise the driver default. Must be
+  # an integer between 1 and 4294967294.
+  sandboxUid: ""
+  # -- GID for sandbox pods (`sandbox_gid`). Empty (default) = same as
+  # sandboxUid. Must be an integer between 1 and 4294967294.
+  sandboxGid: ""
   # -- gRPC endpoint sandboxes call back into the gateway. Leave empty to derive
   # it from the chart fullname, release namespace, service port, and
   # disableTls flag, for example https://openshell.openshell.svc.cluster.local:8080.
@@ -348,6 +664,13 @@ server:
   # -- Enable plaintext HTTP routing for loopback sandbox service URLs on
   # TLS-enabled gateways.
   enableLoopbackServiceHttp: true
+  # -- Hostname format for exposed sandbox services. Empty or "readable"
+  # keeps readable `<workspace>--<sandbox>[--<service>]` hostnames; "hashed"
+  # mints opaque one-label hostnames discriminated by the gateway
+  # installation name (server.name, defaulting to the release name). The
+  # name must be unique among all gateways sharing the service base domain,
+  # and renaming the installation changes every minted hostname.
+  serviceHostnameFormat: ""
   # -- Enable the WebSocket tunnel used by CLI/SDK clients behind an
   # authenticated edge proxy. Leave disabled for direct gateway installs.
   enableWebsocketTunnel: false
@@ -502,8 +825,17 @@ server:
     # -- Dot-separated path to the scopes array in the JWT claims.
     scopesClaim: ""
     # -- Name of a ConfigMap containing a CA certificate bundle (key: ca.crt)
-    # for verifying the OIDC issuer's TLS certificate. Required when the
+    # for verifying the OIDC issuer's TLS certificate. These certificates
+    # augment platform trust roots for OIDC requests only. Required when the
     # issuer uses a non-public CA (e.g. OpenShift ingress, private PKI).
+    caConfigMapName: ""
+
+# Kubernetes resource references for external credential drivers. Runtime
+# driver settings remain in gatewayConfig.
+credentialDrivers:
+  vault:
+    # -- ConfigMap containing the private Vault/OpenBao CA certificate under
+    # the ca.crt key. Helm mounts it only when the Vault driver is selected.
     caConfigMapName: ""
 
 # NetworkPolicy restricting SSH ingress on sandbox pods to the gateway only.
@@ -531,6 +863,10 @@ pkiInitJob:
   # Secrets. When certManager.enabled=true, cert-manager owns TLS and this same
   # hook runs in JWT-only mode even if pkiInitJob.enabled remains true.
   enabled: true
+  # -- Additional labels on both certificate hook Pods. Chart-owned labels take precedence.
+  podLabels: {}
+  # -- Additional annotations on both certificate hook Pods.
+  podAnnotations: {}
   # -- Extra DNS SANs to append to the server certificate.
   serverDnsNames: []
   # -- Extra IP SANs to append to the server certificate.
@@ -552,6 +888,20 @@ pkiInitJob:
   # see "TLS error: Secret is not supplied by SDS" when connecting to the gateway,
   # check if the TLS secret exists and run `helm upgrade` to create the ConfigMap.
   failOnTimeout: true
+  # Leave runAsUser unset so the OpenShift restricted-v2 SCC can assign the
+  # namespace UID.
+  securityContext:
+    # -- Require the certgen hook container to run as a non-root user.
+    runAsNonRoot: true
+    # -- Whether the certgen hook container can gain additional privileges.
+    allowPrivilegeEscalation: false
+    capabilities:
+      # -- Linux capabilities dropped from the certgen hook container.
+      drop:
+        - ALL
+    seccompProfile:
+      # -- Seccomp profile applied to the certgen hook container.
+      type: RuntimeDefault
 
 # cert-manager Certificate/Issuer resources (requires cert-manager CRDs in-cluster).
 # Does not install cert-manager itself.
@@ -596,35 +946,52 @@ certManager:
   serverIpAddresses:
     - 127.0.0.1
 
-# Kubernetes Gateway API - HTTPRoute and Gateway resources.
-# Requires a Gateway API controller in the cluster. Install Envoy Gateway via
-# the skaffold.yaml releases or independently:
+# Kubernetes Gateway API - API route and Gateway resources.
+# Requires a Gateway API controller in the cluster. OpenShell tests the
+# examples with Envoy Gateway, which can be installed via skaffold.yaml or
+# independently:
 #   helm install eg oci://docker.io/envoyproxy/gateway-helm \
 #     --version v1.4.1 -n envoy-gateway-system --create-namespace
 grpcRoute:
-  # -- Create a Gateway API GRPCRoute for the gateway service.
+  # -- Create a Gateway API route for the gateway service: GRPCRoute by default, or TLSRoute when gateway.listener.protocol=TLS.
   enabled: false
-  # -- Hostnames the GRPCRoute matches on. Leave empty to match all hosts.
+  # -- Hostnames the API route matches on. Required for TLS passthrough; otherwise leave empty to match all hosts.
   hostnames: []
   gateway:
     # -- When true, a Gateway resource is created in the release namespace.
-    # Set to false and provide name/namespace to attach to a pre-existing Gateway.
+    # Set to false and provide name/namespace to attach to a pre-existing
+    # Gateway. Use sectionName to select a specific listener when needed.
     create: false
-    # -- GatewayClass to reference. Envoy Gateway installs one named "eg".
+    # -- GatewayClass for a chart-created Gateway. Set this to the name exposed
+    # by your Gateway API implementation. Envoy Gateway uses "eg" in the
+    # OpenShell examples. Ignored when gateway.create is false.
     className: "eg"
-    # -- Name of the Gateway resource. Defaults to the chart fullname.
+    # -- Standard Gateway infrastructure settings, such as parametersRef to platform-managed provider configuration. Used only when creating the Gateway; the chart does not create the referenced resource.
+    infrastructure: {}
+    # -- Name of the Gateway resource. Defaults to `<fullname>`. Set a distinct
+    # name when the selected controller creates a proxy Service with the
+    # Gateway name. When gateway.create is false, set this to the name of the
+    # existing Gateway.
     name: ""
     # -- Namespace of the Gateway referenced by the GRPCRoute parentRef.
-    # Defaults to the release namespace.
+    # Defaults to the release namespace. A chart-created Gateway always resides
+    # in the release namespace.
     namespace: ""
-    # Listener settings (only used when gateway.create is true).
+    # -- Listener name on an existing Gateway. Leave empty to let Gateway API
+    # listener matching select compatible listeners.
+    sectionName: ""
+    # Listener settings for chart-created Gateways. protocol also selects the
+    # route kind when attaching to an existing Gateway.
     listener:
-      # -- Listener port for the generated Gateway resource. Use 443 with protocol HTTPS.
+      # -- Listener port for the generated Gateway resource. Use 443 with protocol HTTPS or TLS.
       port: 80
-      # -- Listener protocol for the generated Gateway resource: HTTP or HTTPS.
-      # HTTPS terminates TLS at the Envoy Gateway listener; pair it with
-      # server.disableTls=true so Envoy forwards plaintext to the gateway pod,
-      # and use OIDC for client identity (the gateway never sees the client cert).
+      # -- API listener protocol: HTTP or HTTPS creates a GRPCRoute; TLS creates a TLSRoute with passthrough to the OpenShell gateway, preserving client certificates.
+      # HTTPS terminates TLS at the Gateway listener; pair it with
+      # server.disableTls=true so the proxy forwards plaintext to the gateway
+      # pod, and use OIDC for client identity (the gateway never sees the client
+      # certificate). TLS requires server.disableTls=false, explicit hostnames,
+      # and a server certificate covering those hostnames. BackendTLSPolicy and
+      # header-based replicaRouting cannot be combined with TLS passthrough.
       protocol: HTTP
       # -- "Same" restricts attached routes to the release namespace; "All" allows any namespace.
       allowedRoutes: Same
@@ -637,6 +1004,14 @@ grpcRoute:
         # or the existing openshell-server-tls Secret (its SANs must include the
         # external hostname).
         certificateRefs: []
+  replicaRouting:
+    # -- Route requests carrying an `x-openshell-replica` header straight to
+    # that gateway replica. The CLI sets the header on long-lived sandbox
+    # connections (SSH, port forwards, exec) using the owner the gateway
+    # reports, so they skip the relay through a peer replica. Renders one
+    # Service per replica. Requires workload.kind=statefulset,
+    # workload.allowMultiReplicaStatefulSet=true, and at most 15 replicas.
+    enabled: false
   # BackendTLSPolicy for end-to-end TLS between the Gateway proxy and the
   # OpenShell gateway pod. When enabled, the Gateway proxy terminates
   # client-facing TLS at the listener and re-encrypts when connecting to the
@@ -679,3 +1054,118 @@ openshiftRoute:
   host: ""
   # -- Extra annotations on the Route (e.g. haproxy.router.openshift.io/*).
   annotations: {}
+# Opt-in discovery-driven application data plane. Application TLS terminates
+# on supervisors, independently of the OpenShell gateway API.
+proxy:
+  # -- Deploy the Envoy discovery proxy with dedicated or shared supervisors. Requires an enabled application listener with HTTPS base_url and TLS Secret.
+  enabled: false
+  # -- Proxy replicas when autoscaling is disabled.
+  replicas: 2
+  image:
+    # -- Image registry override; defaults to global.image.registry.
+    registry: ""
+    # -- Release-matched multi-architecture Envoy/module image.
+    repository: ai-openshell/service-router-envoy
+    # -- Image tag override; defaults to global.image.tag or Chart.appVersion.
+    tag: ""
+    # -- Immutable image digest override.
+    digest: ""
+    # -- Image pull policy override.
+    pullPolicy: ""
+  # -- Unprivileged application TLS listen port.
+  listenPort: 18443
+  # -- Private discovery-readiness HTTP port.
+  readinessPort: 19091
+  # -- Envoy worker threads; size alongside the CPU limit.
+  concurrency: 2
+  # -- Global concurrent downstream connection limit per proxy replica.
+  maxConnections: 16384
+  service:
+    # -- ClusterIP Service port forwarding to the proxy TLS listener.
+    port: 443
+  discovery:
+    # -- Existing TLS Secret (tls.crt/tls.key) containing a trusted OU=discovery client certificate. Required when the proxy is enabled; issuance/renewal follows the operator certificate pattern.
+    clientTlsSecretName: ""
+    # -- Selected workspaces. Set [] when allWorkspaces is true.
+    workspaces: [default]
+    # -- Watch all current and future workspaces; requires workspaces=[].
+    allWorkspaces: false
+    # -- Gateway HTTPS endpoint override; defaults to the in-cluster gateway Service.
+    gatewayEndpoint: ""
+    # -- Public gateway trust Secret override; defaults to server.tls.certSecretName. Only the selected public CA key is mounted.
+    gatewayCaSecretName: ""
+    # -- Public gateway CA bundle key in that Secret.
+    gatewayCaSecretKey: ca.crt
+  routing:
+    # -- Retain accepted routes during transient discovery outages. Explicit withdrawals and authorization failures still revoke routes.
+    retainStaleRoutes: true
+    # -- Maximum combined discovered routes per replica.
+    maxRoutes: 4096
+    # -- Maximum concurrent application connections per hostname.
+    maxConnectionsPerHost: 64
+    # -- Local upper bound for fresh discovery expiry hints, in seconds.
+    maxLeaseSecs: 15
+  # -- Existing bootstrap ConfigMap with envoy.yaml, using the chart's ports and mounted credential paths. Empty generates the bootstrap.
+  bootstrapConfigMapName: ""
+  # -- Proxy container resources, unset by default. Size for application traffic, connections, and route count.
+  # An initial deployment can start with these requests, then tune from measurements:
+  # requests:
+  #   cpu: 500m
+  #   memory: 256Mi
+  # Set limits to suit the deployment. CPU autoscaling requires requests.cpu.
+  resources: {}
+  autoscaling:
+    # -- Enable CPU-based proxy HPA (requires metrics-server).
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
+  # -- Proxy pod annotations.
+  podAnnotations: {}
+  # -- Additional proxy pod labels; selectors remain chart-owned.
+  podLabels: {}
+  # -- Proxy pod security context. The image defaults to a non-root UID and also permits OpenShift-assigned UIDs.
+  podSecurityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  # -- Proxy container security context.
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: [ALL]
+  # -- Proxy node placement.
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  topologySpreadConstraints: []
+  # -- Additional proxy environment variables for a custom Envoy bootstrap.
+  extraEnv: []
+  networkPolicy:
+    # -- Create proxy policies when networkPolicy.enabled is also true.
+    enabled: true
+    # -- Application ingress peers. Default accepts traffic from cluster namespaces; restrict to the Gateway implementation's data-plane pods as needed. An empty list grants no ingress through this policy.
+    ingressFrom:
+      - namespaceSelector: {}
+    # -- Additional egress rules, for example a collector used by a custom bootstrap.
+    extraEgress: []
+  gateway:
+    # -- Create a wildcard TLSRoute to an existing or chart-created application Gateway. Requires Gateway API TLSRoute support.
+    enabled: false
+    # -- Create a separate application Gateway with a TLS passthrough listener.
+    create: false
+    # -- Parent Gateway name; required when create=false, otherwise defaults to `<fullname>-apps`.
+    name: ""
+    # -- Existing Gateway namespace; defaults to the release namespace.
+    namespace: ""
+    # -- TLS passthrough listener section name.
+    sectionName: apps
+    # -- GatewayClass for a chart-created Gateway.
+    className: envoy
+    # -- Standard Gateway infrastructure settings, such as parametersRef to platform-managed provider configuration. Used only when creating the Gateway; the chart does not create the referenced resource.
+    infrastructure: {}
+    # -- Application Gateway TLS listener port; null derives it from app_listener.base_url (443 for HTTPS without a port). Override for external port mapping.
+    port: null
+    # -- Annotations on a chart-created Gateway.
+    annotations: {}

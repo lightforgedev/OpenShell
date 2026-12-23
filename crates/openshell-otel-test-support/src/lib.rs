@@ -3,26 +3,328 @@
 
 //! Shared OTLP collector fixture for `OpenShell` tracing tests.
 
+mod blocking;
+mod http;
+mod tls;
+
+pub use blocking::{
+    BlockingSpanCapture, ScopedSubscriber, assert_has_parent, assert_is_root,
+    blocking_tracing_test_lock,
+};
+pub use http::{HttpExport, OtlpHttpTestServer};
+pub use tls::{AlpnRecorder, PemIdentity, ServerTls, SilentTlsListener, TestPki};
+
+/// The running collector for a test that exercises both OTLP protocols.
+pub enum OtlpTestCollector {
+    Grpc(OtlpTestServer),
+    Http(OtlpHttpTestServer),
+}
+
+impl OtlpTestCollector {
+    /// Start a TLS collector for OTLP/HTTP when `http_protobuf` is set, gRPC otherwise.
+    pub async fn start_with_tls(tls: &ServerTls, http_protobuf: bool) -> Self {
+        if http_protobuf {
+            Self::Http(OtlpHttpTestServer::start_with_tls(tls).await)
+        } else {
+            Self::Grpc(OtlpTestServer::start_with_tls(tls).await)
+        }
+    }
+
+    #[must_use]
+    pub fn endpoint(&self) -> &str {
+        match self {
+            Self::Grpc(collector) => collector.endpoint(),
+            Self::Http(collector) => collector.endpoint(),
+        }
+    }
+}
+
+/// End one span and flush the provider on a blocking thread, leaving the
+/// async runtime free to drive the collector.
+pub fn spawn_trace_export(
+    provider: openshell_otel::SdkTracerProvider,
+    span_name: &'static str,
+) -> tokio::task::JoinHandle<opentelemetry_sdk::error::OTelSdkResult> {
+    use opentelemetry::trace::{Tracer as _, TracerProvider as _};
+
+    provider.tracer("test").in_span(span_name, |_| {});
+    tokio::task::spawn_blocking(move || provider.force_flush())
+}
+
+/// Helpers for tests that exercise the supervisor's agent trace relay from
+/// the agent side: the attribution keys the relay sets and a builder for the
+/// protobuf export request an SDK would send.
+pub mod relay {
+    use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+    use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
+    use opentelemetry_proto::tonic::resource::v1::Resource;
+    use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span};
+    use prost::Message;
+
+    /// Resource attribute the relay sets to the sandbox id.
+    pub const SANDBOX_ID_KEY: &str = "openshell.sandbox.id";
+    /// Resource attribute the relay sets to mark agent-originated traces.
+    pub const SOURCE_KEY: &str = "openshell.telemetry.source";
+    /// Value of [`SOURCE_KEY`] on relayed traces.
+    pub const SOURCE_VALUE: &str = "agent";
+
+    /// A string resource or span attribute.
+    #[must_use]
+    pub fn string_attribute(key: &str, value: &str) -> KeyValue {
+        KeyValue {
+            key: key.to_string(),
+            value: Some(AnyValue {
+                value: Some(any_value::Value::StringValue(value.to_string())),
+            }),
+            key_strindex: 0,
+        }
+    }
+
+    /// Protobuf-encoded `ExportTraceServiceRequest` with one span named
+    /// `span_name` and the given string resource attributes.
+    #[must_use]
+    pub fn encoded_trace_request(span_name: &str, attributes: &[(&str, &str)]) -> Vec<u8> {
+        ExportTraceServiceRequest {
+            resource_spans: vec![ResourceSpans {
+                resource: Some(Resource {
+                    attributes: attributes
+                        .iter()
+                        .map(|(key, value)| string_attribute(key, value))
+                        .collect(),
+                    ..Default::default()
+                }),
+                scope_spans: vec![ScopeSpans {
+                    spans: vec![Span {
+                        name: span_name.to_string(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        }
+        .encode_to_vec()
+    }
+}
+
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use opentelemetry_proto::tonic::collector::logs::v1::{
+    ExportLogsServiceRequest, ExportLogsServiceResponse,
+    logs_service_server::{LogsService, LogsServiceServer},
+};
+use opentelemetry_proto::tonic::collector::metrics::v1::{
+    ExportMetricsServiceRequest, ExportMetricsServiceResponse,
+    metrics_service_server::{MetricsService, MetricsServiceServer},
+};
 use opentelemetry_proto::tonic::collector::trace::v1::{
     ExportTraceServiceRequest, ExportTraceServiceResponse,
     trace_service_server::{TraceService, TraceServiceServer},
 };
+use opentelemetry_proto::tonic::common::v1::any_value::Value;
+use opentelemetry_proto::tonic::resource::v1::Resource;
 use opentelemetry_proto::tonic::trace::v1::Span;
+
+const LOOPBACK_EPHEMERAL: SocketAddr =
+    SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0);
 
 /// Serialize tracing tests and keep their callsites enabled process-wide.
 pub async fn tracing_test_lock() -> tokio::sync::MutexGuard<'static, ()> {
     static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    let guard = LOCK.lock().await;
+    install_global_registry();
+    guard
+}
+
+/// `tracing` caches callsite interest process-wide. A global registry keeps
+/// callsites enabled without exporting spans from unrelated tests.
+fn install_global_registry() {
     static INITIALIZED: std::sync::LazyLock<()> = std::sync::LazyLock::new(|| {
         tracing::subscriber::set_global_default(tracing_subscriber::registry())
             .expect("test tracing subscriber installs once");
     });
-
-    let guard = LOCK.lock().await;
     std::sync::LazyLock::force(&INITIALIZED);
-    guard
+}
+
+/// An in-memory exporter and its provider. The caller supplies the tracing
+/// subscriber and controls where it is installed.
+pub struct InMemorySpans {
+    exporter: opentelemetry_sdk::trace::InMemorySpanExporter,
+    provider: opentelemetry_sdk::trace::SdkTracerProvider,
+}
+
+impl Default for InMemorySpans {
+    fn default() -> Self {
+        Self::build(opentelemetry_sdk::trace::SdkTracerProvider::builder())
+    }
+}
+
+impl InMemorySpans {
+    /// A provider that samples spans with `sampler`.
+    #[must_use]
+    pub fn with_sampler(sampler: opentelemetry_sdk::trace::Sampler) -> Self {
+        Self::build(opentelemetry_sdk::trace::SdkTracerProvider::builder().with_sampler(sampler))
+    }
+
+    fn build(builder: opentelemetry_sdk::trace::TracerProviderBuilder) -> Self {
+        let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+        let provider = builder.with_simple_exporter(exporter.clone()).build();
+        Self { exporter, provider }
+    }
+
+    #[must_use]
+    pub fn provider(&self) -> &opentelemetry_sdk::trace::SdkTracerProvider {
+        &self.provider
+    }
+
+    /// Finished spans, after flushing the provider.
+    #[must_use]
+    pub fn finished(&self) -> Vec<opentelemetry_sdk::trace::SpanData> {
+        self.provider.force_flush().expect("flush spans");
+        self.exporter.get_finished_spans().expect("finished spans")
+    }
+
+    /// The single finished span. Panics if the test exported any other count.
+    #[must_use]
+    pub fn only_finished(&self) -> opentelemetry_sdk::trace::SpanData {
+        let [span] = self.finished().try_into().expect("one finished span");
+        span
+    }
+}
+
+#[derive(Clone, Default)]
+struct CreatedSpans(Arc<Mutex<Vec<&'static str>>>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CreatedSpans {
+    fn on_new_span(
+        &self,
+        attributes: &tracing::span::Attributes<'_>,
+        _id: &tracing::Id,
+        _context: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        self.0
+            .lock()
+            .expect("created spans lock")
+            .push(attributes.metadata().name());
+    }
+}
+
+/// Records exported spans, OCSF events, and the names of created spans from
+/// a subscriber the test installs.
+///
+/// Without a sampler the subscriber has no OpenTelemetry layer and exports no
+/// spans.
+pub struct TracingCapture {
+    pub events: openshell_ocsf::test_support::OcsfCapture,
+    spans: Option<InMemorySpans>,
+    created: CreatedSpans,
+}
+
+impl Default for TracingCapture {
+    /// Samples like the SDK's default provider.
+    fn default() -> Self {
+        Self::new(Some(opentelemetry_sdk::trace::Sampler::ParentBased(
+            Box::new(opentelemetry_sdk::trace::Sampler::AlwaysOn),
+        )))
+    }
+}
+
+impl TracingCapture {
+    #[must_use]
+    pub fn new(sampler: Option<opentelemetry_sdk::trace::Sampler>) -> Self {
+        Self {
+            events: openshell_ocsf::test_support::OcsfCapture::default(),
+            spans: sampler.map(InMemorySpans::with_sampler),
+            created: CreatedSpans::default(),
+        }
+    }
+
+    /// A subscriber that records into this capture.
+    pub fn subscriber(
+        &self,
+    ) -> impl tracing::Subscriber
+    + for<'span> tracing_subscriber::registry::LookupSpan<'span>
+    + Send
+    + Sync
+    + 'static {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let layer = self
+            .spans
+            .as_ref()
+            .map(|spans| openshell_otel::layer(spans.provider(), "span-capture"));
+        tracing_subscriber::registry()
+            .with(self.events.clone())
+            .with(self.created.clone())
+            .with(layer)
+    }
+
+    /// Finished spans, after flushing the provider.
+    #[must_use]
+    pub fn spans(&self) -> Vec<opentelemetry_sdk::trace::SpanData> {
+        self.spans
+            .as_ref()
+            .map(InMemorySpans::finished)
+            .unwrap_or_default()
+    }
+
+    /// Names of every span created, whether or not it was exported.
+    #[must_use]
+    pub fn created_span_names(&self) -> Vec<&'static str> {
+        self.created.0.lock().expect("created spans lock").clone()
+    }
+
+    pub fn shutdown(&self) {
+        if let Some(spans) = &self.spans {
+            spans.provider().shutdown().expect("shut down provider");
+        }
+    }
+}
+
+/// Captures finished spans in memory for the lifetime of the value.
+///
+/// Holds [`tracing_test_lock`] and installs a thread-local subscriber, so
+/// spans created on the test's task are exported to the in-memory exporter.
+pub struct SpanCapture {
+    capture: TracingCapture,
+    _subscriber: tracing::subscriber::DefaultGuard,
+    _lock: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl SpanCapture {
+    pub async fn start() -> Self {
+        let lock = tracing_test_lock().await;
+        let capture = TracingCapture::default();
+        Self {
+            _subscriber: tracing::subscriber::set_default(capture.subscriber()),
+            capture,
+            _lock: lock,
+        }
+    }
+
+    /// Finished spans named `name`, after flushing the provider.
+    #[must_use]
+    pub fn finished(&self, name: &str) -> Vec<opentelemetry_sdk::trace::SpanData> {
+        self.capture
+            .spans()
+            .into_iter()
+            .filter(|span| span.name == name)
+            .collect()
+    }
+}
+
+/// The string form of the last value recorded for attribute `key` on `span`.
+#[must_use]
+pub fn span_attribute(span: &opentelemetry_sdk::trace::SpanData, key: &str) -> Option<String> {
+    span.attributes
+        .iter()
+        .rev()
+        .find(|attribute| attribute.key.as_str() == key)
+        .map(|attribute| attribute.value.to_string())
 }
 
 /// Verify one compute-driver descriptor exports spans and shared resources.
@@ -35,11 +337,14 @@ pub async fn assert_compute_driver_tracing(
 
     let _tracing_lock = tracing_test_lock().await;
     let collector = OtlpTestServer::start().await;
-    let (provider, error) = descriptor.provider_for(
+    let (provider, error) = descriptor.provider_for_config(
         Some(collector.endpoint()),
-        service_version,
-        Some("test-gateway"),
-        Some(descriptor.compute_driver()),
+        openshell_otel::DriverProviderConfig {
+            transport: &openshell_otel::CollectorTransport::default(),
+            service_version,
+            gateway_name: Some("test-gateway"),
+            compute_driver: Some(descriptor.compute_driver()),
+        },
     );
     assert!(error.is_none(), "valid OTLP endpoint should configure");
     let provider = provider.expect("provider");
@@ -67,10 +372,63 @@ pub async fn assert_compute_driver_tracing(
 
 #[derive(Clone, Debug, Default)]
 pub struct ReceivedTraces {
+    /// Raw metric export requests, including resources and aggregation data.
+    pub metric_exports: Vec<ExportMetricsServiceRequest>,
+    /// `authorization` metadata of each metric export request.
+    pub metric_authorizations: Vec<String>,
     pub spans: Vec<Span>,
+    /// String bodies of exported log records.
+    pub log_bodies: Vec<String>,
+    /// `authorization` metadata of each trace export request.
+    pub trace_authorizations: Vec<String>,
+    /// `authorization` metadata of each log export request.
+    pub log_authorizations: Vec<String>,
     pub service_names: Vec<String>,
     pub gateway_names: Vec<String>,
     pub compute_drivers: Vec<String>,
+    pub encodings: Vec<String>,
+    /// One map per received `ResourceSpans`, holding its string-valued
+    /// resource attributes.
+    pub resource_attributes: Vec<HashMap<String, String>>,
+    /// The resource attributes of the batch each entry of `spans` arrived
+    /// in, aligned index by index with `spans`.
+    pub span_resources: Vec<HashMap<String, String>>,
+    /// Resource attribute keys that appeared more than once within a single
+    /// resource. The maps above keep only the last value for such a key, so
+    /// tests that assert a value was replaced rather than appended must also
+    /// assert this list is empty.
+    pub duplicate_resource_keys: Vec<String>,
+}
+
+impl ReceivedTraces {
+    /// Records the well-known resource attributes and returns all
+    /// string-valued ones, keeping the last value of a duplicated key.
+    fn record_resource(&mut self, resource: Option<Resource>) -> HashMap<String, String> {
+        let mut attributes = HashMap::new();
+        let mut seen_keys = HashSet::new();
+        for attribute in resource
+            .into_iter()
+            .flat_map(|resource| resource.attributes)
+        {
+            // Track duplicates for every value type; the string map keeps
+            // only the last value per key.
+            if !seen_keys.insert(attribute.key.clone()) {
+                self.duplicate_resource_keys.push(attribute.key.clone());
+            }
+            let Some(Value::StringValue(value)) = attribute.value.and_then(|value| value.value)
+            else {
+                continue;
+            };
+            match attribute.key.as_str() {
+                "service.name" => self.service_names.push(value.clone()),
+                "openshell.gateway.name" => self.gateway_names.push(value.clone()),
+                "openshell.gateway.compute_driver" => self.compute_drivers.push(value.clone()),
+                _ => {}
+            }
+            attributes.insert(attribute.key, value);
+        }
+        attributes
+    }
 }
 
 #[derive(Clone)]
@@ -90,31 +448,31 @@ impl TraceService for Collector {
                 .received
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(encoding) = request
+                .metadata()
+                .get("grpc-encoding")
+                .and_then(|value| value.to_str().ok())
+            {
+                received.encodings.push(encoding.to_string());
+            }
+            if let Some(authorization) = request
+                .metadata()
+                .get("authorization")
+                .and_then(|value| value.to_str().ok())
+            {
+                received
+                    .trace_authorizations
+                    .push(authorization.to_string());
+            }
             for resource_span in request.into_inner().resource_spans {
-                if let Some(resource) = resource_span.resource {
-                    for attribute in resource.attributes {
-                        let Some(value) = attribute.value.and_then(|value| value.value) else {
-                            continue;
-                        };
-                        let opentelemetry_proto::tonic::common::v1::any_value::Value::StringValue(
-                            value,
-                        ) = value
-                        else {
-                            continue;
-                        };
-                        match attribute.key.as_str() {
-                            "service.name" => received.service_names.push(value),
-                            "openshell.gateway.name" => received.gateway_names.push(value),
-                            "openshell.gateway.compute_driver" => {
-                                received.compute_drivers.push(value);
-                            }
-                            _ => {}
-                        }
+                let attributes = received.record_resource(resource_span.resource);
+                for scope_span in resource_span.scope_spans {
+                    for span in scope_span.spans {
+                        received.spans.push(span);
+                        received.span_resources.push(attributes.clone());
                     }
                 }
-                for scope_span in resource_span.scope_spans {
-                    received.spans.extend(scope_span.spans);
-                }
+                received.resource_attributes.push(attributes);
             }
         }
         self.exported.notify_one();
@@ -122,7 +480,75 @@ impl TraceService for Collector {
     }
 }
 
-/// Loopback OTLP/gRPC server that captures exported spans and resources.
+#[tonic::async_trait]
+impl LogsService for Collector {
+    async fn export(
+        &self,
+        request: tonic::Request<ExportLogsServiceRequest>,
+    ) -> Result<tonic::Response<ExportLogsServiceResponse>, tonic::Status> {
+        {
+            let mut received = self
+                .received
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(authorization) = request
+                .metadata()
+                .get("authorization")
+                .and_then(|value| value.to_str().ok())
+            {
+                received.log_authorizations.push(authorization.to_string());
+            }
+            for resource_logs in request.into_inner().resource_logs {
+                received.record_resource(resource_logs.resource);
+                for scope_logs in resource_logs.scope_logs {
+                    for record in scope_logs.log_records {
+                        if let Some(Value::StringValue(body)) =
+                            record.body.and_then(|body| body.value)
+                        {
+                            received.log_bodies.push(body);
+                        }
+                    }
+                }
+            }
+        }
+        self.exported.notify_one();
+        Ok(tonic::Response::new(ExportLogsServiceResponse::default()))
+    }
+}
+
+#[tonic::async_trait]
+impl MetricsService for Collector {
+    async fn export(
+        &self,
+        request: tonic::Request<ExportMetricsServiceRequest>,
+    ) -> Result<tonic::Response<ExportMetricsServiceResponse>, tonic::Status> {
+        {
+            let mut received = self
+                .received
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(authorization) = request
+                .metadata()
+                .get("authorization")
+                .and_then(|value| value.to_str().ok())
+            {
+                received
+                    .metric_authorizations
+                    .push(authorization.to_string());
+            }
+            let request = request.into_inner();
+            for metrics in &request.resource_metrics {
+                let attributes = received.record_resource(metrics.resource.clone());
+                received.resource_attributes.push(attributes);
+            }
+            received.metric_exports.push(request);
+        }
+        self.exported.notify_one();
+        Ok(tonic::Response::new(ExportMetricsServiceResponse::default()))
+    }
+}
+
+/// Loopback OTLP/gRPC server that captures exported spans, logs, and resources.
 pub struct OtlpTestServer {
     endpoint: String,
     received: Arc<Mutex<ReceivedTraces>>,
@@ -132,21 +558,78 @@ pub struct OtlpTestServer {
 }
 
 impl OtlpTestServer {
+    /// Starts the collector on an ephemeral loopback port.
     pub async fn start() -> Self {
+        Self::start_on(LOOPBACK_EPHEMERAL).await
+    }
+
+    /// Serve over TLS at `https://localhost:<port>` using `identity`.
+    pub async fn start_tls(identity: tonic::transport::Identity) -> Self {
+        Self::try_start_with(
+            LOOPBACK_EPHEMERAL,
+            Some(tonic::transport::ServerTlsConfig::new().identity(identity)),
+        )
+        .await
+        .expect("OTLP test collector should bind a loopback listener")
+    }
+
+    /// Serve over TLS at `https://localhost:<port>` with `tls`, which can
+    /// require client certificates.
+    pub async fn start_with_tls(tls: &ServerTls) -> Self {
+        Self::try_start_with(LOOPBACK_EPHEMERAL, Some(tls.tonic_config()))
+            .await
+            .expect("OTLP test collector should bind a loopback listener")
+    }
+
+    /// Starts the collector on a fixed address, for tests whose peer learned
+    /// the collector endpoint before the collector existed.
+    pub async fn start_on(addr: SocketAddr) -> Self {
+        Self::try_start_on(addr)
+            .await
+            .expect("OTLP test collector should bind its listener")
+    }
+
+    /// [`Self::start_on`] that reports a bind failure instead of panicking,
+    /// so a test can retry with another port when a parallel test took it.
+    pub async fn try_start_on(addr: SocketAddr) -> std::io::Result<Self> {
+        Self::try_start_with(addr, None).await
+    }
+
+    async fn try_start_with(
+        addr: SocketAddr,
+        tls: Option<tonic::transport::ServerTlsConfig>,
+    ) -> std::io::Result<Self> {
         let received = Arc::new(Mutex::new(ReceivedTraces::default()));
         let exported = Arc::new(tokio::sync::Notify::new());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("OTLP test collector should bind a loopback listener");
-        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        let local_addr = listener.local_addr()?;
+        let endpoint = if tls.is_some() {
+            format!("https://localhost:{}", local_addr.port())
+        } else {
+            format!("http://{local_addr}")
+        };
         let collector = Collector {
             received: Arc::clone(&received),
             exported: Arc::clone(&exported),
         };
+        let mut server = tonic::transport::Server::builder();
+        if let Some(tls) = tls {
+            server = server
+                .tls_config(tls)
+                .expect("OTLP test collector should accept its TLS identity");
+        }
+        let trace_service = TraceServiceServer::new(collector.clone())
+            .accept_compressed(tonic::codec::CompressionEncoding::Gzip);
+        let logs_service = LogsServiceServer::new(collector.clone())
+            .accept_compressed(tonic::codec::CompressionEncoding::Gzip);
+        let metrics_service = MetricsServiceServer::new(collector)
+            .accept_compressed(tonic::codec::CompressionEncoding::Gzip);
         let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
-            tonic::transport::Server::builder()
-                .add_service(TraceServiceServer::new(collector))
+            server
+                .add_service(trace_service)
+                .add_service(logs_service)
+                .add_service(metrics_service)
                 .serve_with_incoming_shutdown(
                     tokio_stream::wrappers::TcpListenerStream::new(listener),
                     async {
@@ -155,13 +638,13 @@ impl OtlpTestServer {
                 )
                 .await
         });
-        Self {
+        Ok(Self {
             endpoint,
             received,
             exported,
             shutdown,
             task,
-        }
+        })
     }
 
     #[must_use]
@@ -173,6 +656,15 @@ impl OtlpTestServer {
         tokio::time::timeout(Duration::from_secs(5), self.exported.notified())
             .await
             .expect("OTLP export should complete");
+    }
+
+    /// Snapshot of everything received so far, without stopping the server.
+    #[must_use]
+    pub fn received(&self) -> ReceivedTraces {
+        self.received
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     pub async fn shutdown(self) -> ReceivedTraces {
@@ -188,5 +680,52 @@ impl OtlpTestServer {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+}
+
+/// Loopback OTLP/gRPC trace collector that accepts each export and never
+/// answers it.
+pub struct UnansweringCollector {
+    endpoint: String,
+    task: tokio::task::JoinHandle<()>,
+}
+
+#[derive(Clone)]
+struct Unanswering;
+
+#[tonic::async_trait]
+impl TraceService for Unanswering {
+    async fn export(
+        &self,
+        _request: tonic::Request<ExportTraceServiceRequest>,
+    ) -> Result<tonic::Response<ExportTraceServiceResponse>, tonic::Status> {
+        std::future::pending().await
+    }
+}
+
+impl UnansweringCollector {
+    pub async fn start() -> Self {
+        let listener = tokio::net::TcpListener::bind(LOOPBACK_EPHEMERAL)
+            .await
+            .expect("OTLP test collector should bind a loopback listener");
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(TraceServiceServer::new(Unanswering))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await;
+        });
+        Self { endpoint, task }
+    }
+
+    #[must_use]
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+}
+
+impl Drop for UnansweringCollector {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }

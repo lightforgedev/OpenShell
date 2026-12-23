@@ -3,33 +3,45 @@
 
 //! SSH connection and proxy utilities.
 
+mod upload;
+
 use crate::color::Colorize;
-use crate::tls::{TlsOptions, grpc_client};
+use crate::tls::{
+    GrpcClient, TlsOptions, grpc_client, owner_replica, retry_unrouted, routed_to, with_owner_hint,
+};
 use miette::{IntoDiagnostic, Report, Result, WrapErr};
 #[cfg(unix)]
-use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
-use openshell_core::driver_mounts;
+use nix::sys::signal::Signal;
 use openshell_core::forward::{
-    ForwardSpec, build_proxy_command, format_gateway_url, resolve_ssh_gateway, shell_escape,
-    validate_ssh_session_response, write_forward_pid,
+    ForwardSpec, SandboxProxyCommand, format_gateway_url, resolve_ssh_gateway, sandbox_ssh_args,
+    shell_escape, supports_direct_ssh, validate_ssh_session_response, write_forward_pid,
 };
 use openshell_core::proto::{
-    CreateSshSessionRequest, GetSandboxRequest, SandboxPhase, SshRelayTarget, TcpForwardFrame,
-    TcpForwardInit, tcp_forward_init,
+    CreateSshSessionRequest, CreateSshSessionResponse, GetSandboxRequest, SandboxPhase,
+    SshRelayTarget, TcpForwardFrame, TcpForwardInit, tcp_forward_init,
 };
+use openshell_core::ssh_handoff::{
+    PreparedProxy, RelayAuthorization, SshAdmissionError, SshCleanup, SshTarget,
+};
+use openshell_core::ssh_host_key::{
+    HostKeyCheck, HostKeyExpectation, HostKeyGate, KnownHostsPin, SandboxSshTarget,
+    host_key_alias as host_alias, permit_unverified,
+};
+use openshell_core::upload::{
+    DestinationKind as UploadDestinationKind, ExpectedDestination, UploadPlan,
+};
+use openshell_core::{ObjectId, driver_mounts};
 use std::fs;
 use std::future::Future;
 use std::io::{IsTerminal, Write};
-#[cfg(unix)]
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, Command as TokioCommand};
 use tokio_stream::wrappers::ReceiverStream;
-use tonic::Code;
+use tonic::metadata::AsciiMetadataValue;
 
 /// Time budget for the local listener to become reachable after `ssh` starts.
 /// This is a user-visible readiness deadline for both foreground and background
@@ -43,7 +55,6 @@ const FORWARD_LISTENER_CONNECT_TIMEOUT: Duration = Duration::from_millis(200);
 /// Time budget for the supervisor relay to register after a fast canonical
 /// command has already reported its terminal result.
 const TERMINAL_RELAY_REGISTRATION_TIMEOUT: Duration = Duration::from_secs(5);
-const TERMINAL_RELAY_REGISTRATION_INTERVAL: Duration = Duration::from_millis(50);
 /// An SSH client that remained alive for this long was attached successfully,
 /// rather than failing during initial authentication or setup.
 const CONNECT_ESTABLISHED_DURATION: Duration = Duration::from_secs(2);
@@ -60,6 +71,14 @@ const CONNECT_CHILD_TERMINATION_TIMEOUT: Duration = Duration::from_secs(5);
 const SSH_TRANSPORT_FAILURE_EXIT_CODE: i32 = 255;
 const SYNC_RETRY_ATTEMPTS: usize = 4;
 const SYNC_RETRY_DELAY: Duration = Duration::from_secs(2);
+static DEFAULT_SSH_LOG_LEVEL: OnceLock<&'static str> = OnceLock::new();
+
+/// Set the SSH log level derived from CLI verbosity before starting commands.
+pub fn set_default_ssh_log_level(level: &'static str) {
+    DEFAULT_SSH_LOG_LEVEL
+        .set(level)
+        .expect("SSH log level is configured only once");
+}
 
 #[derive(Clone, Copy, Debug)]
 pub enum Editor {
@@ -88,12 +107,29 @@ impl Editor {
 }
 
 struct SshSessionConfig {
-    proxy_command: String,
-    sandbox_id: String,
-    sandbox_name: String,
-    gateway_url: String,
-    token: String,
+    target: SshTarget,
+    client: GrpcClient,
     main_terminal: bool,
+}
+
+impl SshSessionConfig {
+    async fn prepare(&self) -> Result<PreparedProxy> {
+        self.prepare_within(None).await
+    }
+
+    async fn prepare_within(
+        &self,
+        registration_timeout: Option<Duration>,
+    ) -> Result<PreparedProxy> {
+        let proxy = self
+            .target
+            .prepare(self.client.clone(), registration_timeout)
+            .await?;
+        if let Some(warning) = proxy.command().unverified_warning() {
+            eprintln!("{warning}");
+        }
+        Ok(proxy)
+    }
 }
 
 async fn ssh_session_config(
@@ -101,112 +137,45 @@ async fn ssh_session_config(
     name: &str,
     tls: &TlsOptions,
     workspace: &str,
-    terminal_relay_registration_timeout: Option<Duration>,
 ) -> Result<SshSessionConfig> {
     let mut client = grpc_client(server, tls).await?;
 
-    // Resolve the sandbox and retain its ID for local lifecycle tracking.
-    let sandbox = client
-        .get_sandbox(GetSandboxRequest {
-            name: name.to_string(),
-            workspace_scope: Some(openshell_core::proto::workspace_selector(
-                (workspace).to_string(),
-            )),
-        })
-        .await
-        .into_diagnostic()?
-        .into_inner()
-        .sandbox
-        .ok_or_else(|| miette::miette!("sandbox not found"))?;
-
-    let relay_registration_deadline =
-        terminal_relay_registration_timeout.map(|timeout| tokio::time::Instant::now() + timeout);
-    let response = loop {
-        match client
-            .create_ssh_session(CreateSshSessionRequest {
-                sandbox: name.to_string(),
-                org_id: String::new(),
-                workspace_scope: Some(openshell_core::proto::workspace_selector(
-                    (workspace).to_string(),
-                )),
-            })
-            .await
-        {
-            Ok(response) => break response,
-            Err(status)
-                if status.code() == Code::FailedPrecondition
-                    && relay_registration_deadline
-                        .is_some_and(|deadline| tokio::time::Instant::now() < deadline) =>
-            {
-                tokio::time::sleep(TERMINAL_RELAY_REGISTRATION_INTERVAL).await;
-            }
-            Err(status) => return Err(status).into_diagnostic(),
-        }
-    };
-    let session = response.into_inner();
-    validate_ssh_session_response(&session)
-        .map_err(|err| miette::miette!("gateway returned invalid SSH session response: {err}"))?;
-
-    let exe = std::env::current_exe()
-        .into_diagnostic()
-        .wrap_err("failed to resolve OpenShell executable")?;
-    let exe_command = exe.to_string_lossy().into_owned();
-
-    // When using Cloudflare bearer auth, the SSH CONNECT must go through the
-    // external tunnel endpoint (the cluster URL), not the server's internal
-    // scheme/host/port which may be plaintext HTTP on 127.0.0.1.
-    let gateway_url = if tls.is_bearer_auth() {
-        server.trim_end_matches('/').to_string()
-    } else {
-        // If the server returned a loopback gateway address, override it with the
-        // cluster endpoint's host. This handles the case where the server defaults
-        // to 127.0.0.1 but the cluster is actually running on a remote host.
-        #[allow(clippy::cast_possible_truncation)]
-        let gateway_port_u16 = session.gateway_port as u16;
-        let (gateway_host, gateway_port) =
-            resolve_ssh_gateway(&session.gateway_host, gateway_port_u16, server);
-        format_gateway_url(&session.gateway_scheme, &gateway_host, gateway_port)
-    };
+    let (sandbox, replica, direct_ssh) = lookup_ssh_sandbox(&mut client, name, workspace).await?;
     let gateway_name = tls
         .gateway_name()
         .ok_or_else(|| miette::miette!("gateway name is required to build SSH proxy command"))?;
-    let proxy_command = build_proxy_command(
-        &exe_command,
-        &gateway_url,
-        name,
-        workspace,
-        &session.token,
-        gateway_name,
-    );
-
+    let mut target = SshTarget::new(server, gateway_name, name, workspace, sandbox.object_id());
+    target.direct_ssh = Some(direct_ssh);
+    target
+        .host_key_fingerprint
+        .clone_from(&sandbox.host_key_fingerprint);
+    target.gateway_insecure = tls.gateway_insecure;
+    target.replica = replica
+        .as_ref()
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
     Ok(SshSessionConfig {
-        proxy_command,
-        sandbox_id: session.sandbox_id.clone(),
-        sandbox_name: name.to_string(),
-        gateway_url,
-        token: session.token,
+        target,
+        client,
         main_terminal: sandbox.spec.as_ref().is_none_or(|spec| spec.tty),
     })
 }
 
-fn ssh_base_command(proxy_command: &str) -> Command {
-    // SSH log level follows the program's verbosity.  main() maps the `-v`
-    // count to OPENSHELL_SSH_LOG_LEVEL; an explicit env-var override wins.
-    let ssh_log_level =
-        std::env::var("OPENSHELL_SSH_LOG_LEVEL").unwrap_or_else(|_| "ERROR".to_string());
+fn ssh_base_command(proxy_command: &SandboxProxyCommand) -> Command {
+    // An explicit environment override wins over the CLI verbosity default.
+    let ssh_log_level = std::env::var("OPENSHELL_SSH_LOG_LEVEL").unwrap_or_else(|_| {
+        DEFAULT_SSH_LOG_LEVEL
+            .get()
+            .copied()
+            .unwrap_or("ERROR")
+            .to_string()
+    });
 
     let mut command = Command::new("ssh");
+    // Nested ProxyCommand processes inherit the effective verbosity too.
+    command.env("OPENSHELL_SSH_LOG_LEVEL", &ssh_log_level);
     command
-        .arg("-o")
-        .arg(format!("ProxyCommand={proxy_command}"))
-        .arg("-o")
-        .arg("StrictHostKeyChecking=no")
-        .arg("-o")
-        .arg("UserKnownHostsFile=/dev/null")
-        .arg("-o")
-        .arg("GlobalKnownHostsFile=/dev/null")
-        .arg("-o")
-        .arg(format!("LogLevel={ssh_log_level}"))
+        .args(sandbox_ssh_args(proxy_command, &ssh_log_level))
         // Detect a dead relay within ~45s. The relay rides on a TCP connection
         // that the client has no way to observe silently dropping (gateway
         // restart, supervisor restart, cluster failover), so fall back to
@@ -218,87 +187,35 @@ fn ssh_base_command(proxy_command: &str) -> Command {
     command
 }
 
-#[cfg(unix)]
-const TRANSIENT_TTY_SIGNALS: &[Signal] = &[Signal::SIGINT, Signal::SIGQUIT, Signal::SIGTERM];
-
-#[cfg(unix)]
-struct ParentSignalGuard {
-    previous: Vec<(Signal, SigAction)>,
-}
-
-#[cfg(unix)]
-impl ParentSignalGuard {
-    #[allow(unsafe_code)]
-    fn ignore_transient_tty_signals() -> Result<Self> {
-        let mut previous = Vec::with_capacity(TRANSIENT_TTY_SIGNALS.len());
-        for &signal in TRANSIENT_TTY_SIGNALS {
-            let action = SigAction::new(SigHandler::SigIgn, SaFlags::empty(), SigSet::empty());
-            // SAFETY: `sigaction` is the POSIX API for updating process signal
-            // dispositions. We install `SIG_IGN` for a small fixed set of
-            // terminal signals and store the previous handlers for restoration.
-            let old = unsafe { sigaction(signal, &action) }.into_diagnostic()?;
-            previous.push((signal, old));
-        }
-        Ok(Self { previous })
-    }
-}
-
-#[cfg(unix)]
-impl Drop for ParentSignalGuard {
-    #[allow(unsafe_code)]
-    fn drop(&mut self) {
-        for &(signal, previous) in self.previous.iter().rev() {
-            // SAFETY: these `SigAction` values were returned by `sigaction`
-            // above for this process, so restoring them here returns the parent
-            // signal handlers to their original state.
-            let _ = unsafe { sigaction(signal, &previous) };
-        }
-    }
-}
-
-#[cfg(unix)]
-#[allow(unsafe_code)]
-fn reset_transient_tty_signals(command: &mut Command) {
-    // SAFETY: `pre_exec` runs in the forked child immediately before `exec`.
-    // We only reset a small fixed set of signal handlers to `SIG_DFL`, which is
-    // required so SSH receives terminal signals normally even though the parent
-    // process temporarily ignores them to preserve cleanup.
-    unsafe {
-        command.pre_exec(|| {
-            for &signal in TRANSIENT_TTY_SIGNALS {
-                let action = SigAction::new(SigHandler::SigDfl, SaFlags::empty(), SigSet::empty());
-                sigaction(signal, &action).map_err(|err| std::io::Error::other(err.to_string()))?;
-            }
-            Ok(())
-        });
-    }
-}
-
-fn exec_or_wait(mut command: Command, replace_process: bool) -> Result<i32> {
-    if replace_process && std::io::stdin().is_terminal() {
-        #[cfg(unix)]
-        {
-            let err = command.exec();
-            return Err(miette::miette!("failed to exec ssh: {err}"));
-        }
-    }
-
+async fn wait_for_ssh(command: Command) -> Result<i32> {
+    // Catch terminal signals in the parent while SSH receives the same signals
+    // from the foreground process group. Unlike SIG_IGN, caught dispositions
+    // reset to their defaults when the child execs, so SSH stays interruptible.
     #[cfg(unix)]
-    let _signal_guard = if !replace_process && std::io::stdin().is_terminal() {
-        reset_transient_tty_signals(&mut command);
-        Some(ParentSignalGuard::ignore_transient_tty_signals()?)
+    let mut signals = if std::io::stdin().is_terminal() {
+        Some(TerminationSignals::new()?)
     } else {
         None
     };
-
-    let status = command.status().into_diagnostic()?;
-
-    Ok(status.code().unwrap_or(1))
+    let mut child = TokioCommand::from(command)
+        .kill_on_drop(true)
+        .spawn()
+        .into_diagnostic()?;
+    #[cfg(unix)]
+    if let Some(signals) = signals.as_mut() {
+        loop {
+            tokio::select! {
+                status = child.wait() => return Ok(process_exit_code(status.into_diagnostic()?)),
+                _ = signals.recv() => {}
+            }
+        }
+    }
+    Ok(process_exit_code(child.wait().await.into_diagnostic()?))
 }
 
-fn main_attach_command(session: &SshSessionConfig) -> Command {
-    let mut command = ssh_base_command(&session.proxy_command);
-    if session.main_terminal {
+fn main_attach_command(proxy: &PreparedProxy, main_terminal: bool) -> Command {
+    let mut command = ssh_base_command(proxy.command());
+    if main_terminal {
         command.arg("-tt").arg("-o").arg("RequestTTY=force");
     } else {
         command.arg("-T");
@@ -313,13 +230,6 @@ fn main_attach_command(session: &SshSessionConfig) -> Command {
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
     command
-}
-
-async fn run_main_attach(session: &SshSessionConfig, replace_process: bool) -> Result<i32> {
-    let command = main_attach_command(session);
-    tokio::task::spawn_blocking(move || exec_or_wait(command, replace_process))
-        .await
-        .into_diagnostic()?
 }
 
 fn process_exit_code(status: ExitStatus) -> i32 {
@@ -360,6 +270,8 @@ struct ConnectCancellation {
 }
 
 impl ConnectCancellation {
+    // Unix signal registration is fallible; retain the shared API on Windows.
+    #[cfg_attr(not(unix), allow(clippy::unnecessary_wraps))]
     fn new() -> Result<Self> {
         Ok(Self {
             #[cfg(unix)]
@@ -367,6 +279,8 @@ impl ConnectCancellation {
         })
     }
 
+    // Waiting consumes mutable signal state only on Unix.
+    #[cfg_attr(not(unix), allow(clippy::needless_pass_by_ref_mut))]
     async fn wait<F, T>(&mut self, future: F) -> std::result::Result<T, i32>
     where
         F: Future<Output = T>,
@@ -412,14 +326,16 @@ async fn terminate_and_reap_child(child: &mut Child, signal: Signal) -> Result<i
     Ok(128 + signal as i32)
 }
 
+// The shared cancellation state is mutated by the Unix signal receiver.
+#[cfg_attr(not(unix), allow(clippy::needless_pass_by_ref_mut))]
 async fn run_main_attach_supervised(
-    session: &SshSessionConfig,
+    command: Command,
     cancellation: &mut ConnectCancellation,
 ) -> Result<i32> {
     #[cfg(not(unix))]
     let _ = cancellation;
 
-    let mut command = TokioCommand::from(main_attach_command(session));
+    let mut command = TokioCommand::from(command);
     command.kill_on_drop(true);
 
     let mut child = command.spawn().into_diagnostic()?;
@@ -508,6 +424,8 @@ async fn canonical_main_has_terminal_result(
                         | SandboxPhase::Error
                         | SandboxPhase::Stopping
                         | SandboxPhase::Stopped
+                        | SandboxPhase::Suspending
+                        | SandboxPhase::Suspended
                         | SandboxPhase::Deleting
                 )
             {
@@ -531,6 +449,9 @@ fn next_connect_retry_delay(delay: Duration) -> Duration {
 }
 
 fn connect_error_is_retryable(error: &Report) -> bool {
+    if let Some(error) = error.downcast_ref::<SshAdmissionError>() {
+        return error.is_retryable();
+    }
     let message = format!("{error:?}").to_ascii_lowercase();
     [
         "broken pipe",
@@ -559,7 +480,10 @@ async fn sandbox_connect_supervised(
     name: &str,
     tls: &TlsOptions,
     workspace: &str,
+    cleanup: &SshCleanup,
 ) -> Result<i32> {
+    let mut selected_id = None;
+    let mut require_direct = false;
     let mut recovery_deadline = None;
     let mut retry_delay = CONNECT_RETRY_INITIAL_DELAY;
     let mut cancellation = ConnectCancellation::new()?;
@@ -572,14 +496,27 @@ async fn sandbox_connect_supervised(
 
         let session_attempt = match Box::pin(cancellation.wait(await_before_recovery_deadline(
             recovery_deadline,
-            ssh_session_config(server, name, tls, workspace, None),
+            async {
+                let mut session = ssh_session_config(server, name, tls, workspace).await?;
+                session.target.cleanup.clone_from(cleanup);
+                if selected_id.get_or_insert_with(|| session.target.id.clone())
+                    != &session.target.id
+                {
+                    return Err(miette::miette!("sandbox was replaced before reconnecting"));
+                }
+                if require_direct && session.target.direct_ssh != Some(true) {
+                    return Err(SshAdmissionError::CapabilityLost.into());
+                }
+                require_direct = session.target.direct_ssh == Some(true);
+                Ok((session.prepare().await?, session.main_terminal))
+            },
         )))
         .await
         {
             Ok(attempt) => attempt,
             Err(exit_code) => return Ok(exit_code),
         };
-        let session = match session_attempt {
+        let (proxy, main_terminal) = match session_attempt {
             Err(()) => {
                 print_connect_recovery_timeout();
                 return Ok(SSH_TRANSPORT_FAILURE_EXIT_CODE);
@@ -606,10 +543,20 @@ async fn sandbox_connect_supervised(
             Ok(Err(error)) => return Err(error),
         };
 
-        let attach_started = Instant::now();
-        let exit_code = run_main_attach_supervised(&session, &mut cancellation).await?;
-        let attached_for = attach_started.elapsed();
+        let command = main_attach_command(&proxy, main_terminal);
+        let ((exit_code, elapsed), revocation_wait) = proxy
+            .run_with_admission(async {
+                let started = Instant::now();
+                let code = run_main_attach_supervised(command, &mut cancellation).await?;
+                Ok((code, started.elapsed()))
+            })
+            .await?;
         let recovery_active = recovery_deadline.is_some();
+        if revocation_wait.is_none() && !recovery_active {
+            return Ok(exit_code);
+        }
+        let attached_for =
+            revocation_wait.map_or(Duration::ZERO, |wait| elapsed.saturating_sub(wait));
         let main_has_terminal_result = if exit_code == SSH_TRANSPORT_FAILURE_EXIT_CODE {
             match cancellation
                 .wait(canonical_main_has_terminal_result(
@@ -667,26 +614,6 @@ async fn sandbox_connect_supervised(
     }
 }
 
-async fn sandbox_connect_with_mode(
-    server: &str,
-    name: &str,
-    tls: &TlsOptions,
-    replace_process: bool,
-    workspace: &str,
-    terminal_relay_registration_timeout: Option<Duration>,
-) -> Result<i32> {
-    let session = ssh_session_config(
-        server,
-        name,
-        tls,
-        workspace,
-        terminal_relay_registration_timeout,
-    )
-    .await?;
-
-    run_main_attach(&session, replace_process).await
-}
-
 /// Connect to a sandbox via SSH.
 pub async fn sandbox_connect(
     server: &str,
@@ -694,7 +621,10 @@ pub async fn sandbox_connect(
     tls: &TlsOptions,
     workspace: &str,
 ) -> Result<i32> {
-    sandbox_connect_supervised(server, name, tls, workspace).await
+    let cleanup = SshCleanup::default();
+    let result = sandbox_connect_supervised(server, name, tls, workspace, &cleanup).await;
+    cleanup.drain().await;
+    result
 }
 
 pub(crate) async fn sandbox_connect_without_exec(
@@ -703,7 +633,10 @@ pub(crate) async fn sandbox_connect_without_exec(
     tls: &TlsOptions,
     workspace: &str,
 ) -> Result<i32> {
-    sandbox_connect_with_mode(server, name, tls, false, workspace, None).await
+    let session = ssh_session_config(server, name, tls, workspace).await?;
+    let proxy = session.prepare().await?;
+    let command = main_attach_command(&proxy, session.main_terminal);
+    proxy.run(wait_for_ssh(command)).await
 }
 
 pub(crate) async fn sandbox_connect_terminal_main(
@@ -712,15 +645,12 @@ pub(crate) async fn sandbox_connect_terminal_main(
     tls: &TlsOptions,
     workspace: &str,
 ) -> Result<i32> {
-    sandbox_connect_with_mode(
-        server,
-        name,
-        tls,
-        false,
-        workspace,
-        Some(TERMINAL_RELAY_REGISTRATION_TIMEOUT),
-    )
-    .await
+    let session = ssh_session_config(server, name, tls, workspace).await?;
+    let proxy = session
+        .prepare_within(Some(TERMINAL_RELAY_REGISTRATION_TIMEOUT))
+        .await?;
+    let command = main_attach_command(&proxy, session.main_terminal);
+    proxy.run(wait_for_ssh(command)).await
 }
 
 pub async fn sandbox_connect_editor(
@@ -731,7 +661,7 @@ pub async fn sandbox_connect_editor(
     tls: &TlsOptions,
     workspace: &str,
 ) -> Result<()> {
-    let session = ssh_session_config(server, name, tls, workspace, None).await?;
+    let session = ssh_session_config(server, name, tls, workspace).await?;
     let workspace_root = discover_workspace_root(&session).await?;
 
     let host_alias = host_alias(name, workspace);
@@ -760,14 +690,34 @@ pub async fn sandbox_forward(
 ) -> Result<()> {
     openshell_core::forward::check_port_available(spec)?;
 
-    let session = ssh_session_config(server, name, tls, workspace, None).await?;
+    let session = ssh_session_config(server, name, tls, workspace).await?;
 
-    let mut command = TokioCommand::from(ssh_forward_command(
-        &session.proxy_command,
-        &session.sandbox_id,
+    let proxy = session.prepare().await?;
+    let command = TokioCommand::from(ssh_forward_command(
+        proxy.command(),
+        &session.target.id,
         spec,
     ));
+    proxy
+        .run(run_forward(
+            command,
+            name,
+            workspace,
+            &session.target.id,
+            spec,
+            background,
+        ))
+        .await
+}
 
+async fn run_forward(
+    mut command: TokioCommand,
+    name: &str,
+    workspace: &str,
+    sandbox_id: &str,
+    spec: &ForwardSpec,
+    background: bool,
+) -> Result<()> {
     if background {
         command
             .kill_on_drop(false)
@@ -782,30 +732,34 @@ pub async fn sandbox_forward(
     }
 
     let port = spec.port;
+    let mut cancellation = ConnectCancellation::new()?;
+    let mut child = command.spawn().into_diagnostic()?;
+    let readiness = cancellation
+        .wait(wait_for_forward_start(&mut child, spec))
+        .await
+        .unwrap_or_else(|_| Err(miette::miette!("forward interrupted")));
+    if let Err(error) = readiness {
+        terminate_owned_forward_child(&mut child).await;
+        return if background {
+            Err(error).wrap_err("ssh process started but local forward listener was not reachable")
+        } else {
+            Err(error)
+        };
+    }
 
     if background {
-        let mut child = command.spawn().into_diagnostic()?;
         let Some(pid) = child.id() else {
             terminate_owned_forward_child(&mut child).await;
             return Err(miette::miette!(
                 "ssh process did not expose a PID for background tracking"
             ));
         };
-
-        if let Err(err) = wait_for_forward_start(&mut child, spec)
-            .await
-            .wrap_err("ssh process started but local forward listener was not reachable")
-        {
-            terminate_owned_forward_child(&mut child).await;
-            return Err(err);
-        }
-
         let tracked = track_background_forward_or_cleanup(
             workspace,
             name,
             port,
             pid,
-            &session.sandbox_id,
+            sandbox_id,
             &spec.bind_addr,
             || {
                 let _ = child.start_kill();
@@ -818,16 +772,12 @@ pub async fn sandbox_forward(
         return Ok(());
     }
 
-    let status = {
-        let mut child = command.spawn().into_diagnostic()?;
-        if let Err(err) = wait_for_forward_start(&mut child, spec).await {
-            terminate_owned_forward_child(&mut child).await;
-            return Err(err);
-        }
-        eprintln!("{}", foreground_forward_started_message(name, spec));
-        child.wait().await.into_diagnostic()?
+    eprintln!("{}", foreground_forward_started_message(name, spec));
+    let Ok(status) = cancellation.wait(child.wait()).await else {
+        terminate_owned_forward_child(&mut child).await;
+        return Err(miette::miette!("forward interrupted"));
     };
-
+    let status = status.into_diagnostic()?;
     if !status.success() {
         return Err(miette::miette!("ssh exited with status {status}"));
     }
@@ -836,16 +786,14 @@ pub async fn sandbox_forward(
 }
 
 /// A forward must stay owned by the process we spawn so it can be reaped or
-/// tracked by PID. User SSH config may otherwise move it into a persistent mux.
-fn ssh_forward_command(proxy_command: &str, sandbox_id: &str, spec: &ForwardSpec) -> Command {
+/// tracked by PID. User SSH config may otherwise fork it into the background.
+fn ssh_forward_command(
+    proxy_command: &SandboxProxyCommand,
+    sandbox_id: &str,
+    spec: &ForwardSpec,
+) -> Command {
     let mut command = ssh_base_command(proxy_command);
     command
-        .arg("-o")
-        .arg("ControlMaster=no")
-        .arg("-o")
-        .arg("ControlPath=none")
-        .arg("-o")
-        .arg("ControlPersist=no")
         .arg("-o")
         .arg("ForkAfterAuthentication=no")
         .arg("-N")
@@ -942,7 +890,7 @@ where
 async fn probe_forward_listener(spec: &ForwardSpec) -> std::result::Result<(), String> {
     match tokio::time::timeout(
         FORWARD_LISTENER_CONNECT_TIMEOUT,
-        TcpStream::connect((forward_probe_host(spec), spec.port)),
+        openshell_core::net::connect_tcp_nodelay_best_effort((forward_probe_host(spec), spec.port)),
     )
     .await
     {
@@ -1003,21 +951,29 @@ fn foreground_forward_started_message(name: &str, spec: &ForwardSpec) -> String 
     )
 }
 
-async fn sandbox_exec_with_mode(
+/// Exit status returned by a sandbox command run through OpenSSH.
+#[derive(Debug, thiserror::Error, miette::Diagnostic)]
+#[error("ssh exited with status {code}")]
+pub struct SshCommandExit {
+    pub code: i32,
+}
+
+/// Execute a sandbox command and return a `SshCommandExit` on a nonzero exit.
+pub async fn sandbox_exec(
     server: &str,
     name: &str,
     command: &[String],
     tty: bool,
     tls: &TlsOptions,
-    replace_process: bool,
     workspace: &str,
 ) -> Result<()> {
     if command.is_empty() {
         return Err(miette::miette!("no command provided"));
     }
 
-    let session = ssh_session_config(server, name, tls, workspace, None).await?;
-    let mut ssh = ssh_base_command(&session.proxy_command);
+    let session = ssh_session_config(server, name, tls, workspace).await?;
+    let proxy = session.prepare().await?;
+    let mut ssh = ssh_base_command(proxy.command());
 
     if tty {
         ssh.arg("-tt")
@@ -1041,23 +997,11 @@ async fn sandbox_exec_with_mode(
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
 
-    tokio::task::spawn_blocking(move || exec_or_wait(ssh, tty && replace_process))
-        .await
-        .into_diagnostic()??;
-
+    let code = proxy.run(wait_for_ssh(ssh)).await?;
+    if code != 0 {
+        return Err(Report::new(SshCommandExit { code }));
+    }
     Ok(())
-}
-
-/// Execute a command in a sandbox via SSH.
-pub async fn sandbox_exec(
-    server: &str,
-    name: &str,
-    command: &[String],
-    tty: bool,
-    tls: &TlsOptions,
-    workspace: &str,
-) -> Result<()> {
-    sandbox_exec_with_mode(server, name, command, tty, tls, true, workspace).await
 }
 
 /// What to pack into the tar archive streamed to the sandbox.
@@ -1216,60 +1160,142 @@ fn local_upload_path_is_file_like(path: &Path) -> bool {
     })
 }
 
-/// Core tar-over-SSH upload: streams a tar archive into `dest_dir` on the
-/// sandbox.  Callers are responsible for splitting the destination path so
-/// that `dest_dir` is always a directory.
+fn file_upload_destination_needs_probe(path: &str) -> bool {
+    // Keep the existing /name heuristic: a top-level path means a directory.
+    !path.ends_with('/') && split_sandbox_path(path).0 != "/"
+}
+
+fn build_upload_destination_probe_cmd(path: &str) -> String {
+    openshell_core::upload::build_destination_probe(path)
+}
+
+fn parse_upload_destination_kind(output: &str) -> Result<UploadDestinationKind> {
+    match output {
+        "directory" => Ok(UploadDestinationKind::Directory),
+        "file" => Ok(UploadDestinationKind::File),
+        "missing" => Ok(UploadDestinationKind::Missing),
+        _ => Err(miette::miette!(
+            "unexpected upload destination probe output: {output:?}"
+        )),
+    }
+}
+
+/// Existing directories receive the source basename. Everything else keeps
+/// filename-renaming semantics, including dangling destination symlinks.
+fn resolve_file_upload_destination<'a>(
+    path: &'a str,
+    source_basename: &std::ffi::OsStr,
+    kind: UploadDestinationKind,
+) -> (&'a str, std::ffi::OsString) {
+    if kind == UploadDestinationKind::Directory {
+        (path, source_basename.to_os_string())
+    } else {
+        let (parent, basename) = split_sandbox_path(path);
+        (parent, basename.into())
+    }
+}
+
+#[cfg(test)]
+fn build_upload_extract_cmd(
+    dest_dir: &str,
+    expected_destination: Option<(&str, UploadDestinationKind)>,
+) -> String {
+    openshell_core::upload::build_extract_command(&UploadPlan {
+        destination_directory: dest_dir.to_string(),
+        expected_destination: expected_destination.map(|(path, kind)| ExpectedDestination {
+            path: path.to_string(),
+            kind,
+        }),
+    })
+    .expect("test upload destination is valid")
+}
+
+/// Stream an archive into the sandbox and return its final destination.
 ///
-/// When `dest_dir` is `None`, tar extracts relative to the SSH session's
-/// working directory.
+/// Single files and symlinks use the remote destination type to choose between
+/// placing the source inside a directory and renaming it. File-list uploads
+/// retain their directory-only placement and return that directory.
 async fn ssh_tar_upload(
-    server: &str,
-    name: &str,
-    dest_dir: Option<&str>,
-    source: UploadSource,
-    tls: &TlsOptions,
-    workspace: &str,
-) -> Result<()> {
-    let session = ssh_session_config(server, name, tls, workspace, None).await?;
+    session: &SshSessionConfig,
+    dest: Option<&str>,
+    mut source: UploadSource,
+) -> Result<String> {
+    let mut dest_dir = dest.unwrap_or(".");
+    let expected_destination = if let Some(path) = dest
+        && let UploadSource::SinglePath {
+            local_path,
+            tar_name,
+        } = &mut source
+        && local_upload_path_is_file_like(local_path)
+        && file_upload_destination_needs_probe(path)
+    {
+        let output = ssh_run_capture_stdout(session, &build_upload_destination_probe_cmd(path))
+            .await
+            .map_err(|error| {
+                if sync_error_is_retryable(&error) {
+                    error
+                } else {
+                    Report::new(upload::UploadError::Remote(error.to_string()))
+                }
+            })
+            .wrap_err_with(|| format!("failed to inspect upload destination '{path}'"))?;
+        let kind = parse_upload_destination_kind(&output)
+            .map_err(|error| Report::new(upload::UploadError::Protocol(error.to_string())))?;
+        let (directory, basename) = resolve_file_upload_destination(path, tar_name, kind);
+        dest_dir = directory;
+        *tar_name = basename;
+        Some((path, kind))
+    } else {
+        None
+    };
+    let final_path = match &source {
+        UploadSource::SinglePath { tar_name, .. } => {
+            format!(
+                "{}/{}",
+                dest_dir.trim_end_matches('/'),
+                tar_name.to_string_lossy()
+            )
+        }
+        UploadSource::FileList { .. } => dest_dir.to_string(),
+    };
 
-    let dest_dir = dest_dir.unwrap_or(".");
-    let escaped_dest = shell_escape(dest_dir);
+    let proxy = session.prepare().await?;
+    let ssh = ssh_upload_command(proxy.command());
+    let plan = UploadPlan {
+        destination_directory: dest_dir.to_string(),
+        expected_destination: expected_destination.map(|(path, kind)| ExpectedDestination {
+            path: path.to_string(),
+            kind,
+        }),
+    };
+    proxy
+        .run(async move {
+            upload::run(ssh, plan, move |writer| {
+                write_upload_archive(writer, source)
+            })
+            .await
+            .map_err(Report::new)
+        })
+        .await?;
 
-    let mut ssh = ssh_base_command(&session.proxy_command);
-    ssh.arg("-T")
+    Ok(final_path)
+}
+
+/// Upload EOF marks a complete archive and the SSH exit status reports
+/// extraction, so the session must stay in the process we spawn. User SSH
+/// config may otherwise fork it into the background.
+fn ssh_upload_command(proxy_command: &SandboxProxyCommand) -> Command {
+    let mut command = ssh_base_command(proxy_command);
+    command
+        .arg("-o")
+        .arg("ForkAfterAuthentication=no")
+        .arg("-T")
         .arg("-o")
         .arg("RequestTTY=no")
+        .arg("-s")
         .arg("sandbox")
-        .arg(format!(
-            "mkdir -p {escaped_dest} && cat | tar xf - -C {escaped_dest}",
-        ))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit());
-
-    let mut child = ssh.spawn().into_diagnostic()?;
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| miette::miette!("failed to open stdin for ssh process"))?;
-
-    // Build the tar archive in a blocking task since the tar crate is synchronous.
-    tokio::task::spawn_blocking(move || -> Result<()> { write_upload_archive(stdin, source) })
-        .await
-        .into_diagnostic()??;
-
-    let status = tokio::task::spawn_blocking(move || child.wait())
-        .await
-        .into_diagnostic()?
-        .into_diagnostic()?;
-
-    if !status.success() {
-        return Err(miette::miette!(
-            "ssh tar extract exited with status {status}"
-        ));
-    }
-
-    Ok(())
+        .arg(openshell_core::upload::SUBSYSTEM);
+    command
 }
 
 /// Split a sandbox path into (`parent_directory`, basename).
@@ -1351,6 +1377,19 @@ fn validate_sandbox_source_path(workspace_root: &str, path: &str) -> Result<Stri
     Ok(cleaned)
 }
 
+/// Build the remote probe that prints the workspace root, then the resolved
+/// path if it exists. Uses only POSIX `[` and bare `realpath`, because busybox
+/// `realpath` has no `-e` and treats `--` as a file name.
+fn resolve_probe_command(sandbox_path: &str) -> String {
+    let operand = if sandbox_path.starts_with('/') {
+        sandbox_path.to_string()
+    } else {
+        format!("./{sandbox_path}")
+    };
+    let path = shell_escape(&operand);
+    format!("pwd -P && if [ -e {path} ]; then realpath {path}; fi")
+}
+
 /// Discover the workspace root and resolve every symlink in `sandbox_path` in
 /// one SSH probe, then refuse the result if it lands outside the workspace.
 ///
@@ -1365,10 +1404,7 @@ async fn resolve_sandbox_source_path(
     session: &SshSessionConfig,
     sandbox_path: &str,
 ) -> Result<String> {
-    let resolve_cmd = format!(
-        "pwd -P && realpath -e -- {path}",
-        path = shell_escape(sandbox_path)
-    );
+    let resolve_cmd = resolve_probe_command(sandbox_path);
     let output = ssh_run_capture_stdout(session, &resolve_cmd)
         .await
         .wrap_err_with(|| format!("failed to resolve sandbox source path '{sandbox_path}'"))?;
@@ -1436,28 +1472,29 @@ pub async fn sandbox_sync_up_files(
     tls: &TlsOptions,
     workspace: &str,
 ) -> Result<()> {
-    if files.is_empty() {
-        return Ok(());
-    }
-    let source = UploadSource::FileList {
-        base_dir: base_dir.to_path_buf(),
-        files: files.to_vec(),
-        archive_prefix: file_list_archive_prefix(local_path),
-    };
-    retry_sandbox_sync("upload", || {
-        let source = source.clone();
-        async move { ssh_tar_upload(server, name, dest, source, tls, workspace).await }
-    })
+    sandbox_upload_planned(
+        crate::run::SandboxUploadPlan::GitAware {
+            base_dir: base_dir.to_owned(),
+            files: files.to_vec(),
+        },
+        server,
+        name,
+        None,
+        local_path,
+        dest,
+        tls,
+        workspace,
+    )
     .await
+    .map(|_| ())
 }
 
 /// Push a local path (file or directory) into a sandbox using tar-over-SSH.
 ///
 /// When `sandbox_path` is `None`, files are uploaded to the SSH session's
-/// working directory. When uploading a single file to an explicit destination
-/// that does not end with `/`, the destination is treated as a file path: the
-/// parent directory is created and the file is written with the destination's
-/// basename. This matches `cp` / `scp` semantics.
+/// working directory. A single file or symlink goes inside an existing remote
+/// directory, even without a trailing slash. Other nested no-slash destinations
+/// rename the source. Returns the final path after a successful upload.
 pub async fn sandbox_sync_up(
     server: &str,
     name: &str,
@@ -1465,37 +1502,21 @@ pub async fn sandbox_sync_up(
     sandbox_path: Option<&str>,
     tls: &TlsOptions,
     workspace: &str,
-) -> Result<()> {
-    // When an explicit destination is given and looks like a file path (does
-    // not end with '/'), split into parent directory + target basename so that
-    // `mkdir -p` creates the parent and tar extracts the file with the right
-    // name.
-    //
-    // Exception: if splitting would yield "/" as the parent, fall through to
-    // directory semantics instead. The sandbox user cannot write to "/" and
-    // the intent is almost certainly to place the file inside the named
-    // top-level directory.
-    let local_path_is_file_like = local_upload_path_is_file_like(local_path);
-    if let Some(path) = sandbox_path
-        && local_path_is_file_like
-        && !path.ends_with('/')
-    {
-        let (parent, target_name) = split_sandbox_path(path);
-        if parent != "/" {
-            let source = UploadSource::SinglePath {
-                local_path: local_path.to_path_buf(),
-                tar_name: target_name.into(),
-            };
-            return retry_sandbox_sync("upload", || {
-                let source = source.clone();
-                async move {
-                    ssh_tar_upload(server, name, Some(parent), source, tls, workspace).await
-                }
-            })
-            .await;
-        }
-    }
+) -> Result<String> {
+    upload_source(
+        server,
+        name,
+        sandbox_path,
+        path_upload_source(local_path)?,
+        tls,
+        workspace,
+        None,
+    )
+    .await
+}
 
+fn path_upload_source(local_path: &Path) -> Result<UploadSource> {
+    let local_path_is_file_like = local_upload_path_is_file_like(local_path);
     let tar_name = if local_path_is_file_like {
         local_path
             .file_name()
@@ -1509,15 +1530,74 @@ pub async fn sandbox_sync_up(
         directory_upload_prefix(local_path)
     };
 
-    let source = UploadSource::SinglePath {
-        local_path: local_path.to_path_buf(),
+    Ok(UploadSource::SinglePath {
+        local_path: local_path.to_owned(),
         tar_name,
-    };
-    retry_sandbox_sync("upload", || {
-        let source = source.clone();
-        async move { ssh_tar_upload(server, name, sandbox_path, source, tls, workspace).await }
     })
-    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn sandbox_upload_planned(
+    plan: crate::run::SandboxUploadPlan,
+    server: &str,
+    name: &str,
+    expected_id: Option<&str>,
+    local_path: &Path,
+    dest: Option<&str>,
+    tls: &TlsOptions,
+    workspace: &str,
+) -> Result<Option<String>> {
+    use crate::run::SandboxUploadPlan;
+    let source = match plan {
+        SandboxUploadPlan::GitFilteredFile {
+            local_path,
+            git_basename,
+        } => UploadSource::SinglePath {
+            local_path,
+            tar_name: git_basename.into(),
+        },
+        SandboxUploadPlan::GitAware { files, .. } if files.is_empty() => return Ok(None),
+        SandboxUploadPlan::GitAware { base_dir, files } => UploadSource::FileList {
+            base_dir,
+            files,
+            archive_prefix: file_list_archive_prefix(local_path),
+        },
+        SandboxUploadPlan::Regular => path_upload_source(local_path)?,
+    };
+    let single_path = matches!(source, UploadSource::SinglePath { .. });
+    let uploaded = upload_source(server, name, dest, source, tls, workspace, expected_id).await?;
+    Ok(single_path.then_some(uploaded))
+}
+
+async fn upload_source(
+    server: &str,
+    name: &str,
+    dest: Option<&str>,
+    source: UploadSource,
+    tls: &TlsOptions,
+    workspace: &str,
+    expected_id: Option<&str>,
+) -> Result<String> {
+    let selected = tokio::sync::OnceCell::new();
+    let result = retry_sandbox_upload(|| async {
+        let session = selected
+            .get_or_try_init(|| async {
+                let selected = ssh_session_config(server, name, tls, workspace).await?;
+                if expected_id.is_some_and(|id| id != selected.target.id) {
+                    return Err(miette::miette!(
+                        "sandbox was replaced before uploading files"
+                    ));
+                }
+                Ok::<_, Report>(selected)
+            })
+            .await?;
+        ssh_tar_upload(session, dest, source.clone()).await
+    })
+    .await;
+    if let Some(session) = selected.get() {
+        session.target.cleanup.drain().await;
+    }
+    result
 }
 
 /// Compute the tar entry prefix for a directory upload.
@@ -1551,7 +1631,12 @@ fn file_list_archive_prefix(local_path: &Path) -> Option<PathBuf> {
 /// file or a directory before streaming the tar archive. Stderr is inherited
 /// so the user still sees any diagnostic output from ssh itself.
 async fn ssh_run_capture_stdout(session: &SshSessionConfig, command: &str) -> Result<String> {
-    let mut ssh = ssh_base_command(&session.proxy_command);
+    let proxy = session.prepare().await?;
+    let ssh = ssh_base_command(proxy.command());
+    proxy.run(run_ssh_probe(ssh, command)).await
+}
+
+async fn run_ssh_probe(mut ssh: Command, command: &str) -> Result<String> {
     ssh.arg("-T")
         .arg("-o")
         .arg("RequestTTY=no")
@@ -1560,9 +1645,10 @@ async fn ssh_run_capture_stdout(session: &SshSessionConfig, command: &str) -> Re
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
-    let output = tokio::task::spawn_blocking(move || ssh.output())
+    let output = TokioCommand::from(ssh)
+        .kill_on_drop(true)
+        .output()
         .await
-        .into_diagnostic()?
         .into_diagnostic()?;
     if !output.status.success() {
         return Err(miette::miette!(
@@ -1656,41 +1742,67 @@ pub async fn sandbox_sync_down(
     tls: &TlsOptions,
     workspace: &str,
 ) -> Result<()> {
-    retry_sandbox_sync("download", || async {
-        sandbox_sync_down_once(server, name, sandbox_path, dest, tls, workspace).await
-    })
-    .await
+    let selected = tokio::sync::OnceCell::new();
+    let mut cancellation = ConnectCancellation::new()?;
+    let result = cancellation
+        .wait(retry_sandbox_sync("download", || async {
+            let session = selected
+                .get_or_try_init(|| ssh_session_config(server, name, tls, workspace))
+                .await?;
+            Box::pin(sandbox_sync_down_once(session, sandbox_path, dest)).await
+        }))
+        .await
+        .unwrap_or_else(|_| Err(miette::miette!("download interrupted")));
+    if let Some(session) = selected.get() {
+        session.target.cleanup.drain().await;
+    }
+    result
 }
 
 async fn sandbox_sync_down_once(
-    server: &str,
-    name: &str,
+    session: &SshSessionConfig,
     sandbox_path: &str,
     dest: &str,
-    tls: &TlsOptions,
-    workspace: &str,
 ) -> Result<()> {
-    let session = ssh_session_config(server, name, tls, workspace, None).await?;
-    let sandbox_path = resolve_sandbox_source_path(&session, sandbox_path).await?;
-    let kind = probe_sandbox_source_kind(&session, &sandbox_path).await?;
+    let sandbox_path = resolve_sandbox_source_path(session, sandbox_path).await?;
+    let kind = probe_sandbox_source_kind(session, &sandbox_path).await?;
 
     match kind {
-        SandboxSourceKind::File => sandbox_sync_down_file(&session, &sandbox_path, dest).await,
+        SandboxSourceKind::File => sandbox_sync_down_file(session, &sandbox_path, dest).await,
         SandboxSourceKind::Directory => {
-            sandbox_sync_down_directory(&session, &sandbox_path, dest).await
+            sandbox_sync_down_directory(session, &sandbox_path, dest).await
         }
     }
 }
 
-async fn retry_sandbox_sync<F, Fut>(operation: &str, mut run: F) -> Result<()>
+async fn retry_sandbox_upload<F, Fut, T>(run: F) -> Result<T>
 where
     F: FnMut() -> Fut,
-    Fut: Future<Output = Result<()>>,
+    Fut: Future<Output = Result<T>>,
+{
+    #[cfg(unix)]
+    {
+        // Tokio retains handlers after listeners drop; cover setup and retry delays too.
+        let mut signals = TerminationSignals::new()?;
+        tokio::select! {
+            biased;
+            _ = signals.recv() => Err(Report::new(upload::UploadError::Cancelled)),
+            result = retry_sandbox_sync("upload", run) => result,
+        }
+    }
+    #[cfg(not(unix))]
+    retry_sandbox_sync("upload", run).await
+}
+
+async fn retry_sandbox_sync<F, Fut, T>(operation: &str, mut run: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T>>,
 {
     let mut attempt = 1;
     loop {
         match run().await {
-            Ok(()) => return Ok(()),
+            Ok(value) => return Ok(value),
             Err(error) if attempt < SYNC_RETRY_ATTEMPTS && sync_error_is_retryable(&error) => {
                 tracing::warn!(
                     operation,
@@ -1708,7 +1820,17 @@ where
 }
 
 fn sync_error_is_retryable(error: &Report) -> bool {
+    if let Some(error) = error.downcast_ref::<SshAdmissionError>() {
+        return error.is_retryable();
+    }
+    if let Some(error) = error.downcast_ref::<upload::UploadError>() {
+        return error.is_retryable();
+    }
     let message = format!("{error:?}").to_ascii_lowercase();
+    // A host key refusal names the sandbox, which may hold a word listed below.
+    if message.contains("ssh refused:") {
+        return false;
+    }
     [
         "broken pipe",
         "connection",
@@ -1738,45 +1860,71 @@ async fn stream_sandbox_tar(
     tar_cmd: String,
     extract_into: &Path,
 ) -> Result<()> {
-    let mut ssh = ssh_base_command(&session.proxy_command);
+    let proxy = session.prepare().await?;
+    let ssh = ssh_base_command(proxy.command());
+    proxy
+        .run(extract_ssh_tar(
+            ssh,
+            tar_cmd,
+            extract_into,
+            &session.target.cleanup,
+        ))
+        .await
+}
+
+async fn extract_ssh_tar(
+    mut ssh: Command,
+    tar_cmd: String,
+    extract_into: &Path,
+    cleanup: &SshCleanup,
+) -> Result<()> {
+    let (reader, writer) = std::io::pipe().into_diagnostic()?;
     ssh.arg("-T")
         .arg("-o")
         .arg("RequestTTY=no")
         .arg("sandbox")
         .arg(tar_cmd)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
-
-    let mut child = ssh.spawn().into_diagnostic()?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| miette::miette!("failed to open stdout for ssh process"))?;
-
-    let extract_into = extract_into.to_path_buf();
-    tokio::task::spawn_blocking(move || -> Result<()> {
-        let mut archive = tar::Archive::new(stdout);
-        archive
-            .unpack(&extract_into)
-            .into_diagnostic()
-            .wrap_err("failed to extract tar archive from sandbox")?;
-        Ok(())
-    })
-    .await
-    .into_diagnostic()??;
-
-    let status = tokio::task::spawn_blocking(move || child.wait())
-        .await
-        .into_diagnostic()?
+    let mut child = TokioCommand::from(ssh)
+        .stdout(writer)
+        .kill_on_drop(true)
+        .spawn()
         .into_diagnostic()?;
+    let extract_into = extract_into.to_path_buf();
+    let mut unpack = tokio::task::spawn_blocking(move || {
+        tar::Archive::new(reader)
+            .unpack(extract_into)
+            .into_diagnostic()
+            .wrap_err("failed to extract tar archive from sandbox")
+    });
 
-    if !status.success() {
-        return Err(miette::miette!(
-            "ssh tar create exited with status {status}"
-        ));
-    }
-    Ok(())
+    // The blocking tar reader can only stop when the SSH writer closes.
+    // Keep both owned even if the caller drops this transfer on a signal.
+    let (cancel, cancelled) = tokio::sync::oneshot::channel::<()>();
+    let worker = cleanup.spawn(async move {
+        let result = tokio::select! {
+            _ = cancelled => Err(miette::miette!("download interrupted")),
+            result = async {
+                (&mut unpack).await.into_diagnostic()??;
+                let status = child.wait().await.into_diagnostic()?;
+                if !status.success() {
+                    return Err(miette::miette!("ssh tar create exited with status {status}"));
+                }
+                Ok(())
+            } => result,
+        };
+        if result.is_err() {
+            let _ = child.kill().await;
+            if !unpack.is_finished() {
+                let _ = unpack.await;
+            }
+        }
+        result
+    });
+    let result = worker.await.into_diagnostic()?;
+    drop(cancel);
+    result
 }
 
 /// Build the `tar cf - -C <parent> -- <basename>` command used to wrap a
@@ -1895,53 +2043,257 @@ async fn sandbox_sync_down_directory(
     stream_sandbox_tar(session, tar_cmd, dest_path).await
 }
 
-/// Run the SSH proxy, connecting stdin/stdout to the gateway.
-pub async fn sandbox_ssh_proxy(
-    gateway_url: &str,
-    sandbox_name: &str,
+async fn lookup_ssh_sandbox(
+    client: &mut GrpcClient,
+    name: &str,
     workspace: &str,
-    token: &str,
-    tls: &TlsOptions,
-) -> Result<()> {
-    let server = grpc_server_from_ssh_gateway_url(gateway_url)?;
-    let mut client = grpc_client(&server, tls).await?;
-
-    let (tx, rx) = tokio::sync::mpsc::channel::<TcpForwardFrame>(16);
-    tx.send(TcpForwardFrame {
-        payload: Some(openshell_core::proto::tcp_forward_frame::Payload::Init(
-            TcpForwardInit {
-                sandbox: sandbox_name.to_string(),
-                org_id: String::new(),
-                workspace: (workspace).to_string(),
-                service_id: format!("ssh-proxy:{sandbox_name}"),
-                target: Some(tcp_forward_init::Target::Ssh(SshRelayTarget {})),
-                authorization_token: token.to_string(),
-            },
-        )),
-    })
-    .await
-    .map_err(|_| miette::miette!("failed to initialize SSH forward stream"))?;
-
-    let mut response = client
-        .forward_tcp(ReceiverStream::new(rx))
+) -> Result<(
+    openshell_core::proto::Sandbox,
+    Option<AsciiMetadataValue>,
+    bool,
+)> {
+    let response = client
+        .get_sandbox(with_owner_hint(GetSandboxRequest {
+            name: name.to_string(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                (workspace).to_string(),
+            )),
+        }))
         .await
+        .map_err(SshAdmissionError::Rpc)?;
+    let replica = owner_replica(&response);
+    let direct_ssh = supports_direct_ssh(&response)?;
+    let sandbox = response
+        .into_inner()
+        .sandbox
+        .ok_or_else(|| miette::miette!("sandbox not found"))?;
+
+    Ok((sandbox, replica, direct_ssh))
+}
+
+/// Connect a saved SSH profile to the sandbox selected by this invocation.
+///
+/// `known_hosts` is the pin file the profile also names as its
+/// `UserKnownHostsFile`. A profile without it predates host-key verification
+/// and tells `ssh` to accept any host key: it is refused, unless the user
+/// lets unverified connections go ahead.
+pub async fn sandbox_ssh_proxy_by_name(
+    server: &str,
+    gateway_name: &str,
+    name: &str,
+    tls: &TlsOptions,
+    workspace: &str,
+    known_hosts: Option<PathBuf>,
+) -> Result<()> {
+    if known_hosts.is_none() {
+        eprintln!(
+            "{}",
+            stale_ssh_config_warning(gateway_name, workspace, name)
+        );
+        permit_unverified().into_diagnostic()?;
+    }
+    let mut client = grpc_client(server, tls).await?;
+    let (sandbox, replica, direct_ssh) = lookup_ssh_sandbox(&mut client, name, workspace).await?;
+    let gate = if let Some(known_hosts) = known_hosts {
+        let expectation =
+            HostKeyExpectation::from_published(&sandbox.host_key_fingerprint).into_diagnostic()?;
+        let pin = KnownHostsPin::at(known_hosts, name, workspace).into_diagnostic()?;
+        let host_key = HostKeyCheck::for_relay(expectation, pin).into_diagnostic()?;
+        if let Some(warning) = host_key.unverified_warning() {
+            eprintln!("{warning}");
+        }
+        Some(host_key.into_gate())
+    } else {
+        None
+    };
+    let mut cancellation = ConnectCancellation::new()?;
+    if direct_ssh {
+        return cancellation
+            .wait(async {
+                let relay = open_direct_ssh(
+                    &mut client,
+                    name,
+                    workspace,
+                    sandbox.object_id(),
+                    replica.as_ref(),
+                    None,
+                )
+                .await?;
+                relay_ssh_proxy(relay, gate).await
+            })
+            .await
+            .map_err(|_| miette::miette!("SSH proxy interrupted"))?;
+    }
+    let session = cancellation
+        .wait(client.create_ssh_session(CreateSshSessionRequest {
+            org_id: String::new(),
+            sandbox: name.to_string(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                workspace.to_string(),
+            )),
+        }))
+        .await
+        .map_err(|_| miette::miette!("SSH proxy interrupted"))?
         .into_diagnostic()?
         .into_inner();
+    let opened = cancellation
+        .wait(async {
+            if sandbox.object_id() != session.sandbox_id {
+                return Err(miette::miette!(
+                    "sandbox was replaced before opening the SSH relay"
+                ));
+            }
+            open_ssh_relay(server, name, tls, workspace, &session, replica.as_ref()).await
+        })
+        .await;
+    // ForwardTcp authenticates its first frame. Revoke even on a failed open,
+    // before a long-lived forward or a killed SSH process can strand the grant.
+    openshell_core::ssh_handoff::revoke_grant(client, session.token).await;
+    let relay = opened.map_err(|_| miette::miette!("SSH proxy interrupted"))??;
+    cancellation
+        .wait(relay_ssh_proxy(relay, gate))
+        .await
+        .map_err(|_| miette::miette!("SSH proxy interrupted"))?
+}
 
-    let stdin = tokio::io::stdin();
+pub async fn relay_prepared_ssh(
+    grant: openshell_core::ssh_handoff::RelayGrant,
+    mut peer: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    name: &str,
+    workspace: &str,
+    tls: &TlsOptions,
+) -> Result<()> {
+    use tokio::io::AsyncReadExt;
+    let replica = grant
+        .replica
+        .as_deref()
+        .map(str::parse)
+        .transpose()
+        .into_diagnostic()?;
+    let gate = if let Some(host_key) = grant.host_key {
+        let host_key = HostKeyCheck::from_handoff(host_key, name, workspace).into_diagnostic()?;
+        Some(host_key.into_gate())
+    } else {
+        // The `ssh` of such a client accepts any host key.
+        eprintln!(
+            "openshell: warning: the OpenShell client that started this SSH connection predates host-key verification, so the SSH host key is NOT verified.\n\
+             Restart that client (the openshell command or openshell term)."
+        );
+        permit_unverified().into_diagnostic()?;
+        None
+    };
+    let direct = matches!(&grant.authorization, Some(RelayAuthorization::Direct(_)));
+    let open = async {
+        match grant
+            .authorization
+            .ok_or_else(|| miette::miette!("missing SSH relay authorization"))?
+        {
+            RelayAuthorization::Session(session) => {
+                open_ssh_relay(
+                    &grant.endpoint,
+                    name,
+                    tls,
+                    workspace,
+                    &session,
+                    replica.as_ref(),
+                )
+                .await
+            }
+            RelayAuthorization::Direct(direct) => {
+                let mut tls = tls.clone();
+                tls.gateway_insecure = direct.gateway_insecure;
+                let mut client = grpc_client(&grant.endpoint, &tls).await?;
+                open_direct_ssh(
+                    &mut client,
+                    name,
+                    workspace,
+                    &direct.sandbox_id,
+                    replica.as_ref(),
+                    direct.registration_timeout()?,
+                )
+                .await
+            }
+        }
+    };
+    let opened = tokio::select! {
+        result = open => result,
+        _ = peer.read_u8() => return Err(miette::miette!("SSH handoff closed before relay admission")),
+    };
+    let result = match opened {
+        Ok(relay) => {
+            notify_ssh_issuer(&mut peer, 1).await?;
+            if !direct {
+                drop(peer);
+                return relay_ssh_proxy(relay, gate).await;
+            }
+            relay_ssh_proxy(relay, gate).await
+        }
+        Err(error) => Err(error),
+    };
+    if direct
+        && let Err(error) = &result
+        && error
+            .downcast_ref::<SshAdmissionError>()
+            .is_some_and(|rpc| !rpc.is_retryable())
+    {
+        let _ = notify_ssh_issuer(&mut peer, openshell_core::ssh_handoff::DIRECT_SSH_REFUSED).await;
+    }
+    result
+}
+
+async fn notify_ssh_issuer(
+    peer: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
+    reply: u8,
+) -> Result<()> {
+    use tokio::io::AsyncReadExt;
+    peer.write_u8(reply).await.into_diagnostic()?;
+    if peer.read_u8().await.into_diagnostic()? != 1 {
+        return Err(miette::miette!("invalid SSH handoff acknowledgement"));
+    }
+    Ok(())
+}
+
+type SshRelay = (
+    tokio::sync::mpsc::Sender<TcpForwardFrame>,
+    tonic::Streaming<TcpForwardFrame>,
+);
+
+/// Without `gate`, the sandbox's host key is not checked.
+async fn relay_ssh_proxy(
+    (tx, mut response): SshRelay,
+    mut gate: Option<HostKeyGate>,
+) -> Result<()> {
     let stdout = tokio::io::stdout();
 
-    let to_remote = tokio::spawn(async move {
-        let mut stdin = stdin;
-        let mut buf = vec![0u8; 64 * 1024];
-        while let Ok(n) = stdin.read(&mut buf).await {
-            if n == 0 {
-                break;
+    // Tokio stdin uses an uncancellable read on the runtime's blocking pool.
+    // If the relay closes while SSH still holds the pipe open, runtime shutdown
+    // would wait forever for that read. A dedicated thread can be left behind
+    // when this ProxyCommand process exits without holding the runtime alive.
+    let (stdin_tx, mut stdin_rx) = tokio::sync::mpsc::channel(8);
+    std::thread::Builder::new()
+        .name("ssh-proxy-stdin".into())
+        .spawn(move || {
+            use std::io::Read as _;
+            let mut stdin = std::io::stdin().lock();
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if stdin_tx.blocking_send(buf[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                }
             }
+        })
+        .into_diagnostic()?;
+    let to_remote = tokio::spawn(async move {
+        while let Some(data) = stdin_rx.recv().await {
             if tx
                 .send(TcpForwardFrame {
                     payload: Some(openshell_core::proto::tcp_forward_frame::Payload::Data(
-                        buf[..n].to_vec(),
+                        data,
                     )),
                 })
                 .await
@@ -1954,84 +2306,227 @@ pub async fn sandbox_ssh_proxy(
     let from_remote = tokio::spawn(async move {
         let mut stdout = stdout;
         loop {
-            let Ok(Some(frame)) = response.message().await else {
-                break;
+            let frame = match response.message().await {
+                Ok(Some(frame)) => frame,
+                Ok(None) => return Ok::<_, Report>(()),
+                Err(status) => return Err(SshAdmissionError::Rpc(status).into()),
             };
             let Some(openshell_core::proto::tcp_forward_frame::Payload::Data(data)) = frame.payload
             else {
                 continue;
             };
+            let data = match gate.as_mut().map(|gate| gate.push(&data)) {
+                None => data,
+                Some(Ok(released)) => released,
+                Some(Err(refusal)) => return Err(miette::miette!("{refusal}")),
+            };
             if data.is_empty() {
                 continue;
             }
-            if stdout.write_all(&data).await.is_err() {
-                break;
-            }
-            let _ = stdout.flush().await;
+            stdout.write_all(&data).await.into_diagnostic()?;
+            stdout.flush().await.into_diagnostic()?;
         }
     });
-    let _ = from_remote.await;
+    let result = from_remote.await;
     to_remote.abort();
 
-    Ok(())
+    result.into_diagnostic()?
 }
 
-fn grpc_server_from_ssh_gateway_url(gateway_url: &str) -> Result<String> {
-    let url: url::Url = gateway_url
-        .parse()
-        .into_diagnostic()
-        .wrap_err("invalid gateway URL")?;
-    let scheme = url.scheme();
-    let gateway_host = url
-        .host_str()
-        .ok_or_else(|| miette::miette!("gateway URL missing host"))?;
-    let gateway_port = url
-        .port_or_known_default()
-        .ok_or_else(|| miette::miette!("gateway URL missing port"))?;
-    Ok(format_gateway_url(scheme, gateway_host, gateway_port))
+/// Open a `ForwardTcp` stream whose first frame is `init`, routed to `replica`
+/// when known. Returns the sender for the frames that follow.
+pub(crate) async fn open_forward_tcp(
+    client: &mut GrpcClient,
+    init: TcpForwardFrame,
+    replica: Option<&AsciiMetadataValue>,
+) -> (
+    tokio::sync::mpsc::Sender<TcpForwardFrame>,
+    std::result::Result<tonic::Response<tonic::Streaming<TcpForwardFrame>>, tonic::Status>,
+) {
+    let (tx, rx) = tokio::sync::mpsc::channel::<TcpForwardFrame>(16);
+    let _ = tx.try_send(init.clone());
+    let response = client
+        .forward_tcp(routed_to(ReceiverStream::new(rx), replica))
+        .await;
+    match response {
+        Err(status) if retry_unrouted(replica, &status) => {
+            let (tx, rx) = tokio::sync::mpsc::channel::<TcpForwardFrame>(16);
+            let _ = tx.try_send(init);
+            let response = client.forward_tcp(ReceiverStream::new(rx)).await;
+            (tx, response)
+        }
+        response => (tx, response),
+    }
 }
 
-/// Run the SSH proxy in "name mode": create a session on the fly, then proxy.
-///
-/// This is equivalent to [`sandbox_ssh_proxy`] but accepts a cluster endpoint
-/// and sandbox name instead of pre-created gateway/token credentials.  It is
-/// suitable for use as an SSH `ProxyCommand` in `~/.ssh/config` because it
-/// creates a fresh session on every invocation.
-pub async fn sandbox_ssh_proxy_by_name(
+async fn open_ssh_relay(
     server: &str,
     name: &str,
     tls: &TlsOptions,
     workspace: &str,
-) -> Result<()> {
-    let session = ssh_session_config(server, name, tls, workspace, None).await?;
-    sandbox_ssh_proxy(
-        &session.gateway_url,
-        &session.sandbox_name,
+    session: &CreateSshSessionResponse,
+    replica: Option<&AsciiMetadataValue>,
+) -> Result<SshRelay> {
+    validate_ssh_session_response(session)
+        .map_err(|err| miette::miette!("gateway returned invalid SSH session response: {err}"))?;
+    // When using Cloudflare bearer auth, the SSH CONNECT must go through the
+    // external tunnel endpoint (the cluster URL), not the server's internal
+    // scheme/host/port which may be plaintext HTTP on 127.0.0.1.
+    let gateway_url = if tls.is_bearer_auth() {
+        server.to_string()
+    } else {
+        // If the server returned a loopback gateway address, override it with the
+        // cluster endpoint's host. This handles the case where the server defaults
+        // to 127.0.0.1 but the cluster is actually running on a remote host.
+        #[allow(clippy::cast_possible_truncation)]
+        let gateway_port_u16 = session.gateway_port as u16;
+        let (gateway_scheme, gateway_host, gateway_port) = resolve_ssh_gateway(
+            &session.gateway_scheme,
+            &session.gateway_host,
+            gateway_port_u16,
+            server,
+        );
+        format_gateway_url(&gateway_scheme, &gateway_host, gateway_port)
+    };
+    let mut client = grpc_client(&gateway_url, tls).await?;
+    let owner = match replica {
+        Some(owner) => Some(owner.clone()),
+        None => lookup_ssh_sandbox(&mut client, name, workspace)
+            .await
+            .ok()
+            .and_then(|(_, owner, _)| owner),
+    };
+    open_ssh_stream(
+        &mut client,
+        name,
         workspace,
+        tcp_forward_init::Target::Ssh(SshRelayTarget {}),
         &session.token,
-        tls,
+        owner.as_ref(),
     )
     .await
+    .into_diagnostic()
 }
 
-fn host_alias(name: &str, workspace: &str) -> String {
-    format!("openshell-{name}.{workspace}")
+async fn open_direct_ssh(
+    client: &mut GrpcClient,
+    name: &str,
+    workspace: &str,
+    sandbox_id: &str,
+    replica: Option<&AsciiMetadataValue>,
+    registration_timeout: Option<Duration>,
+) -> Result<SshRelay> {
+    openshell_core::forward::validate_ssh_sandbox_id(sandbox_id).into_diagnostic()?;
+    let started = Instant::now();
+    loop {
+        let target = tcp_forward_init::Target::DirectSshSandboxId(sandbox_id.to_owned());
+        match open_ssh_stream(client, name, workspace, target, "", replica).await {
+            Err(status)
+                if status.code() == tonic::Code::FailedPrecondition
+                    && status.message() == "sandbox is not ready"
+                    && registration_timeout.is_some_and(|timeout| started.elapsed() < timeout) =>
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            result => return result.map_err(|status| Report::new(SshAdmissionError::Rpc(status))),
+        }
+    }
 }
 
-fn render_ssh_config(gateway: &str, name: &str, workspace: &str) -> String {
-    let exe = std::env::current_exe().expect("failed to resolve OpenShell executable");
-    let exe = shell_escape(&exe.to_string_lossy());
+async fn open_ssh_stream(
+    client: &mut GrpcClient,
+    name: &str,
+    workspace: &str,
+    target: tcp_forward_init::Target,
+    token: &str,
+    replica: Option<&AsciiMetadataValue>,
+) -> std::result::Result<SshRelay, tonic::Status> {
+    let init = TcpForwardFrame {
+        payload: Some(openshell_core::proto::tcp_forward_frame::Payload::Init(
+            TcpForwardInit {
+                org_id: String::new(),
+                sandbox: name.to_string(),
+                workspace: workspace.to_string(),
+                service_id: format!("ssh-proxy:{name}"),
+                target: Some(target),
+                authorization_token: token.to_owned(),
+            },
+        )),
+    };
+    let (tx, response) = open_forward_tcp(client, init, replica).await;
+    Ok((tx, response?.into_inner()))
+}
 
-    let proxy_cmd = format!(
-        "{exe} ssh-proxy --gateway-name {} --name {} --workspace {}",
+fn stale_ssh_config_warning(gateway: &str, workspace: &str, sandbox: &str) -> String {
+    // A gateway with no saved profile is named by its endpoint.
+    let selector = if gateway.contains("://") {
+        "--gateway-endpoint"
+    } else {
+        "-g"
+    };
+    let openshell = format!(
+        "openshell {selector} {} --workspace {}",
         shell_escape(gateway),
-        shell_escape(name),
-        shell_escape(workspace),
+        shell_escape(workspace)
+    );
+    let name = shell_escape(sandbox);
+    format!(
+        "openshell: warning: this SSH config entry for sandbox '{sandbox}' (workspace '{workspace}') predates host-key verification, so the SSH host key is NOT verified.\n\
+         Regenerate it: {openshell} sandbox connect {name} --editor vscode\n\
+         Or replace the entry with the output of: {openshell} sandbox ssh-config {name}"
+    )
+}
+
+fn render_ssh_config(gateway: &str, name: &str, workspace: &str) -> Result<String> {
+    let exe = std::env::current_exe().into_diagnostic()?;
+    let (selector, target) = match gateway.split_once("://") {
+        Some((scheme, rest))
+            if (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+                && !rest.contains('@')
+                && rest
+                    .strip_suffix('/')
+                    .unwrap_or(rest)
+                    .parse::<hyper::http::uri::Authority>()
+                    .is_ok() =>
+        {
+            (
+                "--server",
+                format!("{}://{rest}", scheme.to_ascii_lowercase()),
+            )
+        }
+        None if !gateway.contains(['/', '\r', '\n']) => ("--gateway-name", gateway.to_owned()),
+        _ => {
+            return Err(miette::miette!(
+                "A saved SSH configuration needs a named gateway profile for this private endpoint. Register the endpoint with `openshell gateway add <endpoint> --name <profile>`."
+            ));
+        }
+    };
+    let pin = KnownHostsPin::for_target(&SandboxSshTarget {
+        gateway: &target,
+        workspace,
+        sandbox: name,
+    })
+    .into_diagnostic()?;
+    let proxy_cmd = format!(
+        "{} ssh-proxy {selector} {} --name {} --workspace {} --known-hosts {}",
+        shell_escape(&exe.to_string_lossy()).replace('%', "%%"),
+        shell_escape(&target).replace('%', "%%"),
+        shell_escape(name).replace('%', "%%"),
+        shell_escape(workspace).replace('%', "%%"),
+        shell_escape(&pin.ssh_path()),
     );
     let host_alias = host_alias(name, workspace);
-    format!(
-        "Host {host_alias}\n    User sandbox\n    StrictHostKeyChecking no\n    UserKnownHostsFile /dev/null\n    GlobalKnownHostsFile /dev/null\n    LogLevel ERROR\n    ServerAliveInterval 15\n    ServerAliveCountMax 3\n    ProxyCommand {proxy_cmd}\n"
-    )
+    let options = pin
+        .ssh_options()
+        .into_iter()
+        .map(|(key, value)| format!("    {key} {value}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    // The alias does not name the gateway. A connection the user shares would
+    // also serve the sandbox of the same name on another gateway, unchecked.
+    Ok(format!(
+        "Host {host_alias}\n    User sandbox\n{options}\n    ControlMaster no\n    ControlPath none\n    ControlPersist no\n    LogLevel ERROR\n    ServerAliveInterval 15\n    ServerAliveCountMax 3\n    ProxyCommand {proxy_cmd}\n"
+    ))
 }
 
 fn openshell_ssh_config_path() -> Result<PathBuf> {
@@ -2117,6 +2612,41 @@ fn host_line_matches(line: &str, alias: &str) -> bool {
         .any(|token| token == alias)
 }
 
+/// What `render_ssh_config` wrote before host-key verification. With this
+/// entry, `ssh` accepts any host key.
+fn earlier_release_ssh_config(exe: &str, gateway: &str, name: &str, workspace: &str) -> String {
+    format!(
+        "Host {}\n    User sandbox\n    StrictHostKeyChecking no\n    UserKnownHostsFile /dev/null\n    GlobalKnownHostsFile /dev/null\n    LogLevel ERROR\n    ServerAliveInterval 15\n    ServerAliveCountMax 3\n    ProxyCommand {} ssh-proxy --gateway-name {} --name {} --workspace {}\n",
+        host_alias(name, workspace),
+        shell_escape(exe),
+        shell_escape(gateway),
+        shell_escape(name),
+        shell_escape(workspace),
+    )
+}
+
+/// Replaces each entry an earlier release wrote with the one this release
+/// writes for the same sandbox. Only an entry that is still that text, line
+/// for line, is replaced: one the user edited may hold options to keep. The
+/// executable is not compared, because each release named its own path.
+fn replace_earlier_release_entries(contents: &str) -> String {
+    let mut updated = contents.to_string();
+    let commands = contents
+        .lines()
+        .filter_map(|line| line.trim_start().strip_prefix("ProxyCommand "));
+    for command in commands {
+        // An entry that cannot be rendered stays, and is refused when it is used.
+        if let Ok(args) = shell_words::split(command)
+            && let [exe, _, _, gateway, _, name, _, workspace] = args.as_slice()
+            && let Ok(entry) = render_ssh_config(gateway, name, workspace)
+        {
+            let earlier = earlier_release_ssh_config(exe, gateway, name, workspace);
+            updated = updated.replace(&earlier, &entry);
+        }
+    }
+    updated
+}
+
 fn upsert_host_block(contents: &str, alias: &str, block: &str) -> String {
     let lines: Vec<&str> = contents.lines().collect();
     let start = lines.iter().position(|line| host_line_matches(line, alias));
@@ -2155,6 +2685,7 @@ fn upsert_host_block(contents: &str, alias: &str, block: &str) -> String {
 }
 
 pub fn install_ssh_config(gateway: &str, name: &str, workspace: &str) -> Result<PathBuf> {
+    let block = render_ssh_config(gateway, name, workspace)?;
     let managed_config = openshell_ssh_config_path()?;
     let main_config = user_ssh_config_path()?;
     ensure_openshell_include(&main_config, &managed_config)?;
@@ -2164,9 +2695,8 @@ pub fn install_ssh_config(gateway: &str, name: &str, workspace: &str) -> Result<
     }
 
     let alias = host_alias(name, workspace);
-    let block = render_ssh_config(gateway, name, workspace);
     let contents = fs::read_to_string(&managed_config).unwrap_or_default();
-    let updated = upsert_host_block(&contents, &alias, &block);
+    let updated = replace_earlier_release_entries(&upsert_host_block(&contents, &alias, &block));
     fs::write(&managed_config, updated)
         .into_diagnostic()
         .wrap_err("failed to write OpenShell SSH config")?;
@@ -2217,14 +2747,153 @@ fn launch_editor_command(
 /// The `ProxyCommand` uses `--gateway-name` so that `ssh-proxy` resolves the
 /// gateway endpoint and TLS certificates from the gateway metadata directory
 /// (`~/.config/openshell/gateways/<name>/mtls/`).
-pub fn print_ssh_config(gateway: &str, name: &str, workspace: &str) {
-    print!("{}", render_ssh_config(gateway, name, workspace));
+pub fn print_ssh_config(gateway: &str, name: &str, workspace: &str) -> Result<()> {
+    print!("{}", render_ssh_config(gateway, name, workspace)?);
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ssh_verbosity_reaches_nested_proxy_commands_and_respects_override() {
+        for override_level in [None, Some("INFO")] {
+            let environment = override_level.map_or_else(
+                || Environment::new().remove("OPENSHELL_SSH_LOG_LEVEL"),
+                |level| Environment::new().set("OPENSHELL_SSH_LOG_LEVEL", level),
+            );
+            environment.run(|| {
+                set_default_ssh_log_level("DEBUG");
+                let expected = override_level.unwrap_or("DEBUG");
+                let command = ssh_base_command(&pinned_proxy("known_hosts").0);
+                assert!(
+                    command
+                        .get_args()
+                        .any(|arg| arg == std::ffi::OsStr::new(&format!("LogLevel={expected}")))
+                );
+                assert!(command.get_envs().any(|(key, value)| {
+                    key == "OPENSHELL_SSH_LOG_LEVEL"
+                        && value == Some(std::ffi::OsStr::new(expected))
+                }));
+            });
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn interactive_signal_workload_child() {
+        let Some(marker) = std::env::var_os("OPENSHELL_SIGNAL_WAIT_MARKER") else {
+            return;
+        };
+        // Only publish readiness after exec has reset the parent's caught
+        // signal dispositions. No external utility filename is assumed.
+        fs::write(marker, std::process::id().to_string()).unwrap();
+        std::thread::sleep(Duration::from_secs(30));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn interactive_signal_wait_child() {
+        let Some(marker) = std::env::var_os("OPENSHELL_SIGNAL_WAIT_MARKER") else {
+            return;
+        };
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "ulimit -c 0; exec \"$@\"", "signal-probe"])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "ssh::tests::interactive_signal_workload_child",
+                "--nocapture",
+            ])
+            .env("OPENSHELL_SIGNAL_WAIT_MARKER", marker)
+            .stdin(Stdio::inherit());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        assert_eq!(runtime.block_on(wait_for_ssh(command)).unwrap(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn interactive_wait_survives_terminal_signals_and_reaps_child() {
+        use nix::sys::signal::killpg;
+        use nix::unistd::Pid;
+        use std::os::unix::process::CommandExt;
+
+        struct Probe(std::process::Child);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                if self.0.try_wait().ok().flatten().is_none() {
+                    let _ = killpg(Pid::from_raw(self.0.id().cast_signed()), Signal::SIGKILL);
+                }
+                let _ = self.0.wait();
+            }
+        }
+        for signal in [Signal::SIGINT, Signal::SIGQUIT, Signal::SIGTERM] {
+            let dir = tempfile::tempdir().unwrap();
+            let marker = dir.path().join("ready");
+            let terminal = nix::pty::openpty(None, None).unwrap();
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "ssh::tests::interactive_signal_wait_child",
+                    "--nocapture",
+                ])
+                .env("OPENSHELL_SIGNAL_WAIT_MARKER", &marker)
+                .process_group(0)
+                .stdin(Stdio::from(terminal.slave))
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let mut probe = Probe(command.spawn().unwrap());
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Ok(pid) = fs::read_to_string(&marker)
+                    && pid.parse::<u32>().is_ok()
+                {
+                    break;
+                }
+                assert!(
+                    probe.0.try_wait().unwrap().is_none(),
+                    "probe exited before ready"
+                );
+                assert!(Instant::now() < deadline, "probe did not become ready");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            killpg(Pid::from_raw(probe.0.id().cast_signed()), signal).unwrap();
+            loop {
+                if let Some(status) = probe.0.try_wait().unwrap() {
+                    assert!(status.success(), "parent failed under {signal}: {status}");
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "parent did not reap SSH after {signal}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            drop(terminal.master);
+        }
+    }
+
     use super::*;
     use crate::TEST_ENV_LOCK;
+    use crate::test_utils::Environment;
+
+    const PUBLISHED_FINGERPRINT: &str = "SHA256:ZkAslGjFiUHdGf/WUL8rQvkib4PTvQatUV0OUQSncCA";
+
+    /// A proxy command for sandbox `demo`, and the file under `directory` in
+    /// which its host key is pinned.
+    fn pinned_proxy(directory: &str) -> (SandboxProxyCommand, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let known_hosts = dir.path().join(directory).join("openshell-demo.default");
+        let pin = KnownHostsPin::at(known_hosts.clone(), "demo", "default").unwrap();
+        let host_key =
+            HostKeyCheck::for_relay(PUBLISHED_FINGERPRINT.parse().unwrap(), pin).unwrap();
+        let proxy = SandboxProxyCommand::new("openshell ssh-proxy".to_string(), host_key);
+        (proxy, known_hosts)
+    }
 
     #[test]
     fn upsert_host_block_appends_when_missing() {
@@ -2267,6 +2936,207 @@ mod tests {
     fn sync_error_retry_filter_rejects_validation_failures() {
         let error = miette::miette!("sandbox source path '/etc/passwd' resolves outside /sandbox");
         assert!(!sync_error_is_retryable(&error));
+        let refusal = openshell_core::ssh_host_key::HostKeyError::Unpublished {
+            sandbox: "connection-test".to_string(),
+            workspace: "default".to_string(),
+        };
+        assert!(!sync_error_is_retryable(
+            &Err::<(), _>(refusal).into_diagnostic().unwrap_err()
+        ));
+    }
+
+    #[test]
+    fn upload_errors_retry_only_explicit_transport_failures() {
+        for error in [
+            upload::UploadError::Unsupported,
+            upload::UploadError::Protocol("connection reset in invalid acknowledgment".into()),
+            upload::UploadError::Remote("destination /connection/unavailable".into()),
+            upload::UploadError::Archive("broken pipe while reading source".into()),
+            upload::UploadError::Cancelled,
+        ] {
+            assert!(!sync_error_is_retryable(&Report::new(error)));
+        }
+        assert!(sync_error_is_retryable(&Report::new(
+            upload::UploadError::Transport("SSH relay disconnected".into())
+        )));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_download_reaps_ssh_while_the_tar_reader_is_blocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ssh.pid");
+        let mut ssh = Command::new("sh");
+        ssh.args(["-c", "printf '%s' $$ > \"$1\"; exec sleep 5", "ssh"])
+            .arg(&marker);
+        let cleanup = SshCleanup::default();
+        let owner = cleanup.clone();
+        let dest = dir.path().to_owned();
+        let transfer =
+            tokio::spawn(async move { extract_ssh_tar(ssh, String::new(), &dest, &owner).await });
+        let pid = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(pid) = fs::read_to_string(&marker)
+                    .ok()
+                    .and_then(|pid| pid.parse::<i32>().ok())
+                {
+                    break nix::unistd::Pid::from_raw(pid);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        transfer.abort();
+        assert!(transfer.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(Duration::from_secs(2), cleanup.drain())
+            .await
+            .unwrap();
+        assert_eq!(
+            nix::sys::signal::kill(pid, None),
+            Err(nix::errno::Errno::ESRCH)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn upload_cancellation_covers_retry_delay_and_setup() {
+        use std::os::unix::fs::PermissionsExt;
+
+        const PHASE_ENV: &str = "OPENSHELL_UPLOAD_CANCEL_PHASE";
+        const MARKER_ENV: &str = "OPENSHELL_UPLOAD_CANCEL_MARKER";
+        const PID_ENV: &str = "OPENSHELL_UPLOAD_CANCEL_PROBE_PID";
+        struct Probe(std::process::Child);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        if let Some(phase) = std::env::var_os(PHASE_ENV) {
+            let marker = PathBuf::from(std::env::var_os(MARKER_ENV).unwrap());
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let mut attempts = 0;
+                let error = retry_sandbox_upload(|| {
+                    attempts += 1;
+                    assert_eq!(attempts, 1, "cancelled upload started another attempt");
+                    let marker = marker.clone();
+                    let setup = phase == "setup";
+                    async move {
+                        if setup {
+                            let proxy = pinned_proxy("known_hosts").0;
+                            return run_ssh_probe(ssh_base_command(&proxy), "unused")
+                                .await
+                                .map(|_| ());
+                        }
+                        let mut command = Command::new("sh");
+                        command.args(["-c", "exit 255"]);
+                        let error = upload::run(
+                            command,
+                            UploadPlan {
+                                destination_directory: "/tmp/upload".into(),
+                                expected_destination: None,
+                            },
+                            |_| Ok(()),
+                        )
+                        .await
+                        .unwrap_err();
+                        assert!(matches!(error, upload::UploadError::Transport(_)));
+                        // A spawned task runs only after the current-thread
+                        // runtime reaches the retry wait.
+                        tokio::spawn(async move {
+                            fs::write(marker, "retry delay").unwrap();
+                        });
+                        Err(Report::new(error))
+                    }
+                })
+                .await
+                .unwrap_err();
+                assert!(matches!(
+                    error.downcast_ref::<upload::UploadError>(),
+                    Some(upload::UploadError::Cancelled)
+                ));
+                assert_eq!(attempts, 1);
+                if phase == "setup" {
+                    let pid = fs::read_to_string(std::env::var_os(PID_ENV).unwrap())
+                        .unwrap()
+                        .parse::<i32>()
+                        .unwrap();
+                    tokio::time::timeout(Duration::from_millis(750), async {
+                        while nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok()
+                        {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await
+                    .expect("cancelled probe must be terminated and reaped");
+                }
+            });
+            return;
+        }
+
+        for phase in ["retry delay", "setup"] {
+            let temporary = tempfile::tempdir().unwrap();
+            let marker = temporary.path().join("ready");
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "ssh::tests::upload_cancellation_covers_retry_delay_and_setup",
+                    "--nocapture",
+                ])
+                .env(PHASE_ENV, phase)
+                .env(MARKER_ENV, &marker)
+                .env(PID_ENV, temporary.path().join("probe-pid"))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null());
+            if phase == "setup" {
+                let ssh = temporary.path().join("ssh");
+                fs::write(
+                    &ssh,
+                    "#!/bin/sh\n\
+                     printf '%s' \"$$\" > \"$OPENSHELL_UPLOAD_CANCEL_PROBE_PID\"\n\
+                     printf setup > \"$OPENSHELL_UPLOAD_CANCEL_MARKER\"\n\
+                     exec sleep 60\n",
+                )
+                .unwrap();
+                fs::set_permissions(ssh, fs::Permissions::from_mode(0o755)).unwrap();
+                let mut path = temporary.path().as_os_str().to_os_string();
+                path.push(":");
+                path.push(std::env::var_os("PATH").unwrap_or_default());
+                command.env("PATH", path);
+            }
+            let mut probe = Probe(command.spawn().unwrap());
+            // Reaching the phase includes re-executing this test binary, which
+            // can take seconds on a loaded runner; this only catches a hang.
+            let deadline = Instant::now() + Duration::from_mins(1);
+            while !fs::read_to_string(&marker).is_ok_and(|ready| ready == phase) {
+                assert!(probe.0.try_wait().unwrap().is_none(), "probe exited early");
+                assert!(Instant::now() < deadline, "probe did not reach {phase}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(probe.0.id().cast_signed()),
+                Signal::SIGINT,
+            )
+            .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(1);
+            loop {
+                if let Some(status) = probe.0.try_wait().unwrap() {
+                    assert!(status.success(), "upload cancellation failed: {status}");
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "cancellation waited through {phase}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
     }
 
     #[test]
@@ -2331,6 +3201,11 @@ mod tests {
 
     #[test]
     fn connect_retry_filter_rejects_authentication_failures() {
+        let denied = Report::new(SshAdmissionError::Rpc(tonic::Status::permission_denied(
+            "connection unavailable",
+        )));
+        assert!(!connect_error_is_retryable(&denied));
+        assert!(!sync_error_is_retryable(&denied));
         let transient = miette::miette!("transport error: connection reset by peer");
         assert!(connect_error_is_retryable(&transient));
 
@@ -2355,68 +3230,187 @@ mod tests {
     }
 
     #[test]
-    #[allow(unsafe_code)] // Test-only: env vars require unsafe in Rust 2024.
     fn install_ssh_config_adds_include_once_and_updates_managed_file() {
-        let _guard = TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let home = tempfile::tempdir().unwrap();
         let xdg = tempfile::tempdir().unwrap();
-        let old_home = std::env::var("HOME").ok();
-        let old_xdg = std::env::var("XDG_CONFIG_HOME").ok();
-        unsafe {
-            std::env::set_var("HOME", home.path());
-            std::env::set_var("XDG_CONFIG_HOME", xdg.path());
-        }
 
-        let ssh_dir = home.path().join(".ssh");
-        fs::create_dir_all(&ssh_dir).unwrap();
-        let user_config = ssh_dir.join("config");
-        fs::write(&user_config, "Host personal\n    HostName example.com\n").unwrap();
+        Environment::new()
+            .set("HOME", home.path())
+            .set("XDG_CONFIG_HOME", xdg.path())
+            .run(|| {
+                let home = PathBuf::from(std::env::var_os("HOME").unwrap());
 
-        let managed_path = install_ssh_config("openshell", "demo", "default").unwrap();
-        install_ssh_config("openshell", "demo", "default").unwrap();
+                let ssh_dir = home.join(".ssh");
+                fs::create_dir_all(&ssh_dir).unwrap();
+                let user_config = ssh_dir.join("config");
+                fs::write(&user_config, "Host personal\n    HostName example.com\n").unwrap();
 
-        let main_contents = fs::read_to_string(&user_config).unwrap();
-        assert!(main_contents.contains("Host personal"));
-        assert_eq!(main_contents.matches("Include ").count(), 1);
-        assert!(main_contents.contains(&render_include_line(&managed_path)));
-        let include_idx = main_contents.find("Include ").unwrap();
-        let host_idx = main_contents.find("Host personal").unwrap();
-        assert!(include_idx < host_idx);
+                let managed_path = install_ssh_config("openshell", "demo", "default").unwrap();
+                install_ssh_config("openshell", "demo", "default").unwrap();
 
-        let managed_contents = fs::read_to_string(&managed_path).unwrap();
-        assert_eq!(
-            managed_contents
-                .matches("Host openshell-demo.default")
-                .count(),
-            1
-        );
-        assert!(managed_contents.contains("ProxyCommand"));
+                let main_contents = fs::read_to_string(&user_config).unwrap();
+                assert!(main_contents.contains("Host personal"));
+                assert_eq!(main_contents.matches("Include ").count(), 1);
+                assert!(main_contents.contains(&render_include_line(&managed_path)));
+                let include_idx = main_contents.find("Include ").unwrap();
+                let host_idx = main_contents.find("Host personal").unwrap();
+                assert!(include_idx < host_idx);
 
-        unsafe {
-            match old_home {
-                Some(val) => std::env::set_var("HOME", val),
-                None => std::env::remove_var("HOME"),
-            }
-            match old_xdg {
-                Some(val) => std::env::set_var("XDG_CONFIG_HOME", val),
-                None => std::env::remove_var("XDG_CONFIG_HOME"),
-            }
-        }
+                let managed_contents = fs::read_to_string(&managed_path).unwrap();
+                assert_eq!(
+                    managed_contents
+                        .matches("Host openshell-demo.default")
+                        .count(),
+                    1
+                );
+                assert!(managed_contents.contains("ProxyCommand"));
+            });
     }
 
     #[test]
-    fn render_ssh_config_includes_workspace_in_proxy_command() {
-        let config = render_ssh_config("my-gw", "demo", "beta");
-        assert!(
-            config.contains("Host openshell-demo.beta"),
-            "host alias should be workspace-qualified: {config}"
+    fn install_ssh_config_replaces_the_entries_an_earlier_release_wrote() {
+        let home = tempfile::tempdir().unwrap();
+        let xdg = tempfile::tempdir().unwrap();
+        let earlier = |gateway, name| {
+            earlier_release_ssh_config("/opt/open shell/openshell", gateway, name, "beta")
+        };
+        // Not replaced: an entry with an option the user added, and one from
+        // before workspaces.
+        let kept = [
+            earlier("my-gw", "edited").replace("    LogLevel", "    ForwardAgent no\n    LogLevel"),
+            earlier("my-gw", "old")
+                .replace("openshell-old.beta", "openshell-old")
+                .replace(" --workspace beta", ""),
+        ]
+        .concat();
+        let added_after = "    LocalForward 3000 localhost:3000\n";
+
+        Environment::new()
+            .set("HOME", home.path())
+            .set("XDG_CONFIG_HOME", xdg.path())
+            .run(|| {
+                let managed = openshell_ssh_config_path().unwrap();
+                fs::create_dir_all(managed.parent().unwrap()).unwrap();
+                let written = [
+                    kept.as_str(),
+                    // Copied from a release, so the text compared against stays true to it.
+                    "Host openshell-one.beta\n    User sandbox\n    StrictHostKeyChecking no\n    UserKnownHostsFile /dev/null\n    GlobalKnownHostsFile /dev/null\n    LogLevel ERROR\n    ServerAliveInterval 15\n    ServerAliveCountMax 3\n    ProxyCommand '/opt/open shell/openshell' ssh-proxy --gateway-name 'my gw' --name one --workspace beta\n",
+                    added_after,
+                    &earlier("my-gw", "two"),
+                ];
+                fs::write(&managed, written.concat()).unwrap();
+
+                install_ssh_config("my-gw", "demo", "default").unwrap();
+
+                let installed = fs::read_to_string(&managed).unwrap();
+                let expected = [
+                    kept.as_str(),
+                    &render_ssh_config("my gw", "one", "beta").unwrap(),
+                    added_after,
+                    &render_ssh_config("my-gw", "two", "beta").unwrap(),
+                    "\n",
+                    &render_ssh_config("my-gw", "demo", "default").unwrap(),
+                ];
+                assert_eq!(installed, expected.concat());
+                install_ssh_config("my-gw", "demo", "default").unwrap();
+                assert_eq!(fs::read_to_string(&managed).unwrap(), installed);
+            });
+    }
+
+    #[test]
+    fn stale_ssh_config_warning_names_the_gateway_and_workspace_of_the_entry() {
+        assert_eq!(
+            stale_ssh_config_warning("my gw", "beta", "demo"),
+            "openshell: warning: this SSH config entry for sandbox 'demo' (workspace 'beta') predates host-key verification, so the SSH host key is NOT verified.\n\
+             Regenerate it: openshell -g 'my gw' --workspace beta sandbox connect demo --editor vscode\n\
+             Or replace the entry with the output of: openshell -g 'my gw' --workspace beta sandbox ssh-config demo"
         );
         assert!(
-            config.contains("--workspace beta"),
-            "ProxyCommand should include --workspace: {config}"
+            stale_ssh_config_warning("https://gw.example.com", "beta", "demo").contains(
+                "Regenerate it: openshell --gateway-endpoint 'https://gw.example.com' --workspace beta sandbox connect demo"
+            )
         );
+    }
+
+    /// `ssh` resolves the rendered block to the intended options, also when
+    /// the pin path needs quoting and a later block enables connection sharing.
+    #[cfg(unix)]
+    #[test]
+    fn rendered_ssh_config_makes_ssh_trust_only_the_pin() {
+        let home = tempfile::tempdir().unwrap();
+        crate::test_utils::with_tmp_xdg(&home.path().join("o'brien config home"), |config_home| {
+            let known_hosts = config_home
+                .join("openshell/known_hosts/my-gw/openshell-demo.beta")
+                .display()
+                .to_string();
+            let config = config_home.join("rendered_ssh_config");
+            fs::create_dir_all(config_home).unwrap();
+            let user_sharing = format!(
+                "Host *\n    ControlMaster auto\n    ControlPath \"{}/mux-%C\"\n    ControlPersist yes\n",
+                config_home.display()
+            );
+            fs::write(
+                &config,
+                render_ssh_config("my-gw", "demo", "beta").unwrap() + &user_sharing,
+            )
+            .unwrap();
+
+            let output = Command::new("ssh")
+                .arg("-F")
+                .arg(&config)
+                .args(["-G", "openshell-demo.beta"])
+                .output()
+                .unwrap();
+            let effective = String::from_utf8(output.stdout).unwrap();
+
+            assert_only_the_pin_is_trusted(
+                &effective,
+                Path::new(&known_hosts),
+                "openshell-demo.beta",
+            );
+            assert_connection_sharing_disabled(&effective);
+            let proxy_command = effective
+                .lines()
+                .find_map(|line| line.strip_prefix("proxycommand "))
+                .unwrap();
+            assert!(
+                proxy_command.ends_with(&format!(
+                    " ssh-proxy --gateway-name my-gw --name demo --workspace beta --known-hosts {}",
+                    shell_escape(&known_hosts)
+                )),
+                "{proxy_command}"
+            );
+        });
+    }
+
+    #[test]
+    fn ssh_config_only_saves_direct_http_origins() {
+        for scheme in ["http", "https", "HTTP", "HtTpS"] {
+            for suffix in [
+                "user:pw@gw",
+                "gw/private/..",
+                "gw/?key=value",
+                "gw/#private",
+                "gw\\private",
+            ] {
+                let endpoint = format!("{scheme}://{suffix}");
+                let err = render_ssh_config(&endpoint, "demo", "beta").unwrap_err();
+                assert!(!err.to_string().contains(&endpoint));
+            }
+            let endpoint = format!("{scheme}://[::1]:8443/");
+            let config = render_ssh_config(&endpoint, "demo", "beta").unwrap();
+            assert!(config.contains(&format!(
+                "--server {}",
+                shell_escape(&endpoint.to_ascii_lowercase())
+            )));
+        }
+        for endpoint in [
+            " https://user:pw@gw",
+            "unknown://user:pw@gw",
+            "https:/private",
+        ] {
+            assert!(render_ssh_config(endpoint, "demo", "beta").is_err());
+        }
     }
 
     #[test]
@@ -2470,9 +3464,11 @@ mod tests {
         assert_eq!(forward_probe_host(&loopback), "127.0.0.1");
     }
 
+    /// Resolve `ssh -G` for `command`'s arguments against a user config that
+    /// enables connection sharing and forking for the host `sandbox`. `extra_args`
+    /// supplies the host and, for the forking option, `-N`, when `command` lacks them.
     #[cfg(unix)]
-    #[test]
-    fn forward_ssh_command_overrides_user_multiplexing_and_forking() {
+    fn effective_ssh_config(command: &Command, extra_args: &[&str]) -> String {
         let _guard = TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2481,22 +3477,20 @@ mod tests {
         fs::write(
             &config,
             format!(
-                "Host sandbox\n  ControlMaster auto\n  ControlPath {}/mux-%C\n  ControlPersist yes\n  ForkAfterAuthentication yes\n",
-                dir.path().display()
+                "Host sandbox\n  ControlMaster auto\n  ControlPath {dir}/mux-%C\n  ControlPersist yes\n  ForkAfterAuthentication yes\n  \
+                 StrictHostKeyChecking no\n  UserKnownHostsFile /dev/null\n  GlobalKnownHostsFile {dir}/global_known_hosts\n  \
+                 HostKeyAlias another-host\n  HostKeyAlgorithms rsa-sha2-512\n  VerifyHostKeyDNS yes\n  UpdateHostKeys yes\n",
+                dir = dir.path().display()
             ),
         )
         .unwrap();
 
-        let forward = ssh_forward_command(
-            "openshell ssh-proxy --sandbox demo",
-            "sandbox-id",
-            &ForwardSpec::new(18080),
-        );
         let output = Command::new("ssh")
             .arg("-F")
             .arg(&config)
             .arg("-G")
-            .args(forward.get_args())
+            .args(command.get_args())
+            .args(extra_args)
             .output()
             .unwrap();
         assert!(
@@ -2504,19 +3498,78 @@ mod tests {
             "ssh -G failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let effective = String::from_utf8(output.stdout).unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    #[cfg(unix)]
+    fn assert_connection_sharing_disabled(effective: &str) {
         assert!(effective.lines().any(|line| line == "controlmaster false"));
         assert!(effective.lines().any(|line| line == "controlpersist no"));
-        assert!(
-            effective
-                .lines()
-                .any(|line| line == "forkafterauthentication no")
-        );
         assert!(
             !effective
                 .lines()
                 .any(|line| { line.starts_with("controlpath ") && line != "controlpath none" })
         );
+    }
+
+    #[cfg(unix)]
+    fn assert_only_the_pin_is_trusted(effective: &str, known_hosts: &Path, alias: &str) {
+        for option in [
+            "stricthostkeychecking true",
+            &format!("userknownhostsfile {}", known_hosts.display()),
+            "globalknownhostsfile /dev/null",
+            &format!("hostkeyalias {alias}"),
+            "hostkeyalgorithms ssh-ed25519",
+            "verifyhostkeydns false",
+            "updatehostkeys false",
+        ] {
+            assert!(effective.lines().any(|line| line == option), "{option}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_base_command_overrides_user_connection_sharing_and_host_key_trust() {
+        for directory in [
+            "known_hosts",
+            "known hosts",
+            "o'brien known=hosts",
+            "100% #1",
+        ] {
+            let (proxy, known_hosts) = pinned_proxy(directory);
+            let effective = effective_ssh_config(&ssh_base_command(&proxy), &["-N", "sandbox"]);
+            assert_connection_sharing_disabled(&effective);
+            assert_only_the_pin_is_trusted(&effective, &known_hosts, "openshell-demo.default");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn forward_ssh_command_overrides_user_multiplexing_and_forking() {
+        let (proxy, _) = pinned_proxy("known_hosts");
+        let forward = ssh_forward_command(&proxy, "sandbox-id", &ForwardSpec::new(18080));
+        let effective = effective_ssh_config(&forward, &[]);
+        assert_connection_sharing_disabled(&effective);
+        assert!(
+            effective
+                .lines()
+                .any(|line| line == "forkafterauthentication no")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn upload_ssh_command_overrides_user_multiplexing_and_forking() {
+        let upload = ssh_upload_command(&pinned_proxy("known_hosts").0);
+        let effective = effective_ssh_config(&upload, &[]);
+        assert_connection_sharing_disabled(&effective);
+        for expected in [
+            "forkafterauthentication no",
+            "requesttty false",
+            "sessiontype subsystem",
+        ] {
+            assert!(effective.lines().any(|line| line == expected), "{expected}");
+        }
     }
 
     #[tokio::test]
@@ -2551,97 +3604,76 @@ mod tests {
     }
 
     #[test]
-    #[allow(unsafe_code)] // Test-only: env vars require unsafe in Rust 2024.
     fn track_background_forward_or_cleanup_runs_cleanup_when_pidfile_write_fails() {
-        let _guard = TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tmp = tempfile::tempdir().unwrap();
         // Make forward PID-file writes fail with ENOTDIR after listener readiness.
         let blocking_file = tmp.path().join("not-a-dir");
         fs::write(&blocking_file, b"x").unwrap();
-        let old_xdg = std::env::var("XDG_CONFIG_HOME").ok();
-        unsafe {
-            std::env::set_var("XDG_CONFIG_HOME", &blocking_file);
-        }
 
-        let mut cleaned_up = false;
-        let result = track_background_forward_or_cleanup(
-            "default",
-            "demo",
-            8080,
-            4242,
-            "sbx-1",
-            "127.0.0.1",
-            || {
-                cleaned_up = true;
-            },
-        );
+        Environment::new()
+            .set("XDG_CONFIG_HOME", &blocking_file)
+            .run(|| {
+                let mut cleaned_up = false;
+                let result = track_background_forward_or_cleanup(
+                    "default",
+                    "demo",
+                    8080,
+                    4242,
+                    "sbx-1",
+                    "127.0.0.1",
+                    || {
+                        cleaned_up = true;
+                    },
+                );
 
-        unsafe {
-            match old_xdg {
-                Some(val) => std::env::set_var("XDG_CONFIG_HOME", val),
-                None => std::env::remove_var("XDG_CONFIG_HOME"),
-            }
-        }
-
-        assert!(
-            result.is_err(),
-            "PID-file write failure must surface as an error"
-        );
-        assert!(
-            cleaned_up,
-            "the owned SSH child must be cleaned up when tracking fails so no \
+                assert!(
+                    result.is_err(),
+                    "PID-file write failure must surface as an error"
+                );
+                assert!(
+                    cleaned_up,
+                    "the owned SSH child must be cleaned up when tracking fails so no \
              reachable-but-untracked forward is left running"
-        );
+                );
+            });
     }
 
     #[test]
-    #[allow(unsafe_code)] // Test-only: env vars require unsafe in Rust 2024.
     fn track_background_forward_or_cleanup_tracks_pid_without_cleanup_on_success() {
-        let _guard = TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tmp = tempfile::tempdir().unwrap();
-        let old_xdg = std::env::var("XDG_CONFIG_HOME").ok();
-        unsafe {
-            std::env::set_var("XDG_CONFIG_HOME", tmp.path());
-        }
 
-        let mut cleaned_up = false;
-        let result = track_background_forward_or_cleanup(
-            "default",
-            "demo",
-            8080,
-            4242,
-            "sbx-1",
-            "127.0.0.1",
-            || {
-                cleaned_up = true;
-            },
-        );
-        let pid_file_exists = openshell_core::forward::forward_pid_path("default", "demo", 8080)
-            .is_ok_and(|path| path.exists());
+        Environment::new()
+            .set("XDG_CONFIG_HOME", tmp.path())
+            .run(|| {
+                let mut cleaned_up = false;
+                let result = track_background_forward_or_cleanup(
+                    "default",
+                    "demo",
+                    8080,
+                    4242,
+                    "sbx-1",
+                    "127.0.0.1",
+                    || {
+                        cleaned_up = true;
+                    },
+                );
+                let pid_file_exists =
+                    openshell_core::forward::forward_pid_path("default", "demo", 8080)
+                        .is_ok_and(|path| path.exists());
 
-        unsafe {
-            match old_xdg {
-                Some(val) => std::env::set_var("XDG_CONFIG_HOME", val),
-                None => std::env::remove_var("XDG_CONFIG_HOME"),
-            }
-        }
-
-        assert!(
-            result.is_ok(),
-            "a writable PID directory must track successfully"
-        );
-        assert!(
-            pid_file_exists,
-            "successful tracking must persist a PID file"
-        );
-        assert!(
-            !cleaned_up,
-            "successful tracking must not terminate the forward process"
-        );
+                assert!(
+                    result.is_ok(),
+                    "a writable PID directory must track successfully"
+                );
+                assert!(
+                    pid_file_exists,
+                    "successful tracking must persist a PID file"
+                );
+                assert!(
+                    !cleaned_up,
+                    "successful tracking must not terminate the forward process"
+                );
+            });
     }
 
     #[test]
@@ -2683,6 +3715,30 @@ mod tests {
         assert_eq!(lexical_clean_absolute_path(""), None);
         assert_eq!(lexical_clean_absolute_path("sandbox/a"), None);
         assert_eq!(lexical_clean_absolute_path("./a"), None);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn resolve_probe_command_is_posix_and_resolves_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::write(root.join("-f"), "x").unwrap();
+        std::os::unix::fs::symlink(root.join("-f"), root.join("link")).unwrap();
+        let run = |path: &str| {
+            let output = Command::new("sh")
+                .arg("-c")
+                .arg(resolve_probe_command(path))
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let cwd = format!("{}\n", root.display());
+        assert!(!resolve_probe_command("a").contains(" -e --"));
+        assert_eq!(run("link"), format!("{cwd}{}/-f\n", root.display()));
+        assert_eq!(run("-f"), format!("{cwd}{}/-f\n", root.display()));
+        assert_eq!(run("missing"), cwd);
     }
 
     #[test]
@@ -2934,6 +3990,322 @@ mod tests {
         let meta = fs::symlink_metadata(&final_path).expect("stat final");
         assert!(meta.is_file());
         assert_eq!(fs::read(&final_path).expect("read final"), b"trust me");
+    }
+
+    #[cfg(unix)]
+    fn run_upload_shell(
+        command: &str,
+        workdir: &Path,
+        archive: Option<&[u8]>,
+    ) -> std::process::Output {
+        let mut child = Command::new("sh")
+            .args(["-c", command])
+            .current_dir(workdir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start upload shell");
+        let write_result = child
+            .stdin
+            .take()
+            .map(|mut stdin| stdin.write_all(archive.unwrap_or_default()));
+        let output = child.wait_with_output().expect("wait for upload shell");
+        if output.status.success() {
+            write_result.unwrap().expect("write upload archive");
+        }
+        output
+    }
+
+    #[cfg(unix)]
+    fn prepare_file_upload_command(
+        local_path: &Path,
+        dest: &str,
+        workdir: &Path,
+    ) -> (String, Vec<u8>) {
+        let basename = local_path.file_name().expect("source basename");
+        let (directory, tar_name, expected) = if file_upload_destination_needs_probe(dest) {
+            let probe = run_upload_shell(&build_upload_destination_probe_cmd(dest), workdir, None);
+            assert!(
+                probe.status.success(),
+                "destination probe failed: {}",
+                String::from_utf8_lossy(&probe.stderr)
+            );
+            let kind = parse_upload_destination_kind(
+                &decode_ssh_probe_stdout(probe.stdout).expect("decode probe"),
+            )
+            .expect("destination kind");
+            let (directory, tar_name) = resolve_file_upload_destination(dest, basename, kind);
+            (directory, tar_name, Some((dest, kind)))
+        } else {
+            (dest, basename.to_os_string(), None)
+        };
+        let mut archive = Vec::new();
+        write_upload_archive(
+            &mut archive,
+            UploadSource::SinglePath {
+                local_path: local_path.to_path_buf(),
+                tar_name,
+            },
+        )
+        .expect("write upload archive");
+        (build_upload_extract_cmd(directory, expected), archive)
+    }
+
+    #[cfg(unix)]
+    fn upload_file_locally(local_path: &Path, dest: &str, workdir: &Path) {
+        let (command, archive) = prepare_file_upload_command(local_path, dest, workdir);
+        let output = run_upload_shell(&command, workdir, Some(&archive));
+        assert!(
+            output.status.success(),
+            "upload failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn upload_into_existing_empty_directory_preserves_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("config.json");
+        fs::write(&source, b"configuration").unwrap();
+        let directory = tmp.path().join("gym");
+        fs::create_dir(&directory).unwrap();
+
+        upload_file_locally(&source, directory.to_str().unwrap(), tmp.path());
+
+        assert!(directory.is_dir(), "upload replaced the existing directory");
+        assert_eq!(
+            fs::read(directory.join("config.json")).unwrap(),
+            b"configuration"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn upload_preserves_nonempty_directory_and_directory_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("config.json");
+        fs::write(&source, b"configuration").unwrap();
+        let directory = tmp.path().join("gym");
+        fs::create_dir(&directory).unwrap();
+        fs::write(directory.join("keep.txt"), b"keep").unwrap();
+        let link = tmp.path().join("linked-gym");
+        std::os::unix::fs::symlink("gym", &link).unwrap();
+
+        for destination in [&directory, &link] {
+            upload_file_locally(&source, destination.to_str().unwrap(), tmp.path());
+            assert_eq!(
+                fs::read(directory.join("config.json")).unwrap(),
+                b"configuration"
+            );
+            assert_eq!(fs::read(directory.join("keep.txt")).unwrap(), b"keep");
+        }
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("gym"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn upload_retains_file_renames_overwrites_and_trailing_slash_placement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("config.json");
+        fs::write(&source, b"configuration").unwrap();
+        fs::write(tmp.path().join("existing.json"), b"old").unwrap();
+        for dest in ["missing/renamed.json", "existing.json", "bare-name"] {
+            upload_file_locally(&source, dest, tmp.path());
+            assert_eq!(fs::read(tmp.path().join(dest)).unwrap(), b"configuration");
+        }
+        upload_file_locally(&source, "new-directory/", tmp.path());
+        assert_eq!(
+            fs::read(tmp.path().join("new-directory/config.json")).unwrap(),
+            b"configuration"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn upload_preserves_dangling_source_symlink_and_replaces_dangling_destination() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source-link");
+        std::os::unix::fs::symlink("missing-target", &source).unwrap();
+        let directory = tmp.path().join("gym");
+        fs::create_dir(&directory).unwrap();
+        upload_file_locally(&source, "gym", tmp.path());
+        assert_eq!(
+            fs::read_link(directory.join("source-link")).unwrap(),
+            Path::new("missing-target")
+        );
+
+        let regular_source = tmp.path().join("config.json");
+        fs::write(&regular_source, b"configuration").unwrap();
+        let dangling_dest = tmp.path().join("dangling-dest");
+        std::os::unix::fs::symlink("missing-target", &dangling_dest).unwrap();
+        upload_file_locally(&regular_source, "dangling-dest", tmp.path());
+        assert!(fs::symlink_metadata(&dangling_dest).unwrap().is_file());
+        assert_eq!(fs::read(&dangling_dest).unwrap(), b"configuration");
+        assert!(!tmp.path().join("missing-target").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn upload_quotes_shell_metacharacters_and_leading_dashes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("config '$(touch source-injected)'\n.json");
+        fs::write(&source, b"configuration").unwrap();
+        let dest = "-gym '$(touch destination-injected)'\n";
+        let directory = tmp.path().join(dest);
+        fs::create_dir(&directory).unwrap();
+
+        upload_file_locally(&source, dest, tmp.path());
+        assert_eq!(
+            fs::read(directory.join(source.file_name().unwrap())).unwrap(),
+            b"configuration"
+        );
+        assert!(!tmp.path().join("source-injected").exists());
+        assert!(!tmp.path().join("destination-injected").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn upload_probe_rejects_invalid_parents_instead_of_reporting_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("file-parent"), b"keep").unwrap();
+        std::os::unix::fs::symlink("missing-parent", tmp.path().join("link-parent")).unwrap();
+        for dest in [
+            "file-parent/child",
+            "file-parent/nested/child",
+            "link-parent/child",
+        ] {
+            let output =
+                run_upload_shell(&build_upload_destination_probe_cmd(dest), tmp.path(), None);
+            assert!(!output.status.success(), "invalid parent accepted: {dest}");
+            assert!(
+                output.stdout.is_empty(),
+                "probe must not emit missing on failure"
+            );
+            assert!(String::from_utf8_lossy(&output.stderr).contains("parent is not a directory"));
+        }
+        assert!(parse_upload_destination_kind("").is_err());
+        assert!(parse_upload_destination_kind("directory\nunexpected").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn upload_probe_rejects_unsearchable_parent_instead_of_reporting_missing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("private");
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o600)).unwrap();
+        // Root can search this directory despite its mode, so run the denial
+        // assertion only when the test process is subject to these permissions.
+        let can_search = run_upload_shell("test -x private", tmp.path(), None)
+            .status
+            .success();
+        let output = run_upload_shell(
+            &build_upload_destination_probe_cmd("private/nested/config.json"),
+            tmp.path(),
+            None,
+        );
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        if !can_search {
+            assert!(!output.status.success());
+            assert!(output.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("cannot inspect"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn upload_rejects_detected_destination_type_changes_before_extraction() {
+        for initial_kind in [
+            UploadDestinationKind::Missing,
+            UploadDestinationKind::File,
+            UploadDestinationKind::Directory,
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let source = tmp.path().join("config.json");
+            fs::write(&source, b"configuration").unwrap();
+            let destination = tmp.path().join("destination");
+            match initial_kind {
+                UploadDestinationKind::Directory => fs::create_dir(&destination).unwrap(),
+                UploadDestinationKind::File => fs::write(&destination, b"old").unwrap(),
+                UploadDestinationKind::Missing => {}
+            }
+            let (command, archive) =
+                prepare_file_upload_command(&source, "destination", tmp.path());
+            if initial_kind == UploadDestinationKind::Directory {
+                fs::remove_dir(&destination).unwrap();
+                fs::write(&destination, b"replacement").unwrap();
+            } else {
+                if initial_kind == UploadDestinationKind::File {
+                    fs::remove_file(&destination).unwrap();
+                }
+                fs::create_dir(&destination).unwrap();
+                fs::write(destination.join("keep.txt"), b"keep").unwrap();
+            }
+            let output = run_upload_shell(&command, tmp.path(), Some(&archive));
+            assert_eq!(
+                output.status.code(),
+                Some(openshell_core::upload::DESTINATION_CHANGED_EXIT_CODE)
+            );
+            assert!(String::from_utf8_lossy(&output.stderr).contains("changed type"));
+            if initial_kind == UploadDestinationKind::Directory {
+                assert_eq!(fs::read(&destination).unwrap(), b"replacement");
+            } else {
+                assert_eq!(fs::read(destination.join("keep.txt")).unwrap(), b"keep");
+                assert!(!destination.join("config.json").exists());
+            }
+        }
+        assert!(!sync_error_is_retryable(&miette::miette!(
+            "upload destination changed type before extraction; retry the upload"
+        )));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn upload_file_list_keeps_selection_and_directory_prefix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("selected.json"), b"selected").unwrap();
+        fs::write(source.join("ignored.json"), b"ignored").unwrap();
+        let mut archive = Vec::new();
+        write_upload_archive(
+            &mut archive,
+            UploadSource::FileList {
+                base_dir: source,
+                files: vec!["selected.json".into()],
+                archive_prefix: Some("source".into()),
+            },
+        )
+        .unwrap();
+        let output = run_upload_shell(
+            &build_upload_extract_cmd("destination", None),
+            tmp.path(),
+            Some(&archive),
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            fs::read(tmp.path().join("destination/source/selected.json")).unwrap(),
+            b"selected"
+        );
+        assert!(!tmp.path().join("destination/source/ignored.json").exists());
+    }
+
+    #[test]
+    fn upload_destination_probe_preserves_explicit_directory_and_top_level_rules() {
+        for path in ["/sandbox", "/sandbox/", "relative/", "/"] {
+            assert!(!file_upload_destination_needs_probe(path), "{path}");
+        }
+        for path in ["/sandbox/config.json", "relative", ".", "nested/directory"] {
+            assert!(file_upload_destination_needs_probe(path), "{path}");
+        }
     }
 
     #[test]

@@ -6,8 +6,13 @@ on:
 permissions:
   contents: read
 
+# Labeling a PR with anything but test:windows starts a run that skips every
+# job. Give that run its own group so it cannot cancel a real one.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: >-
+    ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{
+    github.event.action == 'labeled' && github.event.label.name != 'test:windows'
+    && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 
 env:
@@ -66,6 +71,7 @@ jobs:
       - name: Configure GHA sccache backend
         uses: mozilla-actions/sccache-action@9e7fa8a12102821edf02ca5dbea1acd0f89a2696 # v0.0.10
       - name: Isolate Rust toolchains
+        shell: pwsh
         # rust-cache hashes every installed toolchain, including unused runner defaults.
         run: '"RUSTUP_HOME=$env:RUNNER_TEMP/openshell-rustup" >> $env:GITHUB_ENV'
       - name: Install Rust toolchain
@@ -80,7 +86,7 @@ jobs:
       - name: Install cargo-nextest
         run: mise install --locked github:nextest-rs/nextest
       - name: Cache Rust target and registry
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        uses: Swatinem/rust-cache@6a7bc3ebce750e0a16a430dd57485acfdb38b05f
         env:
           # Keep rust-cache's cargo metadata calls independent of the compiler
           # wrapper; build steps still inherit sccache from the job.
@@ -132,6 +138,7 @@ jobs:
       - name: Configure GHA sccache backend
         uses: mozilla-actions/sccache-action@9e7fa8a12102821edf02ca5dbea1acd0f89a2696 # v0.0.10
       - name: Isolate Rust toolchains
+        shell: pwsh
         run: '"RUSTUP_HOME=$env:RUNNER_TEMP/openshell-rustup" >> $env:GITHUB_ENV'
       - name: Install Rust toolchain
         run: |
@@ -142,7 +149,7 @@ jobs:
       - name: Install cargo-nextest
         run: mise install --locked github:nextest-rs/nextest
       - name: Cache Rust target and registry
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        uses: Swatinem/rust-cache@6a7bc3ebce750e0a16a430dd57485acfdb38b05f
         env:
           RUSTC_WRAPPER: ""
         with:
@@ -190,6 +197,7 @@ jobs:
       - name: Configure GHA sccache backend
         uses: mozilla-actions/sccache-action@9e7fa8a12102821edf02ca5dbea1acd0f89a2696 # v0.0.10
       - name: Isolate Rust toolchains
+        shell: pwsh
         run: '"RUSTUP_HOME=$env:RUNNER_TEMP/openshell-rustup" >> $env:GITHUB_ENV'
       - name: Install Rust toolchain
         run: |
@@ -197,7 +205,7 @@ jobs:
           rustup toolchain install
           rustup target add ${{ matrix.rust_target }}
       - name: Cache Rust target and registry
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        uses: Swatinem/rust-cache@6a7bc3ebce750e0a16a430dd57485acfdb38b05f
         env:
           RUSTC_WRAPPER: ""
         with:

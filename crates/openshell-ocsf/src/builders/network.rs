@@ -3,7 +3,7 @@
 
 //! Builder for Network Activity [4001] events.
 
-use crate::builders::EventContext;
+use crate::builders::ContextRef;
 use crate::enums::{ActionId, ActivityId, DispositionId, SeverityId, StatusId};
 use crate::events::base_event::BaseEventData;
 use crate::events::{NetworkActivityEvent, OcsfEvent};
@@ -11,7 +11,7 @@ use crate::objects::{Actor, ConnectionInfo, Endpoint, FirewallRule};
 
 /// Builder for Network Activity [4001] events.
 pub struct NetworkActivityBuilder<'a, EndpointState = MissingNetworkEndpoint> {
-    ctx: &'a EventContext,
+    ctx: ContextRef<'a>,
     activity: ActivityId,
     activity_name: Option<String>,
     action: Option<ActionId>,
@@ -44,23 +44,14 @@ impl<'a> NetworkActivityBuilder<'a, MissingNetworkEndpoint> {
     /// it can be built.
     ///
     /// ```compile_fail
-    /// use openshell_ocsf::{EventContext, NetworkActivityBuilder};
+    /// use openshell_ocsf::NetworkActivityBuilder;
     ///
-    /// let ctx = EventContext {
-    ///     sandbox_id: String::new(),
-    ///     sandbox_name: String::new(),
-    ///     container_image: String::new(),
-    ///     hostname: String::new(),
-    ///     product_version: String::new(),
-    ///     proxy_ip: "127.0.0.1".parse().unwrap(),
-    ///     proxy_port: 3128,
-    /// };
-    /// NetworkActivityBuilder::new(&ctx).build();
+    /// NetworkActivityBuilder::new(openshell_ocsf::ctx::ctx()).build();
     /// ```
     #[must_use]
-    pub fn new(ctx: &'a EventContext) -> Self {
+    pub fn new(ctx: impl Into<ContextRef<'a>>) -> Self {
         Self {
-            ctx,
+            ctx: ctx.into(),
             activity: ActivityId::Unknown,
             activity_name: None,
             action: None,
@@ -202,26 +193,8 @@ impl<'a, EndpointState> NetworkActivityBuilder<'a, EndpointState> {
     }
 
     #[must_use]
-    pub fn activity(mut self, id: ActivityId) -> Self {
-        self.activity = id;
-        self
-    }
-
-    #[must_use]
-    pub fn action(mut self, id: ActionId) -> Self {
-        self.action = Some(id);
-        self
-    }
-
-    #[must_use]
-    pub fn disposition(mut self, id: DispositionId) -> Self {
-        self.disposition = Some(id);
-        self
-    }
-
-    #[must_use]
     pub fn actor_process(mut self, process: crate::objects::Process) -> Self {
-        self.actor = Some(Actor { process });
+        self.actor = Some(Actor::process(process));
         self
     }
 
@@ -231,24 +204,35 @@ impl<'a, EndpointState> NetworkActivityBuilder<'a, EndpointState> {
         self
     }
 
+    /// Set the firewall rule and the policy generation that evaluated it.
+    ///
+    /// Use this for allow and deny decisions so the event names the exact
+    /// policy generation, not only the rule name.
     #[must_use]
-    pub fn severity(mut self, id: SeverityId) -> Self {
-        self.severity = id;
+    pub fn firewall_rule_at_generation(
+        mut self,
+        name: &str,
+        rule_type: &str,
+        generation: u64,
+    ) -> Self {
+        self.firewall_rule =
+            Some(FirewallRule::new(name, rule_type).with_policy_generation(generation));
         self
     }
 
+    /// Set a prepared firewall rule, such as one built with
+    /// [`FirewallRule::with_policy_generation`] for a decision or without a
+    /// generation for a rejection made before policy evaluation.
     #[must_use]
-    pub fn status(mut self, id: StatusId) -> Self {
-        self.status = Some(id);
-        self
-    }
-
-    #[must_use]
-    pub fn message(mut self, msg: impl Into<String>) -> Self {
-        self.message = Some(msg.into());
+    pub fn firewall_rule_value(mut self, rule: FirewallRule) -> Self {
+        self.firewall_rule = Some(rule);
         self
     }
 }
+
+impl_activity_setter!(NetworkActivityBuilder<EndpointState>);
+impl_action_disposition_setters!(NetworkActivityBuilder<EndpointState>);
+impl_builder_setters!(NetworkActivityBuilder<EndpointState>);
 
 impl NetworkActivityBuilder<'_, HasNetworkEndpoint> {
     /// Finalize and return the `OcsfEvent`.
@@ -284,12 +268,14 @@ impl NetworkActivityBuilder<'_, HasNetworkEndpoint> {
         self.ctx
             .apply_common_fields(&mut base, self.status, self.message);
 
+        let mut actor = self.actor;
+        self.ctx.attribute_actor(&mut actor);
         OcsfEvent::NetworkActivity(NetworkActivityEvent {
             base,
             src_endpoint: self.src_endpoint,
             dst_endpoint: self.dst_endpoint,
             proxy_endpoint: Some(self.ctx.proxy_endpoint()),
-            actor: self.actor,
+            actor,
             firewall_rule: self.firewall_rule,
             connection_info: self.connection_info,
             action: self.action,
@@ -330,8 +316,33 @@ mod tests {
         assert_eq!(json["dst_endpoint"]["domain"], "api.example.com");
         assert_eq!(json["actor"]["process"]["name"], "python3");
         assert_eq!(json["firewall_rule"]["name"], "default-egress");
-        assert_eq!(json["container"]["name"], "my-sandbox");
+        assert_eq!(json["device"]["container"]["name"], "my-sandbox");
         assert_eq!(json["device"]["hostname"], "sandbox-abc123");
         assert_eq!(json["is_src_dst_assignment_known"], true);
+        assert!(
+            json["firewall_rule"].get("version").is_none(),
+            "decisions built without a generation leave firewall_rule.version unset"
+        );
+    }
+
+    #[test]
+    fn test_network_decision_records_policy_generation() {
+        let ctx = test_sandbox_context();
+        let event = NetworkActivityBuilder::new(&ctx)
+            .activity(ActivityId::Open)
+            .action(ActionId::Denied)
+            .disposition(DispositionId::Blocked)
+            .severity(SeverityId::Medium)
+            .dst_endpoint(Endpoint::from_domain("httpbin.org", 443))
+            .firewall_rule_at_generation("-", "opa", 4)
+            .message("CONNECT denied httpbin.org:443")
+            .build();
+
+        let json = event.to_json().unwrap();
+        assert_eq!(json["firewall_rule"]["name"], "-");
+        assert_eq!(json["firewall_rule"]["type"], "opa");
+        assert_eq!(json["firewall_rule"]["version"], "4");
+        openshell_ocsf_validate::validate_event(&json)
+            .unwrap_or_else(|e| panic!("firewall_rule.version must stay schema-valid: {e}"));
     }
 }

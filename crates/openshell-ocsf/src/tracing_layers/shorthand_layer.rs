@@ -7,7 +7,7 @@ use std::io::Write;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
-use chrono::Utc;
+use jiff::Timestamp;
 use tracing::Subscriber;
 use tracing_subscriber::Layer;
 use tracing_subscriber::layer::Context;
@@ -76,7 +76,7 @@ where
     fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
         let meta = event.metadata();
 
-        let ts = Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ");
+        let ts = Timestamp::now();
 
         if meta.target() == OCSF_TARGET {
             // This is an OCSF event — clone from thread-local (non-consuming)
@@ -88,7 +88,7 @@ where
                 }
                 let line = ocsf_event.format_shorthand();
                 if let Ok(mut w) = self.writer.lock() {
-                    let _ = writeln!(w, "{ts} OCSF {line}");
+                    let _ = write_record(&mut *w, format!("{ts:.3} OCSF {line}"));
                 }
             }
         } else if self.include_non_ocsf {
@@ -106,7 +106,10 @@ where
                 fields: &mut fields,
             });
             if let Ok(mut w) = self.writer.lock() {
-                let _ = writeln!(w, "{ts} {level} {target}: {message}{fields}");
+                let _ = write_record(
+                    &mut *w,
+                    format!("{ts:.3} {level} {target}: {message}{fields}"),
+                );
             }
         }
     }
@@ -186,6 +189,15 @@ impl MessageVisitor<'_> {
         let _ = write!(self.fields, " {name}={rendered}");
     }
 }
+/// Preserve one physical line for the entire rendered record, including its
+/// target and any event fields. JSON serialization handles its own escaping.
+fn write_record(writer: &mut impl Write, mut line: String) -> std::io::Result<()> {
+    if line.contains(['\r', '\n']) {
+        line = line.replace('\r', "\\r").replace('\n', "\\n");
+    }
+    line.push('\n');
+    writer.write_all(line.as_bytes())
+}
 
 impl tracing::field::Visit for MessageVisitor<'_> {
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
@@ -263,11 +275,10 @@ mod tests {
 
         let output = buffer.lock().unwrap();
         let line = String::from_utf8_lossy(&output);
-        // Should start with a timestamp like 2026-04-01T...
-        assert!(
-            line.contains('T') && line.contains('Z'),
-            "Expected timestamp in output, got: {line}"
-        );
+        let timestamp = line.split_once(' ').unwrap().0;
+        timestamp.parse::<Timestamp>().unwrap();
+        assert_eq!(timestamp.len(), 24);
+        assert!(timestamp.ends_with('Z'));
         assert!(
             line.contains("test message"),
             "Expected message, got: {line}"
@@ -391,6 +402,7 @@ mod tests {
                     profiles: vec![],
                     uid: None,
                     log_source: None,
+                    correlation_uid: None,
                 },
             );
             base.set_message(format!("severity={}", severity.label()));
@@ -437,6 +449,7 @@ mod tests {
                     profiles: vec![],
                     uid: None,
                     log_source: None,
+                    correlation_uid: None,
                 },
             );
             base.set_message(format!("severity={}", severity.label()));

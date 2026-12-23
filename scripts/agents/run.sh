@@ -13,6 +13,10 @@ AGENT_ARG="${OPENSHELL_AGENT_DIR:-}"
 GATEWAY_OVERRIDE=""
 SANDBOX_NAME_OVERRIDE=""
 SANDBOX_FROM_OVERRIDE=""
+AGENT_IMAGE=""
+K3D_CLUSTER=""
+PUBLISH_IMAGE=""
+BUILD_ONLY=0
 HARNESS_OVERRIDE="${GATOR_HARNESS:-}"
 GITHUB_PROVIDER_OVERRIDE="${GATOR_GITHUB_PROVIDER:-}"
 CODEX_PROVIDER_OVERRIDE="${GATOR_CODEX_PROVIDER:-}"
@@ -24,16 +28,21 @@ POLL_INTERVAL_OVERRIDE="${OPENSHELL_AGENT_POLL_INTERVAL_SECONDS:-}"
 MAX_TRANSIENT_FAILURES_OVERRIDE="${OPENSHELL_AGENT_MAX_TRANSIENT_FAILURES:-}"
 RESET_REFRESH="${OPENSHELL_AGENT_RESET_REFRESH:-0}"
 KEEP_SANDBOX=0
+AGENT_OPTIONS=()
 
 usage() {
     printf '%s\n' 'Usage: scripts/agents/run.sh --agent <name-or-path> [options] "agent prompt"'
     cat <<'EOF'
 
 Options:
-  --agent NAME|PATH       Agent manifest directory or name under scripts/agents/
+  --agent NAME|PATH       Agent manifest directory or name under .agents/agents/
   --gateway NAME          Gateway name to use
-  --name NAME             Sandbox name
+  --name NAME             Sandbox name (DNS-1123 label, at most 19 characters)
   --from DOCKERFILE|DIR   Local Dockerfile source for the sandbox image
+  --image IMAGE@sha256:DIGEST  Reuse a compatible tooling image; skip local build
+  --k3d-cluster NAME      Build and import into this local cluster (Kubernetes only)
+  --publish-image REGISTRY/REPOSITORY:TAG  Build/push and launch by digest
+  --build-only           Build/deliver tooling without configuring or launching an agent
   --harness NAME          Agent harness to run
   --github-provider NAME  Override the github-gator provider instance name
   --codex-provider NAME   Override the codex-gator provider instance name
@@ -42,7 +51,8 @@ Options:
   --once                  Run one bounded agent cycle
   --watch                 Keep the sandbox alive and re-run bounded cycles
   --poll-interval SECONDS Sleep duration between watch cycles
-  --reset-refresh         Replace gateway-owned refresh material from host auth before rotating
+  --option NAME=VALUE     Set a runtime option declared in the agent manifest
+  --reset-refresh         Replace refresh material from host auth (except GitHub App keys)
   --keep                  Keep the sandbox after the harness exits
   -h, --help              Show this help
 EOF
@@ -88,6 +98,28 @@ while [[ $# -gt 0 ]]; do
             HARNESS_OVERRIDE="$2"
             shift 2
             ;;
+        --image)
+            [[ $# -ge 2 ]] || fail "--image requires a value"
+            [[ -n "$2" ]] || fail "--image requires a non-empty value"
+            AGENT_IMAGE="$2"
+            shift 2
+            ;;
+        --k3d-cluster)
+            [[ $# -ge 2 ]] || fail "--k3d-cluster requires a value"
+            [[ -n "$2" ]] || fail "--k3d-cluster requires a non-empty value"
+            K3D_CLUSTER="$2"
+            shift 2
+            ;;
+        --publish-image)
+            [[ $# -ge 2 ]] || fail "--publish-image requires a value"
+            [[ -n "$2" ]] || fail "--publish-image requires a non-empty value"
+            PUBLISH_IMAGE="$2"
+            shift 2
+            ;;
+        --build-only)
+            BUILD_ONLY=1
+            shift
+            ;;
         --github-provider)
             [[ $# -ge 2 ]] || fail "--github-provider requires a value"
             GITHUB_PROVIDER_OVERRIDE="$2"
@@ -121,6 +153,11 @@ while [[ $# -gt 0 ]]; do
             POLL_INTERVAL_OVERRIDE="$2"
             shift 2
             ;;
+        --option)
+            [[ $# -ge 2 ]] || fail "--option requires NAME=VALUE"
+            AGENT_OPTIONS+=("$2")
+            shift 2
+            ;;
         --reset-refresh)
             RESET_REFRESH=1
             shift
@@ -147,15 +184,19 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -n "$AGENT_ARG" ]] || { usage >&2; exit 2; }
-[[ $# -gt 0 ]] || { usage >&2; exit 2; }
+[[ $# -gt 0 || "$BUILD_ONLY" == 1 ]] || { usage >&2; exit 2; }
 USER_PROMPT="$*"
+if [[ -n "$AGENT_IMAGE" ]]; then
+    [[ -z "$SANDBOX_FROM_OVERRIDE${GATOR_SANDBOX_FROM:-}$CODEX_LOCAL_BIN" ]] || fail "--image cannot be combined with --from, GATOR_SANDBOX_FROM, or --codex-bin"
+    [[ "$BUILD_ONLY" != 1 ]] || fail "--image cannot be combined with --build-only"
+fi
 
 case "$AGENT_ARG" in
     /*|*/*)
         AGENT_DIR="$AGENT_ARG"
         ;;
     *)
-        AGENT_DIR="$SCRIPT_DIR/$AGENT_ARG"
+        AGENT_DIR="$ROOT_DIR/.agents/agents/$AGENT_ARG"
         ;;
 esac
 
@@ -173,7 +214,8 @@ cleanup_config() {
 }
 trap cleanup_config EXIT
 
-ruby -ryaml -rshellwords - "$MANIFEST_FILE" "$HARNESS_OVERRIDE" >"$CONFIG_FILE" <<'RUBY'
+ruby -ryaml -rshellwords - "$MANIFEST_FILE" "$HARNESS_OVERRIDE" \
+    ${AGENT_OPTIONS[@]+"${AGENT_OPTIONS[@]}"} >"$CONFIG_FILE" <<'RUBY'
 manifest = YAML.load_file(ARGV[0]) || {}
 harness = ARGV[1].to_s.empty? ? manifest.dig("harness", "default").to_s : ARGV[1].to_s
 supported = manifest.dig("harness", "supported") || {}
@@ -206,6 +248,44 @@ emit_array "PROFILE_PATHS", manifest.fetch("profile_paths", [])
 
 runtime = manifest.fetch("runtime", {})
 emit "RUNTIME_MODE", runtime.fetch("mode", "once")
+
+# Runtime options are launch inputs: the manifest declares each option's
+# allowed values and default, and the sandbox receives the chosen value as
+# OPENSHELL_AGENT_OPTION_<NAME> for the {{OPTION_<NAME>}} prompt variable.
+declared_options = runtime.fetch("options", {})
+abort "runtime.options must be a mapping" unless declared_options.is_a?(Hash)
+chosen_options = {}
+ARGV.drop(2).each do |pair|
+  name, value = pair.split("=", 2)
+  abort "invalid --option '#{pair}': expected NAME=VALUE" if value.nil? || name.to_s.empty?
+  unless declared_options.key?(name)
+    abort "unknown option '#{name}' (declared: #{declared_options.keys.join(', ')})"
+  end
+  chosen_options[name] = value
+end
+def validate_option(name, spec, value)
+  values = Array(spec.fetch("values", [])).map(&:to_s)
+  minimum = spec["min_integer"]
+  pattern = spec["pattern"]
+  return if values.include?(value)
+  return if minimum && value.match?(/\A(?:0|-?[1-9][0-9]*)\z/) && value.to_i >= minimum
+  return if pattern && value.match?(/\A(?:#{pattern})\z/)
+
+  supported = values.dup
+  supported << "integer >= #{minimum}" if minimum
+  supported << "/#{pattern}/" if pattern
+  abort "unsupported value '#{value}' for option '#{name}' (supported: #{supported.join(', ')})"
+end
+resolved_options = declared_options.to_h do |name, spec|
+  abort "invalid option name '#{name}': expected [a-z][a-z0-9_]*" unless name.to_s.match?(/\A[a-z][a-z0-9_]*\z/)
+  value = chosen_options.fetch(name, spec.fetch("default").to_s)
+  if spec.key?("min_integer") && !spec["min_integer"].is_a?(Integer)
+    abort "min_integer for option '#{name}' must be an integer"
+  end
+  validate_option(name, spec, value)
+  [name, value]
+end
+emit_array "OPTION_ENV_ARGS", resolved_options.map { |name, value| "OPENSHELL_AGENT_OPTION_#{name.upcase}=#{value}" }
 emit "RUNTIME_POLL_INTERVAL_SECONDS", runtime.fetch("poll_interval_seconds", 900)
 emit "RUNTIME_MAX_TRANSIENT_FAILURES", runtime.fetch("max_transient_failures", 5)
 
@@ -216,8 +296,16 @@ settings.each_with_index do |setting, index|
   emit "SETTING_#{index}_VALUE", setting.fetch("value")
 end
 
+# A provider with "option: {NAME: VALUE}" is used only when every named
+# runtime option has that value.
 providers = manifest.fetch("providers", []).select do |provider|
-  provider["harness"].nil? || provider["harness"] == harness
+  when_options = provider.fetch("option", {})
+  when_options.each do |name, value|
+    abort "provider #{provider.fetch('id')} uses undeclared option '#{name}'" unless declared_options.key?(name)
+    validate_option(name, declared_options[name], value.to_s)
+  end
+  (provider["harness"].nil? || provider["harness"] == harness) &&
+    when_options.all? { |name, value| resolved_options[name] == value.to_s }
 end
 emit "PROVIDER_COUNT", providers.length
 providers.each_with_index do |provider, index|
@@ -235,6 +323,7 @@ providers.each_with_index do |provider, index|
     emit "#{prefix}_KIND", source.fetch("kind", "value")
     emit "#{prefix}_COMMAND", source.fetch("command", "")
     emit "#{prefix}_PATH", source.fetch("path", "")
+    emit "#{prefix}_PATH_ENV", source.fetch("path_env", "")
     emit "#{prefix}_QUERY", source.fetch("query", "")
     emit "#{prefix}_VALUE", source.fetch("value", "")
   end
@@ -253,6 +342,7 @@ providers.each_with_index do |provider, index|
     emit "#{prefix}_KIND", source.fetch("kind", material.key?("value") ? "value" : "")
     emit "#{prefix}_COMMAND", source.fetch("command", "")
     emit "#{prefix}_PATH", source.fetch("path", "")
+    emit "#{prefix}_PATH_ENV", source.fetch("path_env", "")
     emit "#{prefix}_QUERY", source.fetch("query", "")
     emit "#{prefix}_VALUE", material.fetch("value", source.fetch("value", ""))
   end
@@ -290,6 +380,36 @@ resolve_manifest_path() {
         /*) printf '%s' "$path" ;;
         *) printf '%s/%s' "$AGENT_DIR" "$path" ;;
     esac
+}
+
+# Fill {{OPTION_<NAME>}} and {{OPTION_<NAME>_SLUG}} (lowercase, each other
+# character as "-") in provider names and profiles.
+render_options() {
+    shopt -u patsub_replacement 2>/dev/null || true
+    local text="$1" option name value slug
+    for option in ${OPTION_ENV_ARGS[@]+"${OPTION_ENV_ARGS[@]}"}; do
+        name="${option%%=*}"
+        name="${name#OPENSHELL_AGENT_OPTION_}"
+        value="${option#*=}"
+        slug="$(printf '%s' "$value" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]/-/g')"
+        text="${text//"{{OPTION_${name}_SLUG}}"/$slug}"
+        text="${text//"{{OPTION_${name}}}"/$value}"
+    done
+    [[ "$text" != *"{{OPTION_"* ]] || fail "unknown option placeholder in provider name or profile"
+    printf '%s\n' "$text"
+}
+
+# Drop profile lines that end in "# only-if OPTION_<NAME>=<value>" unless that
+# runtime option has that value.
+drop_unselected_lines() {
+    local line var
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" =~ \#\ only-if\ (OPTION_[A-Z0-9_]+)=([^[:space:]]+)[[:space:]]*$ ]]; then
+            var="OPENSHELL_AGENT_${BASH_REMATCH[1]}"
+            [[ "${!var:-}" == "${BASH_REMATCH[2]}" ]] || continue
+        fi
+        printf '%s\n' "$line"
+    done
 }
 
 expand_home_path() {
@@ -421,6 +541,12 @@ resolve_source_value() {
     local path_value="$3"
     local query_value="$4"
     local literal_value="$5"
+    local path_env="${6:-}"
+
+    if [[ -n "$path_env" ]]; then
+        path_value="${!path_env:-}"
+        [[ -n "$path_value" ]] || fail "set $path_env to the path of the required credential file"
+    fi
 
     case "$kind" in
         host_command)
@@ -439,6 +565,12 @@ end
 print value.to_s
 RUBY
             ;;
+        file)
+            local expanded_path
+            expanded_path="$(expand_home_path "$path_value")"
+            [[ -f "$expanded_path" ]] || fail "missing credential file: $expanded_path"
+            cat "$expanded_path"
+            ;;
         value)
             printf '%s' "$literal_value"
             ;;
@@ -450,19 +582,50 @@ RUBY
 
 configure_provider_refresh() {
     local provider_index="$1"
+    local reset="$2"
     local provider_name_var="PROVIDER_${provider_index}_NAME"
     local key_var="PROVIDER_${provider_index}_REFRESH_CREDENTIAL_KEY"
     local strategy_var="PROVIDER_${provider_index}_REFRESH_STRATEGY"
     local count_var="PROVIDER_${provider_index}_REFRESH_MATERIAL_COUNT"
+    local id_var="PROVIDER_${provider_index}_ID"
     local provider_name="${!provider_name_var}"
     local credential_key="${!key_var}"
     local strategy="${!strategy_var}"
     local material_count="${!count_var}"
+    local status_output refresh_status expires_at
+    if [[ "$reset" != "1" ]]; then
+        status_output="$(openshell_cmd provider refresh status "$provider_name" --credential-key "$credential_key")" || return 1
+        if [[ "$status_output" != "No refresh configuration found"* ]]; then
+            if [[ "$strategy" == github-app-installation ]]; then
+                read -r refresh_status expires_at < <(awk -v provider="$provider_name" -v key="$credential_key" '
+                    $1 == provider && $2 == key && $3 == "github_app_installation" { print $4, $6, $7; exit }
+                ' <<< "$status_output") || fail "could not read GitHub App refresh status for $provider_name/$credential_key"
+                case "$refresh_status" in
+                    refreshed)
+                        if [[ "$expires_at" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}\ [0-9]{2}:[0-9]{2}:[0-9]{2}$ &&
+                              "$expires_at" > "$(date -u '+%Y-%m-%d %H:%M:%S')" ]]; then
+                            log "Reusing gateway refresh state for $provider_name/$credential_key."
+                            return 0
+                        fi ;;
+                    configured|error) ;;
+                    *)
+                        fail "GitHub App refresh for $provider_name/$credential_key is not usable (${refresh_status:-unknown status}); fix the App configuration and launch with a new --github-provider name"
+                        ;;
+                esac
+                openshell_cmd provider refresh rotate "$provider_name" --credential-key "$credential_key" >/dev/null || return 1
+            fi
+            log "Reusing gateway refresh state for $provider_name/$credential_key."
+            return 0
+        fi
+    fi
     local args=(
         provider refresh configure "$provider_name"
         --credential-key "$credential_key"
         --strategy "$strategy"
     )
+    # Secret material reaches the CLI through its environment so it never
+    # appears in a process listing.
+    local secret_envs=()
 
     local material_index
     for ((material_index = 0; material_index < material_count; material_index++)); do
@@ -474,45 +637,43 @@ configure_provider_refresh() {
         local path_var="${prefix}_PATH"
         local query_var="${prefix}_QUERY"
         local value_var="${prefix}_VALUE"
+        local path_env_var="${prefix}_PATH_ENV"
         local material_name="${!name_var}"
         local material_value
 
-        if [[ "$material_name" == "client_id" && -n "${GATOR_CODEX_OAUTH_CLIENT_ID:-}" ]]; then
+        if [[ "${!id_var}" == codex && "$material_name" == client_id && -n "${GATOR_CODEX_OAUTH_CLIENT_ID:-}" ]]; then
             material_value="$GATOR_CODEX_OAUTH_CLIENT_ID"
         else
-            material_value="$(resolve_source_value "${!kind_var}" "${!command_var}" "${!path_var}" "${!query_var}" "${!value_var}")"
+            material_value="$(resolve_source_value "${!kind_var}" "${!command_var}" "${!path_var}" "${!query_var}" "${!value_var}" "${!path_env_var}")"
         fi
         [[ -n "$material_value" ]] || fail "empty refresh material: $provider_name/$material_name"
-        args+=(--material "$material_name=$material_value")
         if [[ "${!secret_var}" == "true" ]]; then
-            args+=(--secret-material-key "$material_name")
+            local secret_env="OPENSHELL_REFRESH_SECRET_${material_index}"
+            secret_envs+=("$secret_env=$material_value")
+            args+=(--secret-material-env "$material_name=$secret_env")
+        else
+            args+=(--material "$material_name=$material_value")
         fi
     done
 
-    local status_output
-    local rotate_output
-    status_output="$(openshell_cmd provider refresh status "$provider_name" --credential-key "$credential_key" 2>&1 || true)"
-    if [[ "$RESET_REFRESH" != "1" && "$status_output" != *"No refresh configuration found"* ]]; then
-        echo "Preserving existing gateway refresh state for $provider_name/$credential_key. Use --reset-refresh to replace it from host auth."
-    else
+    (
+        local entry
+        for entry in ${secret_envs[@]+"${secret_envs[@]}"}; do
+            export "$entry"
+        done
         openshell_cmd "${args[@]}" >/dev/null
-        echo "Configured gateway refresh for $provider_name/$credential_key."
-    fi
-    if ! rotate_output="$(openshell_cmd provider refresh rotate "$provider_name" --credential-key "$credential_key" 2>&1)"; then
-        if [[ "$RESET_REFRESH" != "1" && "$status_output" != *"No refresh configuration found"* ]]; then
-            echo "Gateway refresh rotation failed; resetting $provider_name/$credential_key from host auth and retrying once." >&2
-            openshell_cmd "${args[@]}" >/dev/null
-            openshell_cmd provider refresh rotate "$provider_name" --credential-key "$credential_key" >/dev/null
-        else
-            printf '%s\n' "$rotate_output" >&2
-            return 1
-        fi
-    fi
+    ) || return 1
+    echo "Configured gateway refresh for $provider_name/$credential_key."
+    openshell_cmd provider refresh rotate "$provider_name" --credential-key "$credential_key" >/dev/null || return 1
     echo "Rotated gateway refresh credential for $provider_name/$credential_key."
 }
 
 GATEWAY="${GATEWAY_OVERRIDE:-${GATOR_GATEWAY:-$GATEWAY_DEFAULT}}"
 SANDBOX_NAME="${SANDBOX_NAME_OVERRIDE:-${GATOR_SANDBOX_NAME:-$SANDBOX_NAME_PREFIX-$(date +%Y%m%d%H%M%S)}}"
+# Match the gateway's MAX_ROUTABLE_NAME_LEN: workspace, sandbox, and service
+# segments must fit together in one DNS label. Check before any build or writes.
+[[ ${#SANDBOX_NAME} -le 19 ]] || fail "invalid sandbox name '$SANDBOX_NAME': maximum length is 19 characters"
+[[ "$SANDBOX_NAME" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]] || fail "invalid sandbox name '$SANDBOX_NAME': expected a DNS-1123 label (lowercase letters, digits, internal hyphens)"
 SANDBOX_FROM="${SANDBOX_FROM_OVERRIDE:-${GATOR_SANDBOX_FROM:-$(resolve_manifest_path "$SANDBOX_FROM_DEFAULT")}}"
 RUN_MODE="${RUN_MODE_OVERRIDE:-$RUNTIME_MODE}"
 POLL_INTERVAL_SECONDS="${POLL_INTERVAL_OVERRIDE:-$RUNTIME_POLL_INTERVAL_SECONDS}"
@@ -530,8 +691,10 @@ for ((provider_index = 0; provider_index < PROVIDER_COUNT; provider_index++)); d
     profile_var="PROVIDER_${provider_index}_PROFILE"
     name_var="PROVIDER_${provider_index}_NAME"
     refresh_key_var="PROVIDER_${provider_index}_REFRESH_CREDENTIAL_KEY"
+    provider_name="$(render_options "${!name_var}")"
+    set_var "$name_var" "$provider_name"
     case "${!profile_var}" in
-        github-gator)
+        github-gator*|github-app-gator*)
             [[ -z "$GITHUB_PROVIDER_OVERRIDE" ]] || set_var "$name_var" "$GITHUB_PROVIDER_OVERRIDE"
             ;;
         codex-gator)
@@ -551,8 +714,16 @@ cleanup_payload() {
 trap 'cleanup_config; cleanup_payload' EXIT
 
 log "Preparing $AGENT_DISPLAY_NAME with harness '$HARNESS' in '$RUN_MODE' mode on gateway '$GATEWAY'."
+for option in ${OPTION_ENV_ARGS[@]+"${OPTION_ENV_ARGS[@]}"}; do
+    log "Runtime option ${option#OPENSHELL_AGENT_OPTION_}."
+    export "$option" # for host_command sources and "# only-if" profile lines
+done
+source "$SCRIPT_DIR/image.sh"
+prepare_agent_image_transport
 
 mkdir -p "$PAYLOAD_DIR"
+ruby -rjson -e 'puts JSON.generate({protocol: 1, agent_id: ARGV[0], payload_version: ARGV[1].to_i})' \
+    "$AGENT_ID" "$AGENT_PAYLOAD_VERSION" > "$PAYLOAD_DIR/tooling.json"
 cp -R "$SCRIPT_DIR/runtime" "$PAYLOAD_DIR/runtime"
 chmod +x "$PAYLOAD_DIR/runtime"/*.sh
 chmod +x "$PAYLOAD_DIR/runtime/harnesses/$HARNESS"/*.sh
@@ -576,8 +747,10 @@ done
 
 PROMPT_TEMPLATE_PATH="$(resolve_manifest_path "$PROMPT_TEMPLATE")"
 [[ -f "$PROMPT_TEMPLATE_PATH" ]] || fail "missing prompt template: $PROMPT_TEMPLATE_PATH"
-ruby -ryaml -rshellwords - "$PROMPT_TEMPLATE_PATH" "$PAYLOAD_DIR/agent-prompt.md" "$MANIFEST_FILE" "$PAYLOAD_IMAGE_DIR" "$HARNESS" "$RUN_MODE" "$POLL_INTERVAL_SECONDS" "$USER_PROMPT" <<'RUBY'
-template_path, output_path, manifest_path, payload_image_dir, harness, run_mode, poll_interval_seconds, user_prompt = ARGV
+# Compile tooling references only. Task, harness, and supervision settings are
+# launch inputs, never image contents (including Docker build context/layers).
+ruby -ryaml -rshellwords - "$PROMPT_TEMPLATE_PATH" "$PAYLOAD_DIR/agent-prompt.md" "$MANIFEST_FILE" "$PAYLOAD_IMAGE_DIR" <<'RUBY'
+template_path, output_path, manifest_path, payload_image_dir = ARGV
 manifest = YAML.load_file(manifest_path) || {}
 subagents = manifest.fetch("subagents", [])
 
@@ -586,12 +759,10 @@ subagent_command = lambda do |id|
 end
 
 values = {
-  "HARNESS" => harness,
-  "RUN_MODE" => run_mode,
-  "POLL_INTERVAL_SECONDS" => poll_interval_seconds,
   "PAYLOAD_VERSION" => manifest.fetch("payload_version", 1).to_s,
-  "USER_PROMPT" => user_prompt,
 }
+runtime_variables = %w[HARNESS RUN_MODE POLL_INTERVAL_SECONDS USER_PROMPT]
+runtime_variable = lambda { |key| runtime_variables.include?(key) || key.start_with?("OPTION_") }
 
 subagents.each do |subagent|
   next unless subagent.key?("expose_as")
@@ -600,14 +771,15 @@ subagents.each do |subagent|
   unless expose_as.match?(/\A[A-Z][A-Z0-9_]*\z/)
     abort "invalid subagent expose_as '#{expose_as}': expected [A-Z][A-Z0-9_]*"
   end
-  abort "prompt variable '#{expose_as}' is already defined" if values.key?(expose_as)
+  abort "prompt variable '#{expose_as}' is already defined" if values.key?(expose_as) || runtime_variable.call(expose_as)
 
   values[expose_as] = subagent_command.call(subagent.fetch("id"))
 end
 
 template = File.read(template_path)
 rendered = template.gsub(/\{\{([A-Z0-9_]+)\}\}/) do
-  values.fetch(Regexp.last_match(1))
+  key = Regexp.last_match(1)
+  runtime_variable.call(key) ? Regexp.last_match(0) : values.fetch(key)
 end
 File.write(output_path, rendered)
 RUBY
@@ -675,49 +847,23 @@ File.open(dockerfile_path, "a") do |file|
 end
 RUBY
 
-    # Build into the local engine selected by the gateway. Without this,
-    # auto-detection can choose Podman while the gateway uses Docker (or vice
-    # versa), leaving the image unavailable to the gateway.
-    local gateway_info
-    if ! gateway_info="$("$OPENSHELL_BIN" --gateway "$GATEWAY" gateway info --output json)"; then
-        fail "failed to determine compute driver for gateway '$GATEWAY'"
-    fi
-    local gateway_engine
-    if ! gateway_engine="$(printf '%s' "$gateway_info" | ruby -rjson -e '
-        drivers = JSON.parse(STDIN.read).fetch("compute_drivers", []).map { |driver| driver.fetch("name") }
-        abort "gateway must report exactly one compute driver" unless drivers.length == 1
-        puts drivers.first.downcase
-    ')"; then
-        fail "gateway '$GATEWAY' did not report exactly one compute driver"
-    fi
-    case "$gateway_engine" in
-        docker|podman) ;;
-        *) fail "gateway '$GATEWAY' uses compute driver '$gateway_engine'; agent launcher local image builds require Docker or Podman" ;;
-    esac
-    if [[ -n "${CONTAINER_ENGINE:-}" ]] && [[ "$(printf '%s' "$CONTAINER_ENGINE" | tr '[:upper:]' '[:lower:]')" != "$gateway_engine" ]]; then
-        fail "CONTAINER_ENGINE=$CONTAINER_ENGINE conflicts with gateway '$GATEWAY' compute driver '$gateway_engine'"
-    fi
-    CONTAINER_ENGINE="$gateway_engine"
-    export CONTAINER_ENGINE
-
-    # Source after setting CONTAINER_ENGINE so the helper validates the
-    # gateway-selected engine instead of auto-detecting another engine.
-    source "$ROOT_DIR/tasks/scripts/container-engine.sh"
-    local image_tag="openshell/agent-${AGENT_ID}:$(date +%s)"
+    local image_tag="${PUBLISH_IMAGE:-openshell/agent-${AGENT_ID}:$(date +%s)-$$}"
     log "Building sandbox image '$image_tag' with $CONTAINER_ENGINE."
     ce_build --load --file "$build_dockerfile" --tag "$image_tag" "$build_context"
-    SANDBOX_FROM="$image_tag"
+    deliver_agent_image "$image_tag"
 }
 
-log "Staging immutable sandbox payload from '$SANDBOX_FROM'."
-prepare_immutable_sandbox_source "$SANDBOX_FROM"
-
-log "Configuring gateway settings."
-for ((setting_index = 0; setting_index < SETTING_COUNT; setting_index++)); do
-    key_var="SETTING_${setting_index}_KEY"
-    value_var="SETTING_${setting_index}_VALUE"
-    openshell_cmd settings set --global --key "${!key_var}" --value "${!value_var}" --yes >/dev/null
-done
+if [[ "$IMAGE_MODE" == prebuilt ]]; then
+    SANDBOX_FROM="$AGENT_IMAGE"
+    log "Using prebuilt tooling image '$SANDBOX_FROM'."
+else
+    log "Staging immutable sandbox payload from '$SANDBOX_FROM'."
+    prepare_immutable_sandbox_source "$SANDBOX_FROM"
+fi
+log "Tooling image: $SANDBOX_FROM"
+if [[ "$BUILD_ONLY" == 1 ]]; then
+    exit 0
+fi
 
 PROVIDER_ARGS=()
 for ((provider_index = 0; provider_index < PROVIDER_COUNT; provider_index++)); do
@@ -727,11 +873,19 @@ for ((provider_index = 0; provider_index < PROVIDER_COUNT; provider_index++)); d
     credential_count_var="PROVIDER_${provider_index}_CREDENTIAL_COUNT"
     refresh_enabled_var="PROVIDER_${provider_index}_REFRESH_ENABLED"
     refresh_key_var="PROVIDER_${provider_index}_REFRESH_CREDENTIAL_KEY"
+    strategy_var="PROVIDER_${provider_index}_REFRESH_STRATEGY"
     provider_name="${!name_var}"
     profile_id="${!profile_var}"
     credential_mode="${!mode_var}"
     credential_count="${!credential_count_var}"
+    reset=0
+    if [[ "$RESET_REFRESH" == 1 && "${!strategy_var}" != github-app-installation ]]; then
+        reset=1
+    fi
     profile_file="$(resolve_profile_file "$profile_id")"
+    profile_id="$(render_options "$profile_id")"
+    render_options "$(drop_unselected_lines < "$profile_file")" > "$PAYLOAD_PARENT/$profile_id.yaml"
+    profile_file="$PAYLOAD_PARENT/$profile_id.yaml"
 
     log "Importing provider profile '$profile_id' for provider '$provider_name'."
     import_provider_profile "$profile_id" "$profile_file"
@@ -746,8 +900,9 @@ for ((provider_index = 0; provider_index < PROVIDER_COUNT; provider_index++)); d
         path_var="${prefix}_PATH"
         query_var="${prefix}_QUERY"
         value_var="${prefix}_VALUE"
+        path_env_var="${prefix}_PATH_ENV"
         credential_env="${!env_var}"
-        credential_value="$(resolve_source_value "${!kind_var}" "${!command_var}" "${!path_var}" "${!query_var}" "${!value_var}")"
+        credential_value="$(resolve_source_value "${!kind_var}" "${!command_var}" "${!path_var}" "${!query_var}" "${!value_var}" "${!path_env_var}")"
         [[ -n "$credential_value" ]] || fail "empty credential value: $provider_name/$credential_env"
         if [[ "${!export_var}" == "true" ]]; then
             export "$credential_env=$credential_value"
@@ -765,17 +920,23 @@ for ((provider_index = 0; provider_index < PROVIDER_COUNT; provider_index++)); d
         from_existing)
             provider_credential_args=(--from-existing)
             ;;
+        runtime)
+            [[ "${!refresh_enabled_var}" == "true" ]] || fail "credential_mode runtime requires refresh for $provider_name"
+            provider_credential_args=(--runtime-credentials)
+            ;;
         *)
             fail "unsupported credential_mode for $provider_name: $credential_mode"
             ;;
     esac
 
     if [[ "${!refresh_enabled_var}" == "true" ]] && provider_exists "$provider_name"; then
-        if [[ "$RESET_REFRESH" == "1" ]]; then
+        if [[ "$reset" == 1 ]]; then
             log "Resetting refresh-owned provider credential '$provider_name/${!refresh_key_var}'."
             openshell_cmd provider refresh delete "$provider_name" \
                 --credential-key "${!refresh_key_var}" >/dev/null
-            upsert_provider "$provider_name" "$profile_id" "${provider_credential_args[@]}"
+            if [[ "$credential_mode" != runtime ]]; then
+                upsert_provider "$provider_name" "$profile_id" "${provider_credential_args[@]}"
+            fi
         else
             log "Reusing provider '$provider_name' because its credentials are managed by gateway refresh."
         fi
@@ -784,8 +945,8 @@ for ((provider_index = 0; provider_index < PROVIDER_COUNT; provider_index++)); d
     fi
 
     if [[ "${!refresh_enabled_var}" == "true" ]]; then
-        log "Refreshing provider credential '$provider_name/${!refresh_key_var}'."
-        configure_provider_refresh "$provider_index"
+        log "Preparing gateway refresh for '$provider_name/${!refresh_key_var}'."
+        configure_provider_refresh "$provider_index" "$reset"
     fi
     PROVIDER_ARGS+=(--provider "$provider_name")
 done
@@ -797,11 +958,18 @@ HARNESS_ENV_ARGS=(
     "OPENSHELL_AGENT_POLL_INTERVAL_SECONDS=$POLL_INTERVAL_SECONDS"
     "OPENSHELL_AGENT_MAX_TRANSIENT_FAILURES=$MAX_TRANSIENT_FAILURES"
     "OPENSHELL_AGENT_PAYLOAD_VERSION=$AGENT_PAYLOAD_VERSION"
+    "OPENSHELL_AGENT_TASK=$USER_PROMPT"
+    ${OPTION_ENV_ARGS[@]+"${OPTION_ENV_ARGS[@]}"}
 )
 
 case "$HARNESS" in
     codex)
+        # Codex compares account IDs locally during workspace discovery. Unlike
+        # bearer tokens, this non-secret identifier must not be a placeholder.
+        [[ -n "${CODEX_AUTH_ACCOUNT_ID:-}" ]] || fail "missing Codex account ID"
+        [[ "$CODEX_AUTH_ACCOUNT_ID" != openshell:resolve:* ]] || fail "Codex account ID must be a literal identifier"
         HARNESS_ENV_ARGS+=(
+            "CODEX_ACCOUNT_ID=$CODEX_AUTH_ACCOUNT_ID"
             "CODEX_MODEL=${CODEX_MODEL:-$HARNESS_MODEL}"
             "CODEX_REASONING=${CODEX_REASONING:-$HARNESS_REASONING}"
         )
@@ -826,7 +994,7 @@ SANDBOX_CREATE_CMD+=(
     --
     env
     "${HARNESS_ENV_ARGS[@]}"
-    bash "$PAYLOAD_IMAGE_DIR/runtime/entrypoint.sh"
+    bash "$PAYLOAD_IMAGE_DIR/runtime/launch.sh"
 )
 
 run_agent_sandbox() {
@@ -835,3 +1003,18 @@ run_agent_sandbox() {
 
 log "Launching $AGENT_DISPLAY_NAME sandbox '$SANDBOX_NAME' on gateway '$GATEWAY'."
 run_agent_sandbox
+
+# Scope manifest settings to this sandbox so launches never change gateway-wide
+# behavior for other users. The supervisor picks them up on its settings poll.
+# A failure leaves the gateway default (manual proposal approval) in effect, so
+# warn instead of tearing down the running sandbox.
+if ((SETTING_COUNT > 0)); then
+    log "Configuring sandbox settings."
+fi
+for ((setting_index = 0; setting_index < SETTING_COUNT; setting_index++)); do
+    key_var="SETTING_${setting_index}_KEY"
+    value_var="SETTING_${setting_index}_VALUE"
+    if ! openshell_cmd settings set "$SANDBOX_NAME" --key "${!key_var}" --value "${!value_var}" >/dev/null; then
+        log "warning: could not set '${!key_var}' on sandbox '$SANDBOX_NAME'; if the gateway manages it globally, the global value applies."
+    fi
+done

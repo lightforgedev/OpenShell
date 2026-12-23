@@ -11,18 +11,14 @@
 set -e
 
 APP_NAME="openshell"
-REPO="NVIDIA/OpenShell"
+REPO="ai-openshell/openshell"
 GITHUB_URL="https://github.com/${REPO}"
 RELEASE_TAG="${OPENSHELL_VERSION:-}"
-RELEASE_ASSET_DIR=""
+DESKTOP_URL="https://github.com/ai-openshell/desktop"
 CHECKSUMS_NAME="openshell-checksums-sha256.txt"
 LOCAL_GATEWAY_PORT="17670"
 HOMEBREW_TAP="nvidia/openshell"
 HOMEBREW_FORMULA_NAME="openshell"
-HOMEBREW_CLI_ASSET="openshell-aarch64-apple-darwin.tar.gz"
-HOMEBREW_GATEWAY_ASSET="openshell-gateway-aarch64-apple-darwin.tar.gz"
-HOMEBREW_DRIVER_VM_ASSET="openshell-driver-vm-aarch64-apple-darwin.tar.gz"
-HOMEBREW_PROVER_ASSET="openshell-prover-aarch64-apple-darwin.tar.gz"
 BREAKING_RELEASE_VERSION="0.0.37"
 LINUX_PACKAGE_GLIBC_MIN_VERSION="2.28"
 UPGRADE_NOTICE_ACK="${OPENSHELL_ACK_BREAKING_UPGRADE:-}"
@@ -45,19 +41,16 @@ usage() {
 install.sh - Install OpenShell
 
 USAGE:
-    curl -fsSL https://raw.githubusercontent.com/NVIDIA/OpenShell/main/install.sh -o install.sh
+    curl -fsSL https://raw.githubusercontent.com/ai-openshell/openshell/main/install.sh -o install.sh
     sh install.sh
 
-    curl -fsSL https://raw.githubusercontent.com/NVIDIA/OpenShell/main/install.sh | sh
+    curl -fsSL https://raw.githubusercontent.com/ai-openshell/openshell/main/install.sh | sh
 
 OPTIONS:
     --help       Print this help message
 
 ENVIRONMENT VARIABLES:
-    OPENSHELL_VERSION   Release tag to install (default: latest tagged release).
-                        Set OPENSHELL_VERSION=dev to install the rolling dev build.
-                        Set OPENSHELL_VERSION=pre to install the latest prerelease.
-                        Prereleases require an authenticated GitHub CLI session.
+    OPENSHELL_VERSION   Stable release tag to install (default: latest stable release).
     OPENSHELL_ACK_BREAKING_UPGRADE
                         Set to 1 only after backing up and cleaning up a
                         pre-v0.0.37 or non-snap installation.
@@ -68,13 +61,13 @@ ENVIRONMENT VARIABLES:
 NOTES:
     When OPENSHELL_VERSION is unset, this resolves the latest tagged release
     from ${GITHUB_URL}/releases/latest.
+    Desktop development builds and prereleases have moved to ${DESKTOP_URL}.
 
     Linux installs the Debian package on amd64/arm64 or the RPM packages on
     x86_64/aarch64, depending on the host package manager. Set
     OPENSHELL_INSTALL_METHOD=snap to install the OpenShell snap instead; hosts
-    that already have the OpenShell snap keep refreshing it. Snap installs use
-    latest/stable by default and latest/edge for dev, and do not support
-    explicit release tags or prereleases. The OpenShell snap requires a running
+    that already have the OpenShell snap keep refreshing it from latest/stable.
+    The snap uses the Store channel in place of a release tag and requires a running
     Docker Engine installed from a system package or Docker's package
     repository. The Docker snap is not currently compatible with OpenShell.
     macOS installs the release Homebrew formula on Apple Silicon and starts a
@@ -234,12 +227,6 @@ Please use a newer distribution or container environment."
 }
 
 target_uses_breaking_gateway_model() {
-  case "$RELEASE_TAG" in
-    dev)
-      return 0
-      ;;
-  esac
-
   semver_at_least "$RELEASE_TAG" "$BREAKING_RELEASE_VERSION"
 }
 
@@ -324,7 +311,7 @@ After cleanup, rerun this installer or follow the installation guide:
 
 If you have already backed up and cleaned up the old runtime, rerun with:
 
-    curl -LsSf https://raw.githubusercontent.com/NVIDIA/OpenShell/main/install.sh | OPENSHELL_ACK_BREAKING_UPGRADE=1 sh
+    curl -LsSf https://raw.githubusercontent.com/ai-openshell/openshell/main/install.sh | OPENSHELL_ACK_BREAKING_UPGRADE=1 sh
 
 EOF
 }
@@ -377,7 +364,7 @@ installation before continuing. For package and service instructions, see:
 
 If you have already backed up and cleaned up the non-snap installation, rerun with:
 
-    curl -LsSf https://raw.githubusercontent.com/NVIDIA/OpenShell/main/install.sh | OPENSHELL_ACK_BREAKING_UPGRADE=1 sh
+    curl -LsSf https://raw.githubusercontent.com/ai-openshell/openshell/main/install.sh | OPENSHELL_ACK_BREAKING_UPGRADE=1 sh
 
 EOF
 }
@@ -398,11 +385,6 @@ guard_native_to_snap_transition() {
 }
 
 resolve_release_tag() {
-  if [ "${OPENSHELL_VERSION:-}" = "pre" ]; then
-    resolve_latest_prerelease_tag
-    return 0
-  fi
-
   if [ -n "${OPENSHELL_VERSION:-}" ]; then
     echo "$OPENSHELL_VERSION"
     return 0
@@ -430,115 +412,14 @@ resolve_release_tag() {
   echo "$_version"
 }
 
-resolve_latest_prerelease_tag() {
-  require_prerelease_github_access
-
-  info "resolving latest prerelease..."
-  _artifact_platform="$(prerelease_artifact_platform)"
-  _release_tags="$(gh api "repos/${REPO}/git/matching-refs/tags/v" --jq '
-    [.[].ref | sub("^refs/tags/"; "") |
-      select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+-pre\\.[1-9][0-9]*$"))] |
-    sort_by(split("-pre.") as $parts |
-      ($parts[0] | ltrimstr("v") | split(".") | map(tonumber)) +
-      [($parts[1] | tonumber)]) | reverse | .[]')" || {
-    error "failed to list prerelease tags"
-  }
-
-  for _tag in $_release_tags; do
-    _artifact_name="openshell-${_tag}-${_artifact_platform}"
-    info "checking ${_tag} for ${_artifact_platform}..."
-    _run_ids="$(gh api \
-      "repos/${REPO}/actions/artifacts?name=${_artifact_name}&per_page=100" \
-      --jq '[.artifacts[] | select(.expired == false)] |
-        sort_by(.created_at) | reverse | .[] | .workflow_run.id')" || {
-      error "failed to find prerelease artifact ${_artifact_name}"
-    }
-
-    for _run_id in $_run_ids; do
-      _successful="$(gh api "repos/${REPO}/actions/runs/${_run_id}" --jq '
-        .status == "completed" and .conclusion == "success" and
-        (.path | startswith(".github/workflows/release-tag.yml"))')" || {
-        error "failed to check prerelease workflow run ${_run_id}"
-      }
-      if [ "$_successful" = "true" ]; then
-        printf '%s\n' "$_tag"
-        return 0
-      fi
-    done
-  done
-
-  error "no unexpired prerelease artifacts found"
-}
-
 is_prerelease_tag() {
   printf '%s\n' "$1" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+-pre\.[1-9][0-9]*$'
-}
-
-require_prerelease_github_access() {
-  require_cmd gh
-  if ! gh auth status --hostname github.com >/dev/null 2>&1; then
-    error "GitHub CLI authentication is required for prerelease artifacts; run 'gh auth login' and try again"
-  fi
-}
-
-prerelease_artifact_platform() {
-  case "${PLATFORM}:$(uname -m)" in
-    linux:x86_64 | linux:amd64)
-      case "$(linux_package_method)" in
-        deb) echo "linux-amd64-deb" ;;
-        rpm) echo "linux-x86_64-rpm" ;;
-      esac
-      ;;
-    linux:aarch64 | linux:arm64)
-      case "$(linux_package_method)" in
-        deb) echo "linux-arm64-deb" ;;
-        rpm) echo "linux-aarch64-rpm" ;;
-      esac
-      ;;
-    darwin:arm64 | darwin:aarch64) echo "macos-arm64" ;;
-    *) error "no prerelease artifact is available for ${PLATFORM}/$(uname -m)" ;;
-  esac
-}
-
-prepare_prerelease_assets() {
-  _destination="$1"
-  is_prerelease_tag "$RELEASE_TAG" || return 0
-  require_prerelease_github_access
-
-  _artifact_name="openshell-${RELEASE_TAG}-$(prerelease_artifact_platform)"
-  info "locating ${_artifact_name}..."
-  _run_id="$(gh api \
-    "repos/${REPO}/actions/artifacts?name=${_artifact_name}&per_page=100" \
-    --jq '[.artifacts[] | select(.expired == false)] | sort_by(.created_at) | last | .workflow_run.id')" || {
-    error "failed to find prerelease artifact ${_artifact_name}"
-  }
-  if [ -z "$_run_id" ] || [ "$_run_id" = "null" ] || ! printf '%s\n' "$_run_id" | grep -Eq '^[0-9]+$'; then
-    error "no unexpired prerelease artifact found for ${RELEASE_TAG} on this platform"
-  fi
-
-  RELEASE_ASSET_DIR="${_destination}/release"
-  info "downloading ${_artifact_name}..."
-  gh run download "$_run_id" \
-    --repo "$REPO" \
-    --name "$_artifact_name" \
-    --dir "$RELEASE_ASSET_DIR" || {
-    error "failed to download prerelease artifact ${_artifact_name}"
-  }
 }
 
 download_release_asset() {
   _tag="$1"
   _filename="$2"
   _output="$3"
-
-  if [ -n "$RELEASE_ASSET_DIR" ]; then
-    _source="${RELEASE_ASSET_DIR}/${_filename}"
-    if [ -f "$_source" ]; then
-      cp "$_source" "$_output"
-      return 0
-    fi
-    return 1
-  fi
 
   if curl -fLs --retry 3 --max-redirs 5 -o "$_output" \
     "${GITHUB_URL}/releases/download/${_tag}/${_filename}"; then
@@ -609,6 +490,20 @@ user_home() {
   echo "/home/${_user}"
 }
 
+# Config dir the openshell CLI will use, resolved in the same environment the CLI
+# runs in. The CLI takes $XDG_CONFIG_HOME when set and $HOME/.config otherwise,
+# so asking through as_target_user covers both cases: the same-user branch
+# inherits the caller's XDG_CONFIG_HOME, while the sudo and runuser branches
+# reset the environment and fall back to the target user's home.
+#
+# An empty XDG_CONFIG_HOME falls back to $HOME/.config, per the XDG base
+# directory spec. openshell_core::paths::xdg_config_dir() does the same, so the
+# installer and the CLI agree on every value.
+target_openshell_config_dir() {
+  # shellcheck disable=SC2016
+  as_target_user sh -c 'printf "%s\n" "${XDG_CONFIG_HOME:-$HOME/.config}/openshell"'
+}
+
 as_target_user() {
   if [ "${PLATFORM:-}" = "darwin" ]; then
     if [ "$(id -u)" -eq "$TARGET_UID" ]; then
@@ -671,7 +566,7 @@ linux_package_method() {
   # Keep refreshing an existing snap install instead of adding a second
   # gateway on the same port.
   case "${OPENSHELL_VERSION:-}" in
-    '' | dev)
+    '')
       if has_cmd snap && snap list openshell >/dev/null 2>&1; then
         echo "snap"
         return 0
@@ -775,24 +670,18 @@ find_rpm_asset() {
   _package="$3"
 
   case "$_package" in
-    openshell)
-      _dev_name="openshell-dev-${_arch}.rpm"
-      _fallback_re="^openshell-[0-9].*\\.${_arch}\\.rpm$"
-      ;;
-    openshell-gateway)
-      _dev_name="openshell-gateway-dev-${_arch}.rpm"
-      _fallback_re="^openshell-gateway-[0-9].*\\.${_arch}\\.rpm$"
-      ;;
-    openshell-prover)
-      _dev_name="openshell-prover-dev-${_arch}.rpm"
-      _fallback_re="^openshell-prover-[0-9].*\\.${_arch}\\.rpm$"
-      ;;
+    openshell|openshell-gateway|openshell-prover) ;;
     *)
       error "unknown RPM package selector: ${_package}"
       ;;
   esac
 
-  awk -v dev_name="$_dev_name" -v fallback_re="$_fallback_re" '
+  # Build the regex inside awk: -v values have their escapes processed.
+  awk -v package="$_package" -v arch="$_arch" '
+    BEGIN {
+      dev_name = package "-dev-" arch ".rpm"
+      fallback_re = "^" package "-[0-9].*\\." arch "\\.rpm$"
+    }
     {
       name = $2
       sub("^\\*", "", name)
@@ -897,28 +786,6 @@ patch_homebrew_formula() {
 
 }
 
-patch_prerelease_homebrew_formula_urls() {
-  _formula_file="$1"
-  [ -n "$RELEASE_ASSET_DIR" ] || return 0
-
-  for _asset in "$HOMEBREW_CLI_ASSET" "$HOMEBREW_GATEWAY_ASSET" "$HOMEBREW_DRIVER_VM_ASSET" "$HOMEBREW_PROVER_ASSET"; do
-    if [ ! -f "${RELEASE_ASSET_DIR}/${_asset}" ]; then
-      error "prerelease artifact is missing the required macOS asset: ${_asset}"
-    fi
-  done
-
-  _release_asset_url="${GITHUB_URL}/releases/download/${RELEASE_TAG}"
-  _local_asset_url="file://${RELEASE_ASSET_DIR}"
-  _patched_file="${_formula_file}.prerelease"
-  sed \
-    -e "s#${_release_asset_url}/${HOMEBREW_CLI_ASSET}#${_local_asset_url}/${HOMEBREW_CLI_ASSET}#g" \
-    -e "s#${_release_asset_url}/${HOMEBREW_GATEWAY_ASSET}#${_local_asset_url}/${HOMEBREW_GATEWAY_ASSET}#g" \
-    -e "s#${_release_asset_url}/${HOMEBREW_DRIVER_VM_ASSET}#${_local_asset_url}/${HOMEBREW_DRIVER_VM_ASSET}#g" \
-    -e "s#${_release_asset_url}/${HOMEBREW_PROVER_ASSET}#${_local_asset_url}/${HOMEBREW_PROVER_ASSET}#g" \
-    "$_formula_file" >"$_patched_file"
-  mv "$_patched_file" "$_formula_file"
-}
-
 start_user_gateway() {
   info "restarting openshell-gateway user service as ${TARGET_USER}..."
 
@@ -935,8 +802,19 @@ start_user_gateway() {
 
   info "registering local gateway as ${TARGET_USER}..."
   register_local_gateway
-  wait_for_local_gateway_listener
+  wait_for_local_gateway_listener user_gateway_service_failed
   wait_for_local_gateway_status
+}
+
+# Succeeds when the gateway user service has failed or is waiting to restart
+# after a failure. A unit that is starting or running does not match, even if
+# it failed before it was restarted.
+user_gateway_service_failed() {
+  _unit_state="$(as_target_user systemctl --user show openshell-gateway -p ActiveState -p SubState 2>/dev/null)" || return 1
+  case "$_unit_state" in
+    *ActiveState=failed* | *SubState=auto-restart*) return 0 ;;
+  esac
+  return 1
 }
 
 dump_local_gateway_diagnostics() {
@@ -970,13 +848,18 @@ dump_snap_gateway_diagnostics() {
 
   info "OpenShell snap service status:"
   as_root snap services openshell >&2 || true
+  info "OpenShell snap user service status for ${TARGET_USER}:"
+  as_target_user snap services openshell.user-gateway >&2 || true
   info "OpenShell snap connections:"
-  as_root snap connections openshell >&2 || true
+  snap connections openshell >&2 || true
   if has_cmd journalctl; then
-    info "last ${_lines} lines from the OpenShell snap gateway journal:"
-    as_root journalctl -b -u snap.openshell.gateway.service --no-pager -n "$_lines" >&2 || true
+    info "last ${_lines} lines from the legacy OpenShell snap gateway journal:"
+    journalctl -b -u snap.openshell.system-gateway.service --no-pager -n "$_lines" >&2 || true
+    info "last ${_lines} lines from the OpenShell snap user gateway journal:"
+    as_target_user journalctl --user -u snap.openshell.user-gateway --no-pager -n "$_lines" >&2 || true
   fi
-  as_root snap logs openshell.gateway -n="$_lines" >&2 || true
+  as_root snap logs openshell.system-gateway -n="$_lines" >&2 || true
+  as_target_user snap logs openshell.user-gateway -n="$_lines" >&2 || true
 }
 
 dump_homebrew_gateway_diagnostics() {
@@ -1015,12 +898,16 @@ dump_user_service_gateway_diagnostics() {
   fi
 }
 
+# An optional command name stops the wait early when it succeeds, so a service
+# that already failed does not run out the full timeout.
 wait_for_local_gateway_listener() {
+  _failed_check="${1:-}"
   _timeout="${OPENSHELL_INSTALL_GATEWAY_TIMEOUT:-30}"
   _elapsed=0
   _last_output=""
+  _service_failed=0
   _probe_url="$(local_gateway_endpoint)/"
-  _mtls_dir="${TARGET_HOME}/.config/openshell/gateways/openshell/mtls"
+  _mtls_dir="$(target_openshell_config_dir)/gateways/openshell/mtls"
 
   info "waiting for local gateway listener to become reachable..."
   while [ "$_elapsed" -lt "$_timeout" ]; do
@@ -1030,12 +917,19 @@ wait_for_local_gateway_listener() {
       info "local gateway listener is reachable"
       return 0
     fi
+    if [ -n "$_failed_check" ] && "$_failed_check"; then
+      _service_failed=1
+      break
+    fi
     sleep 1
     _elapsed=$((_elapsed + 1))
   done
 
   [ -z "$_last_output" ] || printf '%s\n' "$_last_output" >&2
   dump_local_gateway_diagnostics
+  if [ "$_service_failed" -eq 1 ]; then
+    error "the openshell-gateway service failed to start; fix the cause shown above, then run: systemctl --user restart openshell-gateway"
+  fi
   error "local gateway listener did not become reachable at ${_probe_url} within ${_timeout}s"
 }
 
@@ -1089,7 +983,7 @@ remove_local_gateway_registration_from() {
 }
 
 remove_local_gateway_registration() {
-  remove_local_gateway_registration_from "${TARGET_HOME}/.config/openshell"
+  remove_local_gateway_registration_from "$(target_openshell_config_dir)"
 }
 
 remove_snap_gateway_registration() {
@@ -1140,7 +1034,6 @@ install_linux_deb() {
   _tmpdir="$(mktemp -d)"
   chmod 0755 "$_tmpdir"
   trap 'rm -rf "$_tmpdir"' EXIT
-  prepare_prerelease_assets "$_tmpdir"
   info "downloading ${RELEASE_TAG} release checksums..."
   download_release_asset "$RELEASE_TAG" "$CHECKSUMS_NAME" "${_tmpdir}/${CHECKSUMS_NAME}" || {
     error "failed to download ${CHECKSUMS_NAME} for ${RELEASE_TAG}"
@@ -1148,7 +1041,7 @@ install_linux_deb() {
 
   _deb_file="$(find_deb_asset "${_tmpdir}/${CHECKSUMS_NAME}" "$_arch")"
   if [ -z "$_deb_file" ]; then
-    error "no Debian package found for architecture: ${_arch}"
+    error "${RELEASE_TAG} publishes no Debian package for ${_arch}; deb and rpm packages are no longer published, so set OPENSHELL_VERSION to an earlier release that has them"
   fi
 
   _deb_path="${_tmpdir}/${_deb_file}"
@@ -1178,7 +1071,6 @@ install_linux_rpm() {
   _tmpdir="$(mktemp -d)"
   chmod 0755 "$_tmpdir"
   trap 'rm -rf "$_tmpdir"' EXIT
-  prepare_prerelease_assets "$_tmpdir"
   info "downloading ${RELEASE_TAG} release checksums..."
   download_release_asset "$RELEASE_TAG" "$CHECKSUMS_NAME" "${_tmpdir}/${CHECKSUMS_NAME}" || {
     error "failed to download ${CHECKSUMS_NAME} for ${RELEASE_TAG}"
@@ -1186,17 +1078,17 @@ install_linux_rpm() {
 
   _rpm_file="$(find_rpm_asset "${_tmpdir}/${CHECKSUMS_NAME}" "$_arch" openshell)"
   if [ -z "$_rpm_file" ]; then
-    error "no openshell RPM package found for architecture: ${_arch}"
+    error "${RELEASE_TAG} publishes no openshell RPM package for ${_arch}; deb and rpm packages are no longer published, so set OPENSHELL_VERSION to an earlier release that has them"
   fi
 
   _gateway_rpm_file="$(find_rpm_asset "${_tmpdir}/${CHECKSUMS_NAME}" "$_arch" openshell-gateway)"
   if [ -z "$_gateway_rpm_file" ]; then
-    error "no openshell-gateway RPM package found for architecture: ${_arch}"
+    error "${RELEASE_TAG} publishes no openshell-gateway RPM package for ${_arch}; deb and rpm packages are no longer published, so set OPENSHELL_VERSION to an earlier release that has them"
   fi
 
   _prover_rpm_file="$(find_rpm_asset "${_tmpdir}/${CHECKSUMS_NAME}" "$_arch" openshell-prover)"
   if [ -z "$_prover_rpm_file" ]; then
-    error "no openshell-prover RPM package found for architecture: ${_arch}"
+    error "${RELEASE_TAG} publishes no openshell-prover RPM package for ${_arch}; deb and rpm packages are no longer published, so set OPENSHELL_VERSION to an earlier release that has them"
   fi
 
   info "selected ${_rpm_file}, ${_gateway_rpm_file}, and ${_prover_rpm_file}"
@@ -1226,9 +1118,8 @@ install_linux_rpm() {
 
 openshell_snap_channel() {
   case "${OPENSHELL_VERSION:-}" in
-    dev) printf '%s\n' "latest/edge" ;;
     '') printf '%s\n' "latest/stable" ;;
-    *) error "Snap installs do not support OPENSHELL_VERSION=${OPENSHELL_VERSION}; use a native package" ;;
+    *) error "snap installs do not support OPENSHELL_VERSION=${OPENSHELL_VERSION}; use a native package" ;;
   esac
 }
 
@@ -1237,10 +1128,10 @@ wait_for_docker_daemon() {
   _elapsed=0
   _last_output=""
 
-  info "waiting for Docker daemon to become reachable..."
+  info "waiting for Docker daemon at /var/run/docker.sock to become reachable..."
   while [ "$_elapsed" -lt "$_timeout" ]; do
-    if _last_output="$(as_root docker info 2>&1)"; then
-      info "Docker daemon is reachable"
+    if _last_output="$(as_root env -u DOCKER_HOST -u DOCKER_CONTEXT docker --host unix:///var/run/docker.sock info 2>&1)"; then
+      info "Docker daemon at /var/run/docker.sock is reachable"
       return 0
     fi
     sleep 1
@@ -1249,10 +1140,39 @@ wait_for_docker_daemon() {
 
   [ -z "$_last_output" ] || printf '%s\n' "$_last_output" >&2
   if snap list docker >/dev/null 2>&1; then
-    as_root snap services docker >&2 || true
-    as_root snap changes >&2 || true
+    snap services docker >&2 || true
+    snap changes >&2 || true
   fi
-  error "Docker daemon did not become reachable within ${_timeout}s"
+  error "Docker daemon at /var/run/docker.sock did not become reachable within ${_timeout}s"
+}
+
+wait_for_user_docker_daemon() {
+  _timeout="${OPENSHELL_INSTALL_DOCKER_TIMEOUT:-30}"
+  _elapsed=0
+  _last_output=""
+
+  info "waiting for Docker daemon at /var/run/docker.sock to become reachable as ${TARGET_USER}..."
+  while [ "$_elapsed" -lt "$_timeout" ]; do
+    if _last_output="$(as_target_user env -u DOCKER_HOST -u DOCKER_CONTEXT docker --host unix:///var/run/docker.sock info 2>&1)"; then
+      info "Docker daemon at /var/run/docker.sock is reachable as ${TARGET_USER}"
+      return 0
+    fi
+    sleep 1
+    _elapsed=$((_elapsed + 1))
+  done
+
+  [ -z "$_last_output" ] || printf '%s\n' "$_last_output" >&2
+  error "Docker daemon at /var/run/docker.sock did not become reachable as ${TARGET_USER} within ${_timeout}s. Ensure ${TARGET_USER} can access the Docker socket, then log out and back in after changing group membership."
+}
+
+snap_gateway_mode() {
+  _mode="$(as_root snap get openshell gateway-mode 2>/dev/null || true)"
+  case "$_mode" in
+    user | system) printf '%s\n' "$_mode" ;;
+    disable) error "OpenShell snap gateway mode is disabled. Complete the gateway transition with 'sudo snap set openshell gateway-mode=user' or 'sudo snap set openshell gateway-mode=system', then rerun the installer." ;;
+    '') error "OpenShell snap gateway mode was not initialized" ;;
+    *) error "unsupported OpenShell snap gateway mode: ${_mode}" ;;
+  esac
 }
 
 # Copy the snap gateway's client bundle into the target user's snap state
@@ -1271,13 +1191,13 @@ copy_snap_client_bundle() {
   done
 }
 
-# Snap revisions that require mTLS ship the post-refresh hook that migrates
+# snap revisions that require mTLS ship the post-refresh hook that migrates
 # older plaintext configs.
 snap_gateway_uses_mtls() {
   [ -e "${OPENSHELL_SNAP_DIR:-/snap/openshell/current}/meta/hooks/post-refresh" ]
 }
 
-register_snap_gateway() {
+register_system_snap_gateway() {
   _register_bin="${OPENSHELL_REGISTER_BIN:-/snap/bin/openshell}"
 
   if snap_gateway_uses_mtls; then
@@ -1309,9 +1229,33 @@ register_snap_gateway() {
   esac
 }
 
+register_user_snap_gateway() {
+  _register_bin="${OPENSHELL_REGISTER_BIN:-/snap/bin/openshell}"
+  _endpoint="https://127.0.0.1:${LOCAL_GATEWAY_PORT}"
+
+  if _add_output="$(as_target_user "$_register_bin" gateway add "$_endpoint" --local --name openshell 2>&1)"; then
+    [ -z "$_add_output" ] || print_gateway_add_output "$_add_output"
+    return 0
+  else
+    _add_status=$?
+  fi
+
+  case "$_add_output" in
+    *"already exists"*)
+      info "local gateway already exists; removing and re-adding it..."
+      remove_snap_gateway_registration
+      as_target_user "$_register_bin" gateway add "$_endpoint" --local --name openshell
+      ;;
+    *)
+      printf '%s\n' "$_add_output" >&2
+      return "$_add_status"
+      ;;
+  esac
+}
+
 # The mTLS gateway rejects TLS handshakes without a client certificate, so
 # probe it with the root-owned client bundle.
-wait_for_snap_gateway_listener() {
+wait_for_system_snap_gateway_listener() {
   _timeout="${OPENSHELL_INSTALL_GATEWAY_TIMEOUT:-30}"
   _elapsed=0
   _last_output=""
@@ -1343,9 +1287,47 @@ wait_for_snap_gateway_listener() {
   error "local gateway listener did not become reachable at ${_probe_url} within ${_timeout}s"
 }
 
+wait_for_user_snap_gateway_listener() {
+  _timeout="${OPENSHELL_INSTALL_GATEWAY_TIMEOUT:-30}"
+  _elapsed=0
+  _last_output=""
+  _tls_dir="${TARGET_HOME}/snap/openshell/common/.local/state/openshell/tls"
+  _probe_url="https://127.0.0.1:${LOCAL_GATEWAY_PORT}/"
+
+  info "waiting for local gateway listener to become reachable..."
+  while [ "$_elapsed" -lt "$_timeout" ]; do
+    if _last_output="$(as_target_user curl -sS --max-time 2 \
+      --cacert "${_tls_dir}/ca.crt" \
+      --cert "${_tls_dir}/client/tls.crt" \
+      --key "${_tls_dir}/client/tls.key" \
+      -o /dev/null "$_probe_url" 2>&1)"; then
+      info "local gateway listener is reachable"
+      return 0
+    fi
+    sleep 1
+    _elapsed=$((_elapsed + 1))
+  done
+
+  [ -z "$_last_output" ] || printf '%s\n' "$_last_output" >&2
+  dump_local_gateway_diagnostics
+  error "local gateway listener did not become reachable at ${_probe_url} within ${_timeout}s"
+}
+
 install_linux_snap() {
   require_cmd snap
   set_linux_target_runtime_dir
+
+  if snap list openshell >/dev/null 2>&1; then
+    _existing_snap=true
+    _existing_mode="$(as_root snap get openshell gateway-mode 2>/dev/null || true)"
+  else
+    _existing_snap=false
+    _existing_mode=user
+  fi
+
+  if [ "$_existing_mode" = disable ]; then
+    error "OpenShell snap gateway mode is disabled. Complete the gateway transition with 'sudo snap set openshell gateway-mode=user' or 'sudo snap set openshell gateway-mode=system', then rerun the installer."
+  fi
 
   if snap list docker >/dev/null 2>&1; then
     error "the Docker snap is not currently compatible with OpenShell because its AppArmor confinement prevents OpenShell's hardened containers from starting.
@@ -1356,24 +1338,45 @@ Remove the Docker snap and install Docker Engine from a system package or Docker
 Install Docker Engine from a system package or Docker's package repository, then rerun this installer. The Docker snap is not currently compatible with OpenShell."
   fi
   info "using existing Docker installation"
-  wait_for_docker_daemon
+  if [ "$_existing_mode" = user ]; then
+    wait_for_user_docker_daemon
+  else
+    wait_for_docker_daemon
+  fi
 
   _channel="$(openshell_snap_channel)"
-  if snap list openshell >/dev/null 2>&1; then
+  if [ "$_existing_snap" = true ]; then
     info "refreshing OpenShell snap from ${_channel}..."
     as_root snap refresh openshell --channel="$_channel"
-    warn "restarting the OpenShell gateway to use the refreshed snap; active sandbox sessions will be interrupted"
   else
     info "installing OpenShell snap from ${_channel}..."
     as_root snap install openshell --channel="$_channel"
   fi
 
-  as_root snap restart openshell.gateway
+  _gateway_mode="$(snap_gateway_mode)"
+  if [ "$_gateway_mode" = system ]; then
+    warn "restarting the OpenShell gateway to use the refreshed snap; active sandbox sessions will be interrupted"
+    as_root snap restart openshell.system-gateway
+  else
+    # In case refreshing from an old snap which had a globally-enabled user
+    # gateway service, globally disable it, then just enable for the target user
+    as_root systemctl --global disable snap.openshell.user-gateway.service
+    as_target_user systemctl --user daemon-reload
+    as_target_user systemctl --user enable --now snap.openshell.user-gateway.service
+    if [ "$_existing_snap" = true ]; then
+      warn "restarting the OpenShell user gateway to use the refreshed snap; active sandbox sessions will be interrupted"
+      as_target_user systemctl --user restart snap.openshell.user-gateway.service
+    fi
+  fi
 
-  info "installed OpenShell snap from ${_channel}"
-  wait_for_snap_gateway_listener
   info "registering local gateway as ${TARGET_USER}..."
-  register_snap_gateway
+  if [ "$_gateway_mode" = system ]; then
+    wait_for_system_snap_gateway_listener
+    register_system_snap_gateway
+  else
+    wait_for_user_snap_gateway_listener
+    register_user_snap_gateway
+  fi
   OPENSHELL_REGISTER_BIN="/snap/bin/openshell"
   wait_for_local_gateway_status
 }
@@ -1384,7 +1387,6 @@ install_macos_homebrew() {
   _tmpdir="$(mktemp -d)"
   chmod 0755 "$_tmpdir"
   trap 'rm -rf "$_tmpdir"' EXIT
-  prepare_prerelease_assets "$_tmpdir"
   _formula_file="${_tmpdir}/openshell.rb"
   _formula_url="${GITHUB_URL}/releases/download/${RELEASE_TAG}/openshell.rb"
 
@@ -1393,7 +1395,6 @@ install_macos_homebrew() {
     error "failed to download ${_formula_url}; the selected release may not include a Homebrew formula"
   }
   chmod 0644 "$_formula_file"
-  patch_prerelease_homebrew_formula_urls "$_formula_file"
   patch_homebrew_formula "$_formula_file"
 
   _tap_formula_file="$(homebrew_formula_path "$HOMEBREW_TAP" "$HOMEBREW_FORMULA_NAME")"
@@ -1444,6 +1445,11 @@ main() {
         error "unknown option: $1"
         ;;
     esac
+  fi
+
+  if [ "$RELEASE_TAG" = "dev" ] || [ "$RELEASE_TAG" = "pre" ] || is_prerelease_tag "$RELEASE_TAG"; then
+    warn "Development and prerelease installs have moved to ${DESKTOP_URL}."
+    exit 1
   fi
 
   require_cmd curl

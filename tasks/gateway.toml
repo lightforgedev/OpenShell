@@ -1,25 +1,8 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Standalone gateway tasks
-
-["build:gateway"]
-description = "Build the standalone openshell-gateway binary"
-run = "cargo build -p openshell-gateway --bin openshell-gateway"
-hide = true
+# Development gateway on this worktree's local k3s cluster
 
 ["gateway"]
-description = "Run a standalone gateway with the detected compute driver"
-run = "bash tasks/scripts/gateway.sh"
-
-["gateway:docker"]
-description = "Run a standalone gateway with the bundled Docker compute driver"
-run = "bash tasks/scripts/gateway-docker.sh"
-
-["gateway:podman"]
-description = "Run a standalone gateway with the bundled Podman compute driver"
-run = "bash tasks/scripts/gateway-podman.sh"
-
-["gateway:vm"]
-description = "Run a standalone gateway with the bundled VM compute driver"
-run = "bash tasks/scripts/gateway-vm.sh"
+description = "Deploy a development gateway to a local k3s cluster and forward it to 127.0.0.1:8090"
+run = [{ task = "helm:k3s:create" }, "tasks/scripts/helm-k3s-local.sh deploy", { task = "helm:k3s:forward" }]
+run_windows = "echo Skipping gateway: the local k3s gateway is not supported on native Windows. See WINDOWS.md."

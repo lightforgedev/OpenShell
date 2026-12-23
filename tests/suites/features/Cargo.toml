@@ -3,4 +3,5 @@
 
 [workspace]
 resolver = "2"
-members = ["provider-refresh/keycloak"]
+members = ["*"]
+exclude = ["target"]

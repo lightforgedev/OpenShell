@@ -10,9 +10,9 @@ use openshell_core::proto::compute::v1::{
     DeleteWorkspaceResponse, EnsureWorkspaceRequest, EnsureWorkspaceResponse,
     GetCapabilitiesRequest, GetCapabilitiesResponse, GetSandboxRequest, GetSandboxResponse,
     ListSandboxesRequest, ListSandboxesResponse, StartSandboxRequest, StartSandboxResponse,
-    StopSandboxRequest, StopSandboxResponse, ValidateSandboxCreateRequest,
-    ValidateSandboxCreateResponse, WatchSandboxesEvent, WatchSandboxesRequest,
-    compute_driver_server::ComputeDriver,
+    StopSandboxRequest, StopSandboxResponse, SuspendSandboxRequest, SuspendSandboxResponse,
+    ValidateSandboxCreateRequest, ValidateSandboxCreateResponse, WatchSandboxesEvent,
+    WatchSandboxesRequest, compute_driver_server::ComputeDriver,
 };
 use std::pin::Pin;
 use tonic::{Request, Response, Status};
@@ -58,16 +58,22 @@ impl ComputeDriver for ComputeDriverService {
     ) -> Result<Response<AuthenticateSandboxResponse>, Status> {
         self.rpc_tracer
             .trace(openshell_otel::rpc::AUTHENTICATE_SANDBOX, async {
-                let credential = request.into_inner().credential;
+                let request = request.into_inner();
+                let credential = request.credential;
                 if credential.is_empty() {
                     return Err(Status::invalid_argument("credential is required"));
                 }
-                let (sandbox_id, runtime_identity) =
-                    self.driver.authenticate_sandbox(&credential).await?;
-                Ok(Response::new(AuthenticateSandboxResponse {
-                    sandbox_id,
-                    runtime_identity,
-                }))
+                if request.supervisor_registration {
+                    let identity =
+                        Box::pin(self.driver.authenticate_warm_supervisor(&credential)).await?;
+                    return Ok(Response::new(AuthenticateSandboxResponse {
+                        supervisor_registration: Some(identity),
+                        ..Default::default()
+                    }));
+                }
+                Ok(Response::new(
+                    self.driver.authenticate_sandbox(&credential).await?,
+                ))
             })
             .await
     }
@@ -165,6 +171,15 @@ impl ComputeDriver for ComputeDriverService {
                 }),
         )
         .await
+    }
+
+    async fn suspend_sandbox(
+        &self,
+        _request: Request<SuspendSandboxRequest>,
+    ) -> Result<Response<SuspendSandboxResponse>, Status> {
+        Err(Status::unimplemented(
+            "the Kubernetes compute driver does not support sandbox suspend",
+        ))
     }
 
     async fn stop_sandbox(
@@ -275,12 +290,17 @@ impl ComputeDriver for ComputeDriverService {
                     })?;
                 match self.driver.workspace_mode() {
                     WorkspaceMode::Managed => {
-                        self.driver
-                            .ensure_namespace(&workspace)
-                            .await
-                            .map_err(|e| Status::internal(e.to_string()))?;
+                        self.driver.ensure_namespace(&workspace).await.map_err(
+                            |error| match error {
+                                crate::KubernetesDriverError::Precondition(message) => {
+                                    Status::failed_precondition(message)
+                                }
+                                error => Status::internal(error.to_string()),
+                            },
+                        )?;
                     }
                     WorkspaceMode::Operator => {
+                        self.driver.wait_for_operator_allowlist().await?;
                         if let Some(allowlist) = self.driver.operator_allowlist()
                             && !allowlist.contains(&workspace)
                         {
@@ -343,6 +363,38 @@ impl ComputeDriver for ComputeDriverService {
     }
 }
 
+#[tonic::async_trait]
+impl openshell_core::compute::ComputeDriver for ComputeDriverService {
+    async fn update_sandbox_configuration(
+        &self,
+        request: Request<openshell_core::proto::compute::v1::UpdateSandboxConfigurationRequest>,
+    ) -> Result<
+        Response<openshell_core::proto::compute::v1::UpdateSandboxConfigurationResponse>,
+        Status,
+    > {
+        self.rpc_tracer
+            .trace(openshell_otel::rpc::UPDATE_SANDBOX_CONFIGURATION, async {
+                self.driver
+                    .update_sandbox_configuration(&request.into_inner())
+                    .await
+                    .map_err(|error| {
+                        Status::from(openshell_core::ComputeDriverError::from(error))
+                    })?;
+                Ok(Response::new(
+                    openshell_core::proto::compute::v1::UpdateSandboxConfigurationResponse {},
+                ))
+            })
+            .await
+    }
+}
+
+#[tonic::async_trait]
+impl openshell_core::proto::compute::v1::compute_driver_configuration_updates_server::ComputeDriverConfigurationUpdates for ComputeDriverService {
+    async fn update_sandbox_configuration(&self, request: Request<openshell_core::proto::compute::v1::UpdateSandboxConfigurationRequest>) -> Result<Response<openshell_core::proto::compute::v1::UpdateSandboxConfigurationResponse>, Status> {
+        openshell_core::compute::ComputeDriver::update_sandbox_configuration(self, request).await
+    }
+}
+
 fn workspace_delete_requires_namespace_access(mode: WorkspaceMode) -> bool {
     matches!(mode, WorkspaceMode::Managed)
 }
@@ -358,26 +410,19 @@ mod tests {
     async fn tracing_in_process_service_preserves_the_driver_rpc_server_boundary() {
         use super::*;
         use crate::KubernetesComputeConfig;
-        use opentelemetry_sdk::trace::{InMemorySpanExporterBuilder, SdkTracerProvider};
         use tracing::{Instrument as _, instrument::WithSubscriber as _};
         use tracing_subscriber::layer::SubscriberExt as _;
 
         let _tracing_lock = openshell_otel_test_support::tracing_test_lock().await;
-        let gateway_exporter = InMemorySpanExporterBuilder::new().build();
-        let gateway_provider = SdkTracerProvider::builder()
-            .with_simple_exporter(gateway_exporter.clone())
-            .build();
-        let driver_exporter = InMemorySpanExporterBuilder::new().build();
-        let driver_provider = SdkTracerProvider::builder()
-            .with_simple_exporter(driver_exporter.clone())
-            .build();
+        let gateway_in_memory = openshell_otel_test_support::InMemorySpans::default();
+        let driver_in_memory = openshell_otel_test_support::InMemorySpans::default();
         let subscriber = tracing_subscriber::registry()
             .with(openshell_otel::layer_excluding_target_prefixes(
-                &gateway_provider,
+                gateway_in_memory.provider(),
                 "gateway-test",
                 crate::otel_tracing::TRACING.in_process_targets(),
             ))
-            .with(crate::otel_tracing::TRACING.in_process_layer(&driver_provider));
+            .with(crate::otel_tracing::TRACING.in_process_layer(driver_in_memory.provider()));
         let service = ComputeDriverService::new_in_process(KubernetesComputeDriver::new_for_test(
             KubernetesComputeConfig::default(),
         ));
@@ -409,11 +454,9 @@ mod tests {
         .with_subscriber(subscriber)
         .await
         .expect_err("missing sandbox should fail");
-        gateway_provider.force_flush().unwrap();
-        driver_provider.force_flush().unwrap();
 
-        let gateway_spans = gateway_exporter.get_finished_spans().unwrap();
-        let driver_spans = driver_exporter.get_finished_spans().unwrap();
+        let gateway_spans = gateway_in_memory.finished();
+        let driver_spans = driver_in_memory.finished();
         let client = gateway_spans
             .iter()
             .find(|span| span.name == "openshell.compute.v1.ComputeDriver/GetCapabilities")
@@ -452,24 +495,20 @@ mod tests {
             failed.status,
             opentelemetry::trace::Status::Error { .. }
         ));
-        gateway_provider.shutdown().unwrap();
-        driver_provider.shutdown().unwrap();
+        gateway_in_memory.provider().shutdown().unwrap();
+        driver_in_memory.provider().shutdown().unwrap();
     }
 
     #[tokio::test]
     async fn tracing_in_process_stream_span_lives_until_stream_failure() {
         use super::*;
-        use opentelemetry_sdk::trace::{InMemorySpanExporterBuilder, SdkTracerProvider};
         use tracing::instrument::WithSubscriber as _;
         use tracing_subscriber::layer::SubscriberExt as _;
 
         let _tracing_lock = openshell_otel_test_support::tracing_test_lock().await;
-        let exporter = InMemorySpanExporterBuilder::new().build();
-        let provider = SdkTracerProvider::builder()
-            .with_simple_exporter(exporter.clone())
-            .build();
+        let in_memory = openshell_otel_test_support::InMemorySpans::default();
         let subscriber = tracing_subscriber::registry()
-            .with(crate::otel_tracing::TRACING.in_process_layer(&provider));
+            .with(crate::otel_tracing::TRACING.in_process_layer(in_memory.provider()));
 
         async {
             let span = tracing::info_span!(
@@ -485,9 +524,8 @@ mod tests {
             )]));
             let mut stream = TracedWatchStream::new(inner, span);
 
-            provider.force_flush().unwrap();
             assert!(
-                exporter.get_finished_spans().unwrap().is_empty(),
+                in_memory.finished().is_empty(),
                 "server span must remain open while the response stream is alive"
             );
             stream
@@ -499,9 +537,8 @@ mod tests {
         }
         .with_subscriber(subscriber)
         .await;
-        provider.force_flush().unwrap();
 
-        let spans = exporter.get_finished_spans().unwrap();
+        let spans = in_memory.finished();
         let span = spans
             .iter()
             .find(|span| span.name == "openshell.compute.v1.ComputeDriver/WatchSandboxes")
@@ -510,23 +547,19 @@ mod tests {
             span.status,
             opentelemetry::trace::Status::Error { .. }
         ));
-        provider.shutdown().unwrap();
+        in_memory.provider().shutdown().unwrap();
     }
 
     #[tokio::test]
     async fn tracing_in_process_stream_records_ok_when_stream_completes() {
         use super::*;
-        use opentelemetry_sdk::trace::{InMemorySpanExporterBuilder, SdkTracerProvider};
         use tracing::instrument::WithSubscriber as _;
         use tracing_subscriber::layer::SubscriberExt as _;
 
         let _tracing_lock = openshell_otel_test_support::tracing_test_lock().await;
-        let exporter = InMemorySpanExporterBuilder::new().build();
-        let provider = SdkTracerProvider::builder()
-            .with_simple_exporter(exporter.clone())
-            .build();
+        let in_memory = openshell_otel_test_support::InMemorySpans::default();
         let subscriber = tracing_subscriber::registry()
-            .with(crate::otel_tracing::TRACING.in_process_layer(&provider));
+            .with(crate::otel_tracing::TRACING.in_process_layer(in_memory.provider()));
 
         async {
             let span = tracing::info_span!(
@@ -545,9 +578,8 @@ mod tests {
         }
         .with_subscriber(subscriber)
         .await;
-        provider.force_flush().unwrap();
 
-        let spans = exporter.get_finished_spans().unwrap();
+        let spans = in_memory.finished();
         let span = spans
             .iter()
             .find(|span| span.name == "openshell.compute.v1.ComputeDriver/WatchSandboxes")
@@ -556,23 +588,19 @@ mod tests {
             attribute.key.as_str() == "rpc.response.status_code"
                 && attribute.value.to_string() == "OK"
         }));
-        provider.shutdown().unwrap();
+        in_memory.provider().shutdown().unwrap();
     }
 
     #[tokio::test]
     async fn tracing_in_process_stream_leaves_status_unset_when_dropped() {
         use super::*;
-        use opentelemetry_sdk::trace::{InMemorySpanExporterBuilder, SdkTracerProvider};
         use tracing::instrument::WithSubscriber as _;
         use tracing_subscriber::layer::SubscriberExt as _;
 
         let _tracing_lock = openshell_otel_test_support::tracing_test_lock().await;
-        let exporter = InMemorySpanExporterBuilder::new().build();
-        let provider = SdkTracerProvider::builder()
-            .with_simple_exporter(exporter.clone())
-            .build();
+        let in_memory = openshell_otel_test_support::InMemorySpans::default();
         let subscriber = tracing_subscriber::registry()
-            .with(crate::otel_tracing::TRACING.in_process_layer(&provider));
+            .with(crate::otel_tracing::TRACING.in_process_layer(in_memory.provider()));
 
         async {
             let span = tracing::info_span!(
@@ -591,9 +619,8 @@ mod tests {
         }
         .with_subscriber(subscriber)
         .await;
-        provider.force_flush().unwrap();
 
-        let spans = exporter.get_finished_spans().unwrap();
+        let spans = in_memory.finished();
         let span = spans
             .iter()
             .find(|span| span.name == "openshell.compute.v1.ComputeDriver/WatchSandboxes")
@@ -604,7 +631,7 @@ mod tests {
                 .iter()
                 .all(|attribute| attribute.key.as_str() != "rpc.response.status_code")
         );
-        provider.shutdown().unwrap();
+        in_memory.provider().shutdown().unwrap();
     }
 
     #[test]

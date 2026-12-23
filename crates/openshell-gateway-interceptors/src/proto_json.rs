@@ -308,6 +308,7 @@ mod tests {
         let codec =
             ProtoJsonCodec::from_descriptor_set(openshell_core::FILE_DESCRIPTOR_SET).unwrap();
         let request = CreateSandboxRequest {
+            parent: String::new(),
             request_id: String::new(),
             spec: Some(SandboxSpec {
                 providers: vec!["github".to_string()],
@@ -334,6 +335,28 @@ mod tests {
             .unwrap();
         let decoded = CreateSandboxRequest::decode(encoded.as_slice()).unwrap();
         assert_eq!(decoded, request);
+    }
+
+    #[test]
+    fn operator_credential_response_omits_values_inside_maps() {
+        let codec = ProtoJsonCodec::openshell().unwrap();
+        let response = openshell_core::proto::GetProviderCredentialsResponse {
+            credentials: HashMap::from([(
+                "ACCESS_TOKEN".to_string(),
+                openshell_core::proto::ProviderCredentialValue {
+                    value: "must-not-observe".to_string(),
+                    expiration_time: None,
+                },
+            )]),
+        };
+        let view = codec
+            .decode_bytes_to_interceptor_json(
+                "openshell.v1.GetProviderCredentialsResponse",
+                &response.encode_to_vec(),
+            )
+            .unwrap();
+        assert!(view["credentials"]["ACCESS_TOKEN"].get("value").is_none());
+        assert!(!view.to_string().contains("must-not-observe"));
     }
 
     #[test]

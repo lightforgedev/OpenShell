@@ -3,14 +3,17 @@
 
 //! Compute-driver delegated sandbox bootstrap authentication.
 
-use super::authenticator::Authenticator;
+use super::authenticator::{AuthFailureReason, AuthMechanism};
+use super::authenticator::{AuthRejection, Authentication, Authenticator, bearer_credential};
 use super::principal::{Principal, SandboxIdentitySource, SandboxPrincipal};
 use crate::compute::ComputeRuntime;
 use async_trait::async_trait;
-use tonic::Status;
+use tonic::{Code, Status};
 
 /// The only public gateway method on which driver-native credentials apply.
 pub const ISSUE_SANDBOX_TOKEN_PATH: &str = "/openshell.v1.OpenShell/IssueSandboxToken";
+pub const REGISTER_SUPERVISOR_PATH: &str =
+    "/openshell.supervisor.host.v1.SupervisorHost/RegisterSupervisor";
 
 #[derive(Clone, Debug)]
 pub struct ComputeDriverAuthenticator {
@@ -29,40 +32,85 @@ impl Authenticator for ComputeDriverAuthenticator {
         &self,
         headers: &http::HeaderMap,
         path: &str,
-    ) -> Result<Option<Principal>, Status> {
-        if path != ISSUE_SANDBOX_TOKEN_PATH {
-            return Ok(None);
+    ) -> Result<Authentication, AuthRejection> {
+        if path != ISSUE_SANDBOX_TOKEN_PATH && path != REGISTER_SUPERVISOR_PATH {
+            return Ok(Authentication::NotApplicable);
         }
 
-        let Some(credential) = headers
-            .get(http::header::AUTHORIZATION)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.strip_prefix("Bearer "))
-        else {
-            return Ok(None);
+        let Some(credential) = bearer_credential(headers) else {
+            return Ok(Authentication::NotApplicable);
         };
 
-        let authenticated = self.compute.authenticate_sandbox(credential).await?;
+        let authenticated = if path == REGISTER_SUPERVISOR_PATH {
+            self.compute
+                .authenticate_compute_credential(credential, true)
+                .await
+        } else {
+            self.compute.authenticate_sandbox(credential).await
+        }
+        .map_err(|status| reject(driver_failure_reason(status.code()), status))?;
+        if path == REGISTER_SUPERVISOR_PATH {
+            let identity = authenticated
+                .supervisor_registration
+                .filter(|identity| {
+                    !identity.route.is_empty()
+                        && !identity.generation.is_empty()
+                        && !identity.session_id.is_empty()
+                        && !identity.resource_claims.is_empty()
+                        && authenticated.sandbox_id.is_empty()
+                })
+                .ok_or_else(|| {
+                    reject(
+                        AuthFailureReason::UnknownIdentity,
+                        Status::permission_denied(
+                            "driver did not authenticate a physical supervisor",
+                        ),
+                    )
+                })?;
+            return Ok(Authentication::Accepted(Principal::SupervisorRegistration(
+                identity,
+            )));
+        }
         let sandbox_id = authenticated.sandbox_id;
         if sandbox_id.is_empty() {
-            return Err(Status::permission_denied(
-                "compute driver returned an empty sandbox identity",
+            return Err(reject(
+                AuthFailureReason::UnknownIdentity,
+                Status::permission_denied("compute driver returned an empty sandbox identity"),
             ));
         }
         if authenticated.runtime_identity.is_empty() {
-            return Err(Status::permission_denied(
-                "compute driver returned an empty runtime identity",
+            return Err(reject(
+                AuthFailureReason::UnknownIdentity,
+                Status::permission_denied("compute driver returned an empty runtime identity"),
             ));
         }
 
-        Ok(Some(Principal::Sandbox(SandboxPrincipal {
-            sandbox_id,
-            source: SandboxIdentitySource::ComputeDriver {
-                driver_name: self.compute.configured_driver_name().to_string(),
-                runtime_identity: authenticated.runtime_identity,
+        Ok(Authentication::Accepted(Principal::Sandbox(
+            SandboxPrincipal {
+                sandbox_id,
+                source: SandboxIdentitySource::ComputeDriver {
+                    driver_name: self.compute.configured_driver_name().to_string(),
+                    runtime_identity: authenticated.runtime_identity,
+                    application_endpoint: authenticated.application_endpoint,
+                },
+                trust_domain: Some("openshell".to_string()),
             },
-            trust_domain: Some("openshell".to_string()),
-        })))
+        )))
+    }
+}
+
+fn reject(reason: AuthFailureReason, status: Status) -> AuthRejection {
+    AuthRejection::new(AuthMechanism::ComputeDriver, reason, status)
+}
+
+fn driver_failure_reason(code: Code) -> AuthFailureReason {
+    match code {
+        Code::Unauthenticated
+        | Code::PermissionDenied
+        | Code::InvalidArgument
+        | Code::FailedPrecondition => AuthFailureReason::InvalidCredential,
+        Code::NotFound => AuthFailureReason::UnknownIdentity,
+        _ => AuthFailureReason::IdentityProviderUnavailable,
     }
 }
 
@@ -73,7 +121,6 @@ mod tests {
     use crate::compute::{NoopTestDriver, new_test_runtime_with_driver};
     use crate::persistence::Store;
     use std::sync::Arc;
-    use tonic::Code;
 
     fn bearer_headers(token: &str) -> http::HeaderMap {
         let mut headers = http::HeaderMap::new();
@@ -101,6 +148,7 @@ mod tests {
             )
             .await
             .unwrap()
+            .principal()
             .expect("driver credential should authenticate");
 
         let Principal::Sandbox(principal) = principal else {
@@ -112,10 +160,44 @@ mod tests {
             SandboxIdentitySource::ComputeDriver {
                 ref driver_name,
                 ref runtime_identity,
+                ..
             }
                 if driver_name == "external-kubernetes"
                     && runtime_identity == "test-runtime"
         ));
+    }
+
+    #[tokio::test]
+    async fn logical_sandbox_authentication_cannot_register_a_physical_supervisor() {
+        let auth = authenticator(NoopTestDriver::authenticating_sandbox("sandbox-a")).await;
+        assert_eq!(
+            auth.authenticate(
+                &bearer_headers("driver-credential"),
+                REGISTER_SUPERVISOR_PATH
+            )
+            .await
+            .unwrap_err()
+            .status
+            .code(),
+            Code::PermissionDenied
+        );
+    }
+
+    #[tokio::test]
+    async fn accepts_lowercase_bearer_scheme() {
+        let auth = authenticator(NoopTestDriver::authenticating_sandbox("sandbox-a")).await;
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::AUTHORIZATION,
+            http::HeaderValue::from_static("bearer driver-credential"),
+        );
+
+        let principal = auth
+            .authenticate(&headers, ISSUE_SANDBOX_TOKEN_PATH)
+            .await
+            .unwrap();
+
+        assert!(principal.principal().is_some());
     }
 
     #[tokio::test]
@@ -134,7 +216,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(result.is_none());
+        assert!(matches!(result, Authentication::NotApplicable));
     }
 
     #[tokio::test]
@@ -146,7 +228,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(result.is_none());
+        assert!(matches!(result, Authentication::NotApplicable));
     }
 
     #[tokio::test]
@@ -161,7 +243,8 @@ mod tests {
             .await
             .expect_err("empty identity must fail closed");
 
-        assert_eq!(error.code(), Code::PermissionDenied);
+        assert_eq!(error.status.code(), Code::PermissionDenied);
+        assert_eq!(error.reason, AuthFailureReason::UnknownIdentity);
     }
 
     #[tokio::test]
@@ -180,7 +263,8 @@ mod tests {
             .await
             .expect_err("empty runtime identity must fail closed");
 
-        assert_eq!(error.code(), Code::PermissionDenied);
+        assert_eq!(error.status.code(), Code::PermissionDenied);
+        assert_eq!(error.reason, AuthFailureReason::UnknownIdentity);
     }
 
     #[tokio::test]
@@ -199,7 +283,43 @@ mod tests {
             .await
             .expect_err("driver errors must propagate");
 
-        assert_eq!(error.code(), Code::Unavailable);
-        assert_eq!(error.message(), "driver unavailable");
+        assert_eq!(error.status.code(), Code::Unavailable);
+        assert_eq!(error.status.message(), "driver unavailable");
+        assert_eq!(error.mechanism, AuthMechanism::ComputeDriver);
+        assert_eq!(error.reason, AuthFailureReason::IdentityProviderUnavailable);
+    }
+
+    #[tokio::test]
+    async fn driver_credential_rejection_is_classified_by_status() {
+        for (code, reason) in [
+            (Code::Unauthenticated, AuthFailureReason::InvalidCredential),
+            (Code::PermissionDenied, AuthFailureReason::InvalidCredential),
+            (Code::NotFound, AuthFailureReason::UnknownIdentity),
+            (
+                Code::DeadlineExceeded,
+                AuthFailureReason::IdentityProviderUnavailable,
+            ),
+            (
+                Code::Internal,
+                AuthFailureReason::IdentityProviderUnavailable,
+            ),
+        ] {
+            let auth = authenticator(NoopTestDriver::failing_sandbox_authentication(
+                code,
+                "driver says no",
+            ))
+            .await;
+
+            let error = auth
+                .authenticate(
+                    &bearer_headers("driver-credential"),
+                    ISSUE_SANDBOX_TOKEN_PATH,
+                )
+                .await
+                .expect_err("driver errors must propagate");
+
+            assert_eq!(error.status.code(), code);
+            assert_eq!(error.reason, reason, "{code:?}");
+        }
     }
 }

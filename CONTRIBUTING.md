@@ -16,37 +16,28 @@ OpenShell is agent-first, not agent-only. The distinction matters:
 - **Do** use the skills in `.agents/skills/` — they exist to make your agent effective.
 - **Do** interrogate your agent until you understand every edge case and interaction in your changes.
 - **Don't** submit code you can't explain without your agent open.
-- **Don't** use agents as a substitute for understanding the system. Read the architecture docs.
+- **Don't** use agents as a substitute for understanding the system. Read the RFCs, crate READMEs, and published docs.
 
 ## First-Time Contributors
 
-We use a vouch system. This exists because AI makes it trivial to generate plausible-looking but low-quality contributions, and we can no longer trust by default.
-
-1. Open a [Vouch Request](https://github.com/NVIDIA/OpenShell/discussions/new?category=vouch-request) discussion.
-2. Describe what you want to change and why.
-3. Write in your own words. AI-generated vouch requests will be denied.
-4. A maintainer will comment `/vouch` if approved, and the request discussion
-   will close automatically.
-5. Once vouched, you can submit pull requests.
-
-**If you are not vouched, any pull request you open will be automatically closed.** Org members and collaborators with push access bypass this check.
+Pull requests from authors without write access must link an issue labeled `state:accepted`. See [Pull Requests](#pull-requests).
 
 ### Finding Work
 
-Issues labeled [`good first issue`](https://github.com/NVIDIA/OpenShell/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) are scoped, well-documented, and friendly to new contributors. Start there. If you need guidance, comment on the issue.
+Issues labeled [`good first issue`](https://github.com/ai-openshell/openshell/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) are scoped, well-documented, and friendly to new contributors. Start there. If you need guidance, comment on the issue.
 
-An open issue is not necessarily accepted or ready to be worked on. Human contributors should look for `state:accepted`, roadmap placement, `good first issue`, or `help wanted`, or ask a maintainer before starting. Unattended agents require the expected lifecycle state and the appropriate human-applied `agent:*` request label. An agent directly asked to work on a specific issue warns about missing or incomplete expected labels and continues with the requested phase without changing them.
+An open issue is not necessarily accepted or ready for implementation. Inspect the repository’s current `state:*` labels and ask a maintainer when its status is unclear. A direct user request authorizes an agent to perform the requested phase without changing the issue’s disposition.
 
 ## Before You Open an Issue
 
 Search open and closed issues for the same need. Bug reports and feature requests must include:
 
-1. **User Story:** who needs the change and what they need to do.
+1. **User Story:** attest that you personally use OpenShell and describe the specific use case and behavior you directly encountered or need. Agents must ask the human operator for this first-hand context before filing if it is missing.
 2. **Problem Statement:** a concise summary of what is broken or missing in the current behavior.
 3. **Impact / Why This Matters:** the consequences of the current behavior, the current workaround, and why that workaround is insufficient.
 4. **Acceptance Criteria:** specific, observable outcomes that define success.
 
-Feature requests must also propose a user-facing workflow and describe alternatives considered. Define the externally observable behavior and leave internal implementation choices open. Bug reports instead include minimal reproduction steps, the OpenShell version and relevant environment, and a small, redacted log excerpt when it materially clarifies the behavior.
+Feature requests must also propose a user-facing workflow and describe alternatives considered, including relevant OpenShell extension points. When an existing middleware, interceptor, provider, or other extension can satisfy the use case, prefer that path. Running another service alone is not grounds to dismiss it. For changes to configuration, CLI, SDK, or other user experience, include notional examples for human review. Bug reports must include reproduction steps using only an OpenShell deployment, the OpenShell version and relevant environment, and a small, redacted log excerpt when it materially clarifies the behavior. Do not install third-party tools solely to demonstrate reproducibility. Frame every issue entirely in terms of OpenShell.
 
 The project includes optional [agent skills](#agent-skills) for using OpenShell and contributing to the repository. Use them when they help you, but summarize any useful result in your own words rather than pasting a diagnostic transcript.
 
@@ -59,7 +50,7 @@ The project includes optional [agent skills](#agent-skills) for using OpenShell 
 
 ### When NOT to Open an Issue
 
-- General questions or open-ended discussion — use [GitHub Discussions](https://github.com/NVIDIA/OpenShell/discussions).
+- General questions or open-ended discussion — use [GitHub Discussions](https://github.com/ai-openshell/openshell/discussions).
 - Security vulnerabilities — follow [SECURITY.md](SECURITY.md) instead.
 
 ## Before You Submit a Change
@@ -68,13 +59,25 @@ Do not start substantial issue-backed work until a maintainer has accepted the i
 
 Use agents and the repository skills as needed to understand the affected code, evaluate tradeoffs, implement the smallest coherent change, and verify it. The pull request should explain what changed and how it was tested; it should not substitute an agent transcript for the contributor's understanding.
 
+The `OpenShell / Maintainer Approval` check accepts an approval from someone listed in [MAINTAINERS.md](MAINTAINERS.md). It also accepts a Gator App approval on the current head of a maintainer-authored pull request if every commit is authored by a listed maintainer and verified as signed by a maintainer or by GitHub when made on the web. The commits can come from different maintainers. Reviews from other contributors are welcome and count toward the general approval requirement, but they do not satisfy this check.
+
+On a new head, the required check waits for a review submission or dismissal.
+
+Pull requests that touch the enforcement machinery or reviewer routing — anything under `.github/workflows/`, `.github/actions/`, `MAINTAINERS.md`, `REVIEWERS.md`, `.github/CODEOWNERS`, or the enforcement and reviewer-routing scripts in `tasks/scripts/` — additionally require a code owner's approval, listed in [.github/CODEOWNERS](.github/CODEOWNERS). The status check reads its inputs from `main`, but a workflow triggered by a review runs the pull request's own copy of the workflow file, so GitHub's native code owner requirement is what keeps a change from disabling the gate that would have blocked it.
+
+Once your pull request represents [accepted work](#accepted-work), it needs exactly one `area:` label and any relevant `topic:` labels; see [Labeling and Notifications](#labeling-and-notifications) for guidance. Choose labels from the `area:*` and `topic:*` headings in [REVIEWERS.md](REVIEWERS.md); labels without a matching heading do not route reviewers. The [reviewer routing workflow](.github/workflows/review-readiness.yml) adds reviewers from that file based on these labels. The same workflow fails a ready PR from a personal fork that does not allow edits by maintainers; `gh pr create` enables that setting by default.
+
+Branch Checks requires accounts in `REVIEWERS.md` to appear in the repository collaborator list or have confirmed write or admin permission. Public read access alone does not qualify; read and triage accounts must appear in the collaborator list.
+
+If your pull request has been idle, ask for a reviewer in the pull request or in the CNCF Slack channel rather than waiting.
+
 ## Agent Skills
 
 OpenShell keeps skills for using the product separate from skills for developing the repository.
 
 ### Skills for Using OpenShell
 
-Public skills live in `skills/` and work without an OpenShell source checkout. Install them with `npx skills add NVIDIA/OpenShell`.
+Public skills live in `skills/` and work without an OpenShell source checkout. Install them with `npx skills add ai-openshell/openshell`.
 
 | Skill | Purpose |
 | --- | --- |
@@ -93,194 +96,86 @@ Contributor and maintainer skills live in `.agents/skills/`. They are marked int
 | --------------- | ------------------------- | --------------------------------------------------------------------------------------------------- |
 | Contributing    | `create-spike`            | Investigate a problem, produce a structured GitHub issue                                            |
 | Contributing    | `create-rfc`              | Create RFC proposals from the repository template                                                   |
+| Contributing    | `add-e2e-test`            | Add and validate a testkit test, suite or environment                                                |
 | Contributing    | `build-from-issue`        | Plan and implement work from a GitHub issue (maintainer workflow)                                   |
 | Contributing    | `create-github-issue`     | Create well-structured GitHub issues                                                                |
+| Contributing    | `create-security-advisory` | Prepare structured vulnerability reports and authorized private GitHub advisory drafts             |
 | Contributing    | `create-github-pr`        | Create pull requests with proper conventions                                                        |
 | Reviewing       | `review-github-pr`        | Summarize PR diffs and key design decisions                                                         |
-| Reviewing       | `review-security-issue`   | Assess security issues for severity and remediation                                                 |
+| Reviewing       | `omit-needless-words`     | Flag wordy, historical, duplicated, or out-of-spec prose and code in a change                       |
+| Reviewing       | `review-security-issue`   | Assess security issues and private advisories for severity and remediation                           |
 | Reviewing       | `fix-security-issue`      | Implement an approved security remediation plan                                                     |
 | Reviewing       | `watch-github-actions`    | Monitor CI pipeline status and logs                                                                 |
 | Reviewing       | `launch-openshell-gator`  | Launch and supervise OpenShell gator agents for issue and PR monitoring                             |
-| Reviewing       | `test-release-canary`     | Dispatch and iterate on the Release Canary workflow that smoke-tests published artifacts            |
-| Triage          | `triage-issue`            | Assess, classify, and route community-filed issues                                                  |
+| Maintenance     | `release-openshell`       | Pick the latest qualified prerelease and tag its commit as stable                                   |
+| Triage          | `triage-issue`            | Assess and route community-filed issues                                                  |
+| Triage          | `triage-helper`           | Report an issue or PR submitter's profile and contribution history alongside `triage-issue`        |
+| Triage          | `label-issue`             | Classify accepted issues and PRs, correct labels, and migrate legacy associations                   |
+| Triage          | `review-triage-queue`     | Create a local, read-only queue report from GitHub intake                                           |
+| Triage          | `apply-triage-action`     | Apply, reject, or defer one explicitly selected triage recommendation                               |
 | Platform        | `helm-dev-environment`    | Start and manage the local Kubernetes development environment                                       |
 | Platform        | `tui-development`         | Development guide for the ratatui-based terminal UI                                                 |
-| Platform        | `build-openshell-mxc-windows` | Maintain and validate the build-only x64 and ARM64 Windows MSVC lane                             |
+| Platform        | `build-openshell-mxc-windows` | Maintain and validate native x64 and ARM64 MSVC builds and MXC runtime on the `windows` branch |
 | Documentation   | `update-docs-from-commits` | Scan recent commits and draft doc updates for user-facing changes                                  |
 | Maintenance     | `sync-agent-infra`        | Detect and fix drift across agent-first infrastructure files                                        |
+| Maintenance     | `release-captain`         | Run the weekly release checklist, including desktop pin bumps                                       |
 | Reference       | `sbom`                    | Generate SBOMs and resolve dependency licenses                                                      |
 
-### Workflow Chains
+### Issue Workflow
 
-Skills connect into pipelines. Individual skill files don't describe these relationships.
+Community issues move through triage, technical validation, and human acceptance. The repository's `state:*` labels record these stages. Follow [Label Discovery](#label-discovery) before applying or interpreting them; do not assume a fixed label list. An agent may assess evidence and request missing information. A maintainer decides whether to accept valid work and where it belongs on the roadmap.
 
-- **Community inflow:** `triage-issue` → human disposition and roadmap placement → `create-spike` when needed → `build-from-issue`
-- **Internal development:** `create-spike` → human disposition and roadmap placement → `build-from-issue`
-- **Security:** `review-security-issue` → `fix-security-issue`
-- **Policy iteration:** `openshell-cli` → `generate-sandbox-policy`
+A direct request to an agent authorizes the requested planning or implementation. A request to plan alone does not authorize implementation. For unattended work, inspect current state descriptions, maintainer assignments, and comments to determine the authorized phase. Technical validation alone does not authorize implementation. Check for an existing owner, branch, or PR before starting.
 
-### Issue Lifecycle, Roadmap, and Agent Work
+Do not file suspected vulnerabilities as public issues. Follow [SECURITY.md](SECURITY.md). Use the specialized security skills for authorized review or remediation.
 
-OpenShell separates technical assessment, roadmap decisions, sequencing, and agent delegation.
+### Accepted Work
 
-An open issue is not automatically accepted or ready for implementation. Check its `state:*` label before starting work, and ask a maintainer when its status is unclear.
+Accepted work is work the project intends to pursue. Work submitted by a maintainer listed in the merged [MAINTAINERS.md](MAINTAINERS.md), or someone with repository `WRITE`, `MAINTAIN`, or `ADMIN` access, qualifies immediately. Other issues require a maintainer's acceptance, recorded with `state:accepted`.
 
-#### The Four Decisions
+A PR represents accepted work when any of these holds:
 
-Each issue can require four independent decisions:
+- Its author is a maintainer or has repository write access as described above.
+- It closes at least one issue in this repository that has `state:accepted`, and the PR author is that issue's submitter or a current assignee.
+- It carries `state:accepted`. Only accounts with triage access or above can apply labels, so the label records a deliberate decision. Removing the label revokes acceptance.
 
-| Decision | Question | Recorded by |
-|---|---|---|
-| Assessment | Is the report technically valid, and is there enough evidence to act on it? | `state:*` |
-| Disposition | Should OpenShell pursue the work? | `state:accepted`, roadmap placement, or closure as not planned |
-| Sequencing | Where does accepted work sit relative to everything else? | Placement on the [OpenShell Roadmap](https://github.com/orgs/NVIDIA/projects/233) |
-| Ownership | Will a human implement the issue, will a user directly instruct an agent, or will a maintainer queue it for an unattended agent? | Direct instruction or optional `agent:*` workflow |
+Use GitHub closing references such as `Closes #123` or `Fixes #123`.
 
-`state:validated` confirms that the factual assessment is complete, but it does not mean the project has accepted the work. A maintainer signals acceptance with `state:accepted` or roadmap placement. Roadmap placement also communicates sequencing, but it does not assign an owner or queue an unattended agent.
+The definition of accepted work is encoded in `.agents/agents/labeler/bin/acceptance.py` and should be directly imported where needed.
 
-#### Who Controls Each Decision
+Acceptance classifies work, not implementation quality or approval to merge. Existing issue-linking rules, the separate `PR Issue Acceptance` check (which requires every linked issue to be accepted for community authors), and maintainer/code-owner approvals still apply. Acceptance does not certify that the diff implements the issue, and the existing Dependabot gate exemption does not automatically qualify a PR as accepted work.
 
-Agents investigate issues, collect evidence, and report technical findings. Humans retain the product and investment decisions.
+### Labeling and Notifications
 
-| Action | Who performs it |
-|---|---|
-| Assess technical validity and impact | Triage agent or human triager |
-| Request missing evidence | Triage agent or human triager |
-| Mark the assessment complete with `state:validated` | Triage agent or human triager |
-| Accept or decline the work with `state:accepted`, roadmap placement, or closure | Maintainer |
-| Place the issue on the roadmap or move it | Maintainer |
-| Directly request an agent plan | User |
-| Queue an agent plan with `agent:plan-requested` | Maintainer |
-| Produce a plan, implement it, and open a pull request | Agent |
-| Directly request agent implementation | User |
-| Queue approved implementation with `agent:implementation-requested` | Maintainer |
+Labels drive notification streams as well as classification. Contributors use the GitHub app in Slack, and other integrations, to follow issues and PRs filtered by area or topic. Applying those labels can notify subscribers immediately, before they have chosen to follow the individual item.
 
-Agents do not apply `state:accepted`, place issues on the roadmap, or apply `agent:plan-requested` or `agent:implementation-requested`. A direct request may authorize work outside the recorded workflow, but it does not alter the issue's disposition or make the labels accurate.
+Apply `area:` and `topic:` classification labels only after the issue or PR meets the shared [accepted-work definition](#accepted-work). Once accepted, apply the relevant classification labels using the [label-issue skill](.agents/agents/labeler/skills/label-issue/SKILL.md) so subscribers can find the work.
 
-#### Issue State
+Do not classify an issue merely because it was filed or its subject is clear. Waiting until acceptance keeps label-filtered streams focused on work the project intends to pursue and avoids sending unaccepted intake to subscribers. Workflow labels such as `state:triage-needed` still record intake status; they do not establish acceptance.
 
-The `state:*` namespace records the issue's disposition for all contributors, regardless of who might implement it.
+Automatic classification at issue creation and filters that exclude unaccepted work are being discussed separately in [#5261](https://github.com/ai-openshell/openshell/issues/5261). Until that policy changes, defer classification labels until acceptance.
 
-| State | Meaning | Normal next action |
-|---|---|---|
-| `state:triage-needed` | The issue has not been assessed. New issues from users without repository write access receive this automatically. | Investigate the report and record the result. |
-| `state:needs-info` | The assessment needs specific evidence or reproduction details. | The reporter or another contributor supplies the requested information. |
-| `state:validated` | The factual assessment is complete. | A maintainer accepts the issue, declines it, or asks for more evidence. |
-| `state:accepted` | A maintainer decided that OpenShell should pursue the issue. | A human may implement it, or a maintainer may delegate work to an agent. |
+### Label Discovery
 
-Keep one of these states on an open issue. When new evidence resolves a `state:needs-info` request, reassess the issue and move it to `state:validated` if the evidence is sufficient.
+Classify SDK work with `topic:sdk:go`, `topic:sdk:python`, `topic:sdk:rust`, or `topic:sdk:typescript`. For work spanning SDKs, apply each supported language topic. Propose individual reviewer membership changes through review. Only apply a topic after its live definition and routing support are available.
 
-`state:stale` is an inactivity marker, not a lifecycle decision. Accepted issues and issues awaiting human disposition are exempt from stale handling. An issue in `state:needs-info` can become stale if no new evidence arrives.
+Retrieve every page of repository labels and their descriptions:
 
-#### Assessing an Incoming Issue
-
-Triage checks the user story, reproduction or workflow, environment, related issues, current releases, and the relevant code paths. The assessment ends in one of these outcomes:
-
-| Outcome | State or resolution |
-|---|---|
-| A bug is confirmed. | Replace the intake state with `state:validated`. |
-| A feature proposal is technically coherent and feasible. | Replace the intake state with `state:validated`. |
-| The report is credible but needs a deeper investigation or spike. | Add the `spike` label when available and use `state:validated` so a human can decide whether to invest in the investigation. |
-| Critical evidence is missing, or a faithful attempt cannot reproduce the problem. | Use `state:needs-info` and request the exact evidence needed. |
-| A released change already fixes the behavior. | Explain the fix and version. Close the issue only when the causal link is clear; otherwise request a retest. |
-| Another issue is the canonical report. | Link the canonical issue and close the duplicate. |
-| The behavior is expected or caused by unsupported configuration. | Explain the finding and close the issue with the appropriate GitHub reason. |
-| The report describes a security vulnerability. | Stop public triage and follow the private process in `SECURITY.md`. |
-
-Triage establishes facts and impact. It does not decide whether the project should spend time on the work.
-
-#### Human Disposition
-
-When an issue reaches `state:validated`, a maintainer chooses one of three paths:
-
-- **Accept:** apply `state:accepted`, place the issue on the roadmap, or do both. Either action signals that OpenShell should pursue the work; roadmap placement additionally records sequencing.
-- **Decline:** close it as not planned and record the rationale.
-- **Await more evidence:** replace `state:validated` with `state:needs-info` and leave it off the roadmap.
-
-Do not use `state:accepted` as shorthand for technical validity, roadmap sequencing, or agent authorization. It records the human decision that OpenShell should pursue the work. Roadmap placement records the same acceptance decision plus sequencing.
-
-#### Roadmap
-
-OpenShell does not use priority labels. Sequencing comes from the [OpenShell Roadmap](https://github.com/orgs/NVIDIA/projects/233): a maintainer associates an issue with a roadmap item, signaling acceptance and giving it timing. Issues tracked on the roadmap carry the `roadmap` label.
-
-An issue with `state:accepted` and no roadmap association is real work the project intends to do, but it is not scheduled. Ask a maintainer before starting on one.
-
-Roadmap placement does not assign an owner. A roadmap issue still needs a human contributor, a direct user instruction to an agent, or an unattended-agent queue label.
-
-`good first issue` and `help wanted` describe contributor suitability, not sequencing.
-
-#### Human or Agent Ownership
-
-A human contributor may implement an accepted issue without any `agent:*` label. Before starting, check for an assignee, linked pull request, active branch, or comment that shows someone else is already working on it.
-
-Maintainers use the `agent:*` workflow to queue work for always-on or unattended agents that scan issues. Keep exactly one agent-workflow label on the issue at a time. When a user directly asks an agent to plan or implement a specific issue, that instruction authorizes the requested phase even if the issue does not match the normal lifecycle or agent-workflow state. The agent warns about each missing or incomplete expected label and continues without changing the labels.
-
-| Agent workflow | Applied by | Meaning |
-|---|---|---|
-| `agent:plan-requested` | Maintainer | Ask an agent to produce an implementation plan. |
-| `agent:plan-ready` | Agent | The plan is ready for human review. |
-| `agent:implementation-requested` | Maintainer | The plan is approved and an agent may implement it. |
-| `agent:in-progress` | Agent | Authorized implementation is underway. |
-| `agent:pr-opened` | Agent | The implementation produced a pull request. |
-
-The normal delegated workflow is:
-
-```text
-(state:accepted OR roadmap placement)
-  |
-  +-- agent:plan-requested
-        |
-        +-- agent:plan-ready
-              |
-              +-- agent:implementation-requested
-                    |
-                    +-- agent:in-progress
-                          |
-                          +-- agent:pr-opened
+```shell
+gh api --paginate 'repos/{owner}/{repo}/labels?per_page=100' --jq '.[] | {name, description}'
 ```
 
-`agent:plan-requested` authorizes an unattended agent to pick up planning, not implementation. `agent:implementation-requested` confirms that a human reviewed the plan and authorizes an unattended agent to pick up implementation. Agents never apply either request label. Planning authority does not imply implementation authority.
+The default `gh label list` output is limited to 30 labels. Do not treat that first page as the complete workflow definition. If a description is missing or ambiguous, check maintainer instructions and issue comments for the intended meaning. If it remains unclear, ask a maintainer to define it before changing the state or starting unattended work. Do not infer authorization from a label name alone.
 
-#### Spikes
-
-Use a spike when the report is credible but technical uncertainty prevents a buildable plan. The triage assessment should identify the unknowns and the evidence the spike needs to produce.
-
-A maintainer first decides whether OpenShell should invest in the investigation. If accepted, the maintainer places it on the roadmap and may request agent work. The spike records its findings in an issue and uses:
-
-- `state:validated` when the evidence supports a human accept or decline decision.
-- `state:needs-info` when material evidence or an external decision is still missing.
-
-A completed spike does not automatically authorize implementation. The resulting issue follows the same human disposition process.
-
-#### Security Issues
-
-Do not file or discuss suspected vulnerabilities in a public GitHub issue. Follow the disclosure instructions in `SECURITY.md`.
-
-Maintainers use the specialized security review and remediation workflow for an authorized security issue. For unattended processing, it uses the same queue controls:
-
-1. A maintainer applies `agent:plan-requested` to request a security review and remediation plan.
-2. The review agent replaces it with `agent:plan-ready`.
-3. A maintainer reviews the plan and applies `agent:implementation-requested`.
-4. The remediation agent implements the approved plan.
-
-A user may instead directly request review or remediation from the specialized skill. If the corresponding queue label is missing, the agent warns and continues without changing it, but a request for review still does not authorize remediation. General implementation agents do not process issues labeled `topic:security`.
-
-#### When an Issue Is Ready for Work
-
-| You are | Ready when |
-|---|---|
-| A human contributor | The issue has `state:accepted`, roadmap placement, an invitation to contribute, or maintainer confirmation, and has no conflicting owner or implementation. |
-| An unattended agent scanning for planning work | The issue has `state:accepted` or roadmap placement, plus the human-applied `agent:plan-requested` label. |
-| An unattended agent scanning for implementation work | The issue has `state:accepted` or roadmap placement, plus an approved plan and the human-applied `agent:implementation-requested` label. |
-| An agent directly instructed by a user | The instruction explicitly requests the phase the agent will perform and the issue has no conflicting owner or implementation. Missing or incomplete workflow labels produce a warning, not a stop. |
-
-For unattended agents, `state:needs-info` blocks work until the requested evidence arrives, and `state:triage-needed` or `state:validated` blocks work unless a maintainer has separately placed the issue on the roadmap or applied `state:accepted`. For a directly instructed agent, these labels require a warning but do not themselves block the requested work. If information actually needed to do the work is unavailable, the agent reports that concrete blocker rather than treating the label as the blocker.
-
-#### Stale Issues
-
-Inactive issues and pull requests are automatically labeled `state:stale` after 14 days without activity. Automated closing is currently disabled. Comment on the item or remove `state:stale` to keep it active. Issues awaiting triage or human disposition, accepted issues, active agent workflows, and roadmap issues are exempt. `state:needs-info` may become stale when no new evidence arrives.
+When recording a triage outcome, replace the previous assessment state rather than accumulating assessment labels. Preserve maintainer acceptance, execution state, roadmap decisions, and unrelated labels.
 
 ## Prerequisites
+
+Native Windows development uses the [`windows` branch](https://github.com/ai-openshell/openshell/tree/windows).
+Follow [Native Windows support](WINDOWS.md) for checkout, MSVC prerequisites,
+runtime requirements, and limitations. Target Windows implementation PRs at
+`windows`. Shared documentation can merge into `main`, but Windows-specific
+source and task links must continue to point to `windows`.
 
 Install [mise](https://mise.jdx.dev/). This is used to set up the development environment.
 
@@ -304,22 +199,61 @@ echo '~/.local/bin/mise activate fish | source' >> ~/.config/fish/config.fish
 echo 'eval "$(~/.local/bin/mise activate zsh)"' >> ~/.zshrc
 ```
 
-Project requirements:
+Linux/macOS development requirements:
 
-- Rust 1.94+
+- Rust 1.95+
 - Python 3.11+
 - Docker (running)
-- CMake 3.16+ (only required when building with the `bundled-z3` feature)
+
+### Nix setup
+
+The `nix develop` shell and `nix run .#…` apps, such as tmachine and the test
+guests, need Nix with flakes. We recommend
+[Determinate Nix](https://docs.determinate.systems/), which CI also uses and
+which enables flakes by default. With another installer,
+[enable flakes](https://wiki.nixos.org/wiki/Flakes#Enabling_flakes_permanently)
+yourself.
+
+To download prebuilt dependencies instead of building them from source, add
+the OpenShell binary cache to your Nix configuration. With Determinate Nix, add
+these lines to
+[`/etc/nix/nix.custom.conf`](https://docs.determinate.systems/determinate-nix#configuration)
+and restart the Nix daemon:
+
+```text
+extra-substituters = https://openshell.cachix.org
+extra-trusted-public-keys = openshell.cachix.org-1:OAr5MunsfH5PZvUsfD08OtGx5RtcwdNZGJdU5FqLm5w=
+```
+
+With other installers, follow the setup instructions for the
+[`openshell` Cachix cache](https://app.cachix.org/cache/openshell).
 
 ### Z3 installation
 
 The `openshell-prover` crate and standalone `openshell-prover-cli` binary link
 directly against Z3. The `openshell-server` crate depends on the prover, and
 the `openshell-gateway` binary crate depends on `openshell-server` in turn.
-These packages forward a `bundled-z3` feature to
-`openshell-prover/bundled-z3`. The `openshell-cli` crate does not depend on Z3.
-On macOS and Linux, install the system Z3 development package; `z3-sys`
-discovers it through `pkg-config`.
+The `openshell-cli` crate does not depend on Z3. The Nix development shell
+supplies Z3. For builds outside that shell on macOS and Linux, install the
+system Z3 development package; `z3-sys` discovers it through `pkg-config`.
+The linker uses the installed static or shared library. The Nix development
+shell provides a static Z3 library.
+
+Without Z3, linking fails with `ld: library 'z3' not found`. To run a command
+that links Z3 from a plain terminal, wrap it in the Nix shell:
+
+```bash
+nix develop --command cargo test -p openshell-server --lib
+```
+
+If every crate then fails to compile with `Set a global default version with
+one of the following:`, the `RUSTC_WRAPPER=sccache` setting from `mise.toml`
+resolves to a mise shim with no installed `sccache`. Run `mise install`, or
+clear the wrapper for the command:
+
+```bash
+RUSTC_WRAPPER= nix develop --command cargo test -p openshell-server --lib
+```
 
 ```bash
 # macOS
@@ -332,15 +266,18 @@ sudo apt install libz3-dev
 sudo dnf install z3-devel
 ```
 
-If you prefer not to install Z3 system-wide, use the bundled Z3 feature. This
-compiles Z3 from source during the Rust build and requires CMake 3.16+:
+To build Z3 from source instead, enable `vendored-z3` (requires CMake and a C++
+compiler):
 
 ```bash
-cargo build -p openshell-prover --features bundled-z3
-cargo build -p openshell-prover-cli --features bundled-z3
+cargo build -p openshell-prover --features vendored-z3
+cargo build -p openshell-prover-cli --features vendored-z3
 ```
 
-For x86-64 and ARM64 Windows MSVC builds, use one of these Z3 paths:
+Local gateway image and E2E builds enable `vendored-z3` so their
+copied gateway binaries do not need a shared Z3 library in the runtime image.
+
+For x86-64 and ARM64 Windows MSVC builds from the `windows` branch, use one of these Z3 paths:
 
 - Prebuilt Z3 (the default for `windows:*` tasks): `z3-sys` downloads the
   pinned Z3 5.1.0 GitHub release for the target architecture on the first
@@ -353,29 +290,35 @@ For x86-64 and ARM64 Windows MSVC builds, use one of these Z3 paths:
   target-compatible MSVC Z3 library and `Z3_SYS_Z3_HEADER` at the full path to `z3.h`.
   The `windows:*` tasks use this path automatically when `Z3_LIBRARY_PATH_OVERRIDE`
   is set.
-- Bundled Z3: for direct Cargo builds, pass `--features bundled-z3` so `z3-sys`
-  builds Z3 from source.
 
 `openshell-prover` itself has no `bindgen`/`libclang` dependency, so building
 just this crate does not require `LIBCLANG_PATH`:
 
 ```powershell
-cargo build -p openshell-prover --target x86_64-pc-windows-msvc --features bundled-z3
+cargo build -p openshell-prover --target x86_64-pc-windows-msvc --features prebuilt-z3
 ```
 
 ### Windows full build
 
-To build the full set of Windows binaries, including `openshell-gateway.exe`
-and `openshell.exe`, use the `windows:build:x64` mise task instead of a
-single-crate `cargo build`. It downloads the pinned prebuilt Z3 release by default. A
-full build also compiles crates that use `bindgen` (e.g. the MXC driver on
-Windows), so it requires `libclang.dll`; if LLVM is not on the default search
+Run these commands in a `windows`-based checkout. To build the full set of
+Windows binaries, including `openshell-gateway.exe`, `openshell.exe`,
+`openshell-supervisor.exe`, and `openshell-windows-sandbox.exe`,
+use the `windows:build:x64` mise task instead of a
+single-crate `cargo build`. It downloads the pinned prebuilt Z3 release by default. The
+task looks for `libclang.dll` (installed with the Visual Studio C++ Clang tools)
+and fails if it cannot find it; if LLVM is not on the default search
 path, set `LIBCLANG_PATH` to the directory containing `libclang.dll`:
 
 ```powershell
 $env:LIBCLANG_PATH='C:\Program Files\Microsoft Visual Studio\2022\<Edition>\VC\Tools\Llvm\x64\bin'
 mise run --skip-tools windows:build:x64
 ```
+
+For ARM64, use `windows:build:arm64` with ARM64 MSVC components and host-native
+LLVM. Keep the matching `libz3.dll` staged by the build beside the executables.
+See [Windows validation](https://github.com/ai-openshell/openshell/blob/windows/TESTING.md#native-windows-validation)
+for the native Windows test requirements. Docker is not required for the native
+Windows build.
 
 To use a local x64 Z3 release instead of the prebuilt download, set
 `Z3_LIBRARY_PATH_OVERRIDE` and `Z3_SYS_Z3_HEADER` before running the task:
@@ -396,13 +339,36 @@ xcode-select --install
 
 ## Getting Started
 
+The gateway and shell shortcuts below describe Linux/macOS development.
+For native Windows, use the [Windows build and runtime instructions](WINDOWS.md).
+
 ```bash
 # One-time trust
 mise trust
 
-# Run a standalone gateway for local development
+# Start the gateway and leave it running
 mise run gateway
+
+# In another terminal
+mise run sandbox
 ```
+
+`mise run gateway` deploys your checkout to a local k3s cluster and forwards
+the gateway to `127.0.0.1:8090`. Ctrl-C stops forwarding. Rerun the task to
+deploy changes, or run `mise run helm:k3s:delete` to remove the cluster.
+See [local setup requirements](.agents/skills/helm-dev-environment/SKILL.md#prerequisites).
+
+The workspace build, check, lint, and test tasks (`build:rust:workspace`,
+`rust:check`, `rust:lint`, `test:rust`) and CI Branch Checks enable the
+`experimental` feature flag. Direct Cargo builds leave it off unless you pass
+`--features experimental`;
+prerelease and stable builds leave it off as well.
+
+Workspace builds select the Cedar runtime member and unify its shared policy
+features, so use per-package checks to verify that Cedar is excluded.
+
+The `experimental` build flag includes Cedar. Build the gateway and supervisor
+with `--features experimental`, or use published Release Dev artifacts.
 
 ## Building the `openshell` CLI
 
@@ -440,19 +406,54 @@ each worktree. Cache reuse therefore depends on the compiler inputs: outputs
 that embed absolute paths, including Rust dependencies in some builds, can
 still miss across worktrees.
 
+### Updating the Rust toolchain
+
+`rust-toolchain.toml` is the only place to set the Rust version by hand. Mise
+reads it, so `mise.toml` carries no separate pin. To update the toolchain:
+
+1. Change `channel` in `rust-toolchain.toml`.
+2. Run `mise lock` to refresh `mise.lock`.
+3. Run `nix flake update rust-overlay` to move `flake.lock` to a revision that
+   provides the release. A new release can take a day or more to appear there.
+4. Run `mise run rust:lint` and fix new diagnostics in the same change. Use the
+   mise toolchain, which CI uses; the Nix shell's clippy can differ.
+5. Keep `rust-version` in `Cargo.toml` at or below the new toolchain, and raise
+   it only when the code needs a newer standard library.
+
+Downstream repositories that pin an OpenShell revision, such as
+[ai-openshell/desktop](https://github.com/ai-openshell/desktop), take the new
+toolchain when they update that pin.
+
+## Container Image Base Overrides
+
+The gateway and supervisor Dockerfiles accept `GATEWAY_BASE_IMAGE` and
+`SUPERVISOR_BASE_IMAGE` build arguments. Omitting them keeps the pinned
+distroless defaults. To build with your own bases, pass the argument through
+the corresponding task:
+
+```shell
+mise run build:docker:gateway -- --build-arg GATEWAY_BASE_IMAGE=registry.example.com/gateway-base:tag
+mise run build:docker:supervisor -- --build-arg SUPERVISOR_BASE_IMAGE=registry.example.com/supervisor-base:tag
+```
+
+Choose bases that provide the GNU runtime libraries required by the binaries
+and CA certificates for the target architecture. Validate the resulting images
+with your deployment. The sandbox image uses `scratch` and has no base override.
+
 ## Main Tasks
 
 These are the primary `mise` tasks for day-to-day development:
 
 | Task                 | Purpose                                                 |
 | -------------------- | ------------------------------------------------------- |
-| `mise run gateway`   | Run a standalone gateway for local development          |
+| `mise run gateway`   | Deploy a development gateway to a local k3s cluster     |
 | `mise run sandbox`   | Create or reconnect to the dev sandbox                  |
 | `mise run test`      | Default test suite                                      |
-| `mise run e2e`       | Default end-to-end test lane                            |
 | `mise run ci`        | Full local CI checks (lint, compile/type checks, tests) |
 | `mise run docs`      | Validate Fern docs locally                              |
 | `mise run helm:docs` | Regenerate the Helm chart README                        |
+| `mise run monitoring:generate` | Render OpenShell Grafana dashboards           |
+| `mise run monitoring:check` | Check and render the monitoring mixin            |
 | `mise run clean`     | Clean build artifacts                                   |
 
 ## Project Structure
@@ -461,19 +462,27 @@ These are the primary `mise` tasks for day-to-day development:
 | --------------- | --------------------------------------------- |
 | `crates/`       | Rust crates                                   |
 | `crates/openshell-policy-schema/` | Canonical authored policy DTOs and bounded YAML/JSON parser |
+| `crates/openshell-policy-cedar/` | Validation and evaluation for Cedar-authored sandbox policies, enabled by the development `experimental` feature |
+| `crates/openshell-policy-cedar-schema/` | Canonical Cedar schema and entity, action, and context names, linked only with the `experimental` feature |
+| `crates/openshell-policy-cedar-adapter/` | Cedar analysis adapted to policy messages for gateway and runtime composition |
+| `crates/openshell-policy-cedar-runtime/` | Cedar implementation of the shared runtime contracts, selected by supervisor composition |
+| `crates/openshell-policy-cedar-analysis/` | Symbolic analysis of Cedar policies with the cvc5 solver, linked only with the gateway `experimental` feature |
+| `crates/openshell-policy-runtime-interface/` | Shared policy decisions, request metadata, snapshots, and staged reload contracts; no engine implementations |
 | `crates/openshell-prover-cli/` | Standalone local policy boundary checker |
-| `python/`       | Python SDK and bindings                       |
-| `sdk/go/`       | Go SDK (types, gRPC clients, converters)      |
-| `sdk/typescript/` | TypeScript SDK (Connect client and generated protobuf bindings) |
 | `proto/`        | Protocol buffer definitions and [public API conventions](proto/README.md) |
 | `tasks/`        | `mise` task definitions and build scripts     |
+| `tests/testkit/` | Support library for SDK-driven end-to-end suites |
+| `tests/policy-conformance/` | Policy backend conformance through production networking paths |
+| `tests/suites/` | End-to-end suites, grouped by test family |
+| `tests/tmachine/` | QEMU test machines built from Nix file-level layers and Layer 2 Ansible installers, and the `Session` API that drives them ([README](tests/tmachine/README.md)) |
+| `tests/runner/` | `openshell-test-runner`: builds a test family for tmachine guests, runs it in a tmachine environment and checks the results |
 | `deploy/`       | Dockerfiles, Helm chart, Kubernetes manifests |
 | `docs/`         | Published Fern docs source, navigation, and content assets |
 | `fern/`         | Fern site config, components, and theme assets |
-| `architecture/` | Architecture docs and plans                   |
+| `plans/`        | Local plans (git-ignored)                     |
 | `rfc/`          | Request for Comments proposals                |
 | `skills/`       | Public skills for using and operating OpenShell |
-| `.agents/`      | Contributor skills and persona definitions    |
+| `.agents/`      | Contributor skills and [agents](.agents/agents/README.md) |
 
 ## RFCs
 
@@ -506,22 +515,58 @@ mise run docs
 
 PRs that touch `docs/**` or `fern/**` are validated by `.github/workflows/branch-docs.yml`, and they get a preview when `FERN_TOKEN` is available to the workflow.
 
-Release Dev publishes the `dev` docs version from `main`. Release Tag publishes an immutable stable version and updates `latest`. See [fern/README.md](fern/README.md) for the source layout, version model, and publishing workflows.
+Release Dev publishes the `dev` docs version from `main`. Release publishes an immutable stable version and updates `latest`. See [fern/README.md](fern/README.md) for the source layout, version model, and publishing workflows.
 
 `docs/` is the source-of-truth docs tree. `fern/` contains the site configuration, components, theme assets, and its README.
 
 See [docs/CONTRIBUTING.mdx](docs/CONTRIBUTING.mdx) for the current docs authoring guide.
 
+## Stale Issues and Pull Requests
+
+Issues receive `state:stale` after 28 days without activity; pull requests receive it after 14 days. Issues and pull requests labeled `roadmap`, `lifecycle:frozen`, or `state:frozen` are exempt from stale marking and automatic closure. Both frozen labels are supported while the naming convention is being decided. Issues and pull requests close after another 14 days without activity. Comment on an item to reset the inactivity timer and remove its stale label.
+
 ## Pull Requests
 
-1. Create a feature branch from `main`.
+1. Create a branch from `main`, or from the parent PR branch for dependent work, following [Branch Names](#branch-names).
 2. Make your changes with tests.
-3. Run `mise run ci` to verify.
+3. Run the checks appropriate to the affected code and behavior, as described below.
 4. Open a PR using the `create-github-pr` skill or manually following the [PR template](.github/PULL_REQUEST_TEMPLATE.md).
 
-PRs for new features, user-visible behavior changes, public API changes, architecture changes, or multi-PR efforts must link an accepted issue. Small documentation fixes, mechanical maintenance, and obvious localized bug fixes may omit a separate issue when the PR contains enough context to review the decision and implementation together.
+For release notes, describe the user-facing change in a few short, easy-to-read sentences in the optional **Release Notes** section of the PR description. Keep the section concise. Stable releases use it when non-empty; otherwise they summarize the PR title and description.
 
-In the PR's **Related Issue** section, use `Fixes #NNN` or `Closes #NNN` when an issue is required. For an exempt change, write `No issue required:` followed by a brief reason. Security fixes follow the private disclosure process in [SECURITY.md](SECURITY.md).
+Every PR must close an existing issue, except automated dependency updates and the build and flaky-test fixes described below. In the PR's **Related Issue** section, use `Closes #NNN` for the issue covering that PR's scope. Split multi-PR work into a closable issue for each PR; a tracking issue can link them. Security fixes follow the private disclosure process in [SECURITY.md](SECURITY.md).
+
+Authors without write access to the target repository must link at least one issue with `state:accepted`, and every linked issue must be accepted. This applies to drafts and direct requests to agents. Authors with verified `WRITE`, `MAINTAIN`, or `ADMIN` access may create a PR without the acceptance label; they must still follow the issue-linking requirement above. PR body text, roadmap placement, and other labels do not bypass acceptance.
+
+The `PR Issue Acceptance` workflow reports the native `OpenShell / PR Issue Acceptance` job result for the triggering PR when it is opened, edited, reopened, or updated with new commits. It does not publish a shared commit status; lookup and execution errors fail the job. Link accepted issues in this repository using `Fixes #NNN` or `Closes #NNN`; GitHub recognizes closing references when a PR targets the default branch. Rerun the workflow after issue labels change. Making the job required for merging and configuring any required Actions event policy are separate repository settings; merge-queue support is not included.
+
+Automated dependency update PRs, including Dependabot PRs, are exempt from the separate issue and closing-reference requirement. Human-authored dependency updates follow the normal issue requirement. The exception does not bypass `PR Issue Acceptance` for authors without repository write access or change applicable verification, review, or private vulnerability disclosure requirements.
+
+Authors with `WRITE`, `MAINTAIN`, or `ADMIN` access may open a PR that only fixes a broken build or flaky tests without a separate issue. Describe the failure in the PR instead. Authors without write access follow the normal issue and acceptance requirements.
+
+### Automatic Acceptance Labeling
+
+The existing [review-readiness workflow](.github/workflows/review-readiness.yml) checks [accepted work](#accepted-work) when a PR is opened and adds `state:accepted` if it qualifies. The label event's `intent.rationale` contains JSON with `schema: openshell-acceptance-v1` and a `basis`: `maintainer`, `repository_permission` (with `permission`), `accepted_issue` (with issue number and author/assignee `relationship`), or `recorded_label`. This includes drafts and PRs awaiting area/topic classification. Reviewer requests still wait until a PR is ready and has an area label.
+
+This is an additive check at creation, not continuous reconciliation: later edits, permission changes, and issue-label or assignment changes do not refresh or remove the PR label. The shared library is read-only; review-readiness applies the label. The label does not replace the issue-acceptance gate or merge approvals.
+
+### Branch Names
+
+Use `<type>/<issue-id>-<short-description>/<github-username>` for contributor branches. Choose the Conventional Commit type that describes the work, such as `feat`, `fix`, `refactor`, `chore`, `perf`, `docs`, `test`, or `ci`. The description is a short lowercase slug separated by hyphens; the final component is your GitHub login, not initials.
+
+For example, issue 1234 with contributor `octocat` uses `feat/1234-add-pagination/octocat`. A PR without an issue omits the issue ID, such as `fix/flaky-sandbox-tests/octocat`. Dependent PRs follow the same naming rule and branch from their parent PR's branch.
+
+Branches created by automation, such as Dependabot, keep their generated names. For private security work, follow the authorized disclosure workflow and use a neutral description that does not expose vulnerability details.
+
+### Choose Verification for the Change
+
+Choose checks based on the files changed and the behavior they can affect. Run the relevant formatter, linter, type or compile checks, and tests for those areas. Include dependent components when a shared API, schema, dependency, or build change can affect them.
+
+For contributor guidance, skills, Markdown, and issue or PR templates, validate formatting, links, YAML, and cross references as applicable. Run docs validation when published docs or navigation change. These changes do not require full Rust or SDK suites when they cannot affect those components.
+
+For code changes, run tests for the affected crates or SDKs and their dependent behavior. For sandbox, policy, or deployment infrastructure changes, run the relevant E2E lane. Broaden verification when the change spans components, focused checks fail, or a concrete regression risk remains.
+
+`mise run ci` runs the full repository checks, and `mise run pre-commit` runs broad formatting and lint checks. Use them when that scope is warranted; they are not blanket prerequisites for every change. Report what actually ran and any relevant limitation in the PR. Stop once the checks needed for the change have passed.
 
 ### Commit Messages
 
@@ -557,7 +602,7 @@ chore(deps): bump tokio to 1.40
 
 ### DCO
 
-All human contributions must include a `Signed-off-by` line in each commit message. This certifies you have the right to submit the work under the project license. Dependabot-authored dependency update PRs are allowlisted because the bot cannot sign commits.
+All human contributions must include a `Signed-off-by` line in each commit message. This certifies you have the right to submit the work under the project license. The DCO check fails a PR if any of its commits lacks the trailer; add it with `git rebase --signoff` and force-push.
 
 The project uses version 1.1 of the [Developer Certificate of Origin](https://developercertificate.org/):
 
@@ -599,11 +644,18 @@ By making a contribution to this project, I certify that:
 ```
 
 ```bash
-git commit -s -m "feat(sandbox): add new capability"
+git commit --signoff --message "feat(sandbox): add new capability"
 ```
 
-DCO sign-off is separate from cryptographic commit signing. CI requires signing for org members so that copy-pr-bot can mirror your PR automatically; see [CI.md](CI.md#commit-signing) for setup.
+DCO sign-off is separate from cryptographic commit signing, and the two have different requirements:
+
+- **DCO sign-off** (`--signoff`) adds the `Signed-off-by` trailer to each commit. It applies to every contributor and every commit.
+- **Cryptographic commit signing** applies to org members and collaborators only; see [CI.md](CI.md#commit-signing) for setup.
+
+### PR testing checklist
+
+Only mark a checklist item as complete after you have run and verified it, not as a plan for what you intend to test. Unchecked boxes at submission are fine; they show what still needs verification before merge.
 
 ## CI
 
-How PR CI runs, the `test:e2e`, `test:e2e-gpu`, and `test:e2e-kubernetes` labels, copy-pr-bot, and commit-signing setup are documented in [CI.md](CI.md).
+How PR CI runs, the `test:e2e` label, and commit-signing setup are documented in [CI.md](CI.md).

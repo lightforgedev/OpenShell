@@ -11,6 +11,20 @@ release:
   namespace: my-namespace
 
 tests:
+  - it: requires no additional Secret reads for template pools by default
+    template: templates/role.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: gateway
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["secrets"]
+            verbs: ["create", "delete"]
+
   - it: creates the namespaced sandbox Role by default
     template: templates/role.yaml
     asserts:
@@ -93,3 +107,70 @@ tests:
     asserts:
       - hasDocuments:
           count: 2
+
+  - it: grants only create and delete on Secrets by default (no caller image-pull admission)
+    template: templates/role.yaml
+    asserts:
+      - notContains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["secrets"]
+            verbs: ["get"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["secrets"]
+            verbs: ["create", "delete"]
+
+  - it: adds get on Secrets when caller image-pull Secret admission is enabled
+    template: templates/role.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          allow_driver_config: true
+          allow_driver_config_image_pull_secrets: true
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["secrets"]
+            verbs: ["get"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["secrets"]
+            verbs: ["create", "delete"]
+
+  - it: withholds get on Secrets when caller driver config is disabled
+    template: templates/role.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          allow_driver_config: false
+          allow_driver_config_image_pull_secrets: true
+    asserts:
+      - notContains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["secrets"]
+            verbs: ["get"]
+
+  - it: withholds get on Secrets when caller image-pull Secrets are explicitly disabled
+    template: templates/role.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          allow_driver_config: true
+          allow_driver_config_image_pull_secrets: false
+    asserts:
+      - notContains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["secrets"]
+            verbs: ["get"]

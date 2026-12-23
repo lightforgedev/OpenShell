@@ -3,15 +3,17 @@
 
 //! Durable sandbox runtime identity used to authorize session JWTs.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use openshell_core::jwt::{AuthenticatedSandboxSession, CredentialEpoch, SessionJwtError};
 use openshell_core::proto::{Sandbox, SandboxPhase};
 use openshell_core::sandbox_generation::SandboxGenerationId;
-use sha2::{Digest as _, Sha256};
+use openshell_crypto::CryptoError;
 use tonic::Status;
 use uuid::Uuid;
 
+use crate::auth::authenticator::AuthRejection;
+use crate::auth::authenticator::{AuthFailureReason, AuthMechanism};
 use crate::persistence::Store;
 
 pub const RUNTIME_GENERATION_ANNOTATION: &str = "internal.openshell.ai/runtime-generation";
@@ -23,21 +25,83 @@ const REFRESH_REPLAY_UNTIL_ANNOTATION: &str = "internal.openshell.ai/refresh-rep
 const REFRESH_REQUEST_HASH_ANNOTATION: &str = "internal.openshell.ai/refresh-request-hash";
 const REFRESH_ISSUED_AT_ANNOTATION: &str = "internal.openshell.ai/refresh-issued-at";
 const REFRESH_ROTATION_ID_ANNOTATION: &str = "internal.openshell.ai/refresh-rotation-id";
+const PREPARED_RUNTIME_ANNOTATION: &str = "internal.openshell.ai/prepared-runtime-identity";
+
+/// Physical identity retained across renewal and supervisor takeover. It is
+/// installed only by a successful prepared-runtime claim, and cleared when a
+/// new runtime generation is created.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreparedRuntimeIdentity {
+    session_id: openshell_core::SandboxSessionId,
+    resource_claims: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) claimed_from: Option<(SandboxGenerationId, CredentialEpoch)>,
+}
+
+impl PreparedRuntimeIdentity {
+    pub fn new(
+        session_id: openshell_core::SandboxSessionId,
+        resource_claims: BTreeMap<String, String>,
+    ) -> Result<Self, SessionJwtError> {
+        let identity = Self {
+            session_id,
+            resource_claims,
+            claimed_from: None,
+        };
+        identity.validate()?;
+        Ok(identity)
+    }
+
+    fn validate(&self) -> Result<(), SessionJwtError> {
+        if self.resource_claims.is_empty()
+            || self
+                .resource_claims
+                .iter()
+                .any(|(key, value)| key.is_empty() || value.is_empty())
+            || self.encode().len() > 64 * 1024
+        {
+            return Err(SessionJwtError::InvalidRuntimeIdentity);
+        }
+        Ok(())
+    }
+
+    fn encode(&self) -> String {
+        // Only strings and string-keyed maps; serialization cannot fail.
+        serde_json::to_string(self).expect("serialize prepared runtime identity")
+    }
+
+    pub fn session_id(&self) -> openshell_core::SandboxSessionId {
+        self.session_id
+    }
+
+    pub fn resource_claims(&self) -> &BTreeMap<String, String> {
+        &self.resource_claims
+    }
+
+    pub(crate) fn set_claim_source(
+        &mut self,
+        generation: SandboxGenerationId,
+        epoch: CredentialEpoch,
+    ) -> Result<(), SessionJwtError> {
+        self.claimed_from = Some((generation, epoch));
+        self.validate()
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RefreshRequestHash(String);
 
 impl RefreshRequestHash {
-    #[must_use]
-    pub fn from_extension_services(names: &[String]) -> Self {
-        let mut digest = Sha256::new();
-        digest.update(b"openshell-refresh-v1\0");
+    pub fn from_extension_services(names: &[String]) -> Result<Self, CryptoError> {
+        let mut digest = openshell_crypto::sha256_digest()?;
+        digest.update(b"openshell-refresh-v1\0")?;
         for name in names {
             let length = u64::try_from(name.len()).unwrap_or(u64::MAX);
-            digest.update(length.to_be_bytes());
-            digest.update(name.as_bytes());
+            digest.update(&length.to_be_bytes())?;
+            digest.update(name.as_bytes())?;
         }
-        Self(hex::encode(digest.finalize()))
+        Ok(Self(hex::encode(digest.finish()?)))
     }
 
     fn parse(value: String) -> Result<Self, SessionJwtError> {
@@ -64,13 +128,15 @@ pub struct GatewayRefreshReplay {
 }
 
 impl GatewayRefreshReplay {
-    #[must_use]
-    pub fn sandbox_token_id(&self) -> Uuid {
+    pub fn sandbox_token_id(&self) -> Result<Uuid, CryptoError> {
         derive_token_id(self.rotation_id, b"sandbox")
     }
 
-    #[must_use]
-    pub fn extension_token_id(&self, service_name: &str, audience: &str) -> Uuid {
+    pub fn extension_token_id(
+        &self,
+        service_name: &str,
+        audience: &str,
+    ) -> Result<Uuid, CryptoError> {
         let mut label = Vec::with_capacity(service_name.len() + audience.len() + 11);
         label.extend_from_slice(b"extension\0");
         label.extend_from_slice(service_name.as_bytes());
@@ -80,15 +146,15 @@ impl GatewayRefreshReplay {
     }
 }
 
-fn derive_token_id(rotation_id: Uuid, label: &[u8]) -> Uuid {
-    let mut digest = Sha256::new();
-    digest.update(b"openshell-refresh-token-v1\0");
-    digest.update(rotation_id.as_bytes());
-    digest.update(label);
-    let digest = digest.finalize();
+fn derive_token_id(rotation_id: Uuid, label: &[u8]) -> Result<Uuid, CryptoError> {
+    let mut digest = openshell_crypto::sha256_digest()?;
+    digest.update(b"openshell-refresh-token-v1\0")?;
+    digest.update(rotation_id.as_bytes())?;
+    digest.update(label)?;
+    let digest = digest.finish()?;
     let mut bytes = [0_u8; 16];
     bytes.copy_from_slice(&digest[..16]);
-    Uuid::from_bytes(bytes)
+    Ok(Uuid::from_bytes(bytes))
 }
 
 /// The complete durable authorization identity for one sandbox runtime.
@@ -98,6 +164,7 @@ pub struct PersistedSandboxIdentity {
     pub auth_epoch: CredentialEpoch,
     pub gateway_token_id: Uuid,
     pub refresh_replay: Option<GatewayRefreshReplay>,
+    pub prepared_runtime: Option<PreparedRuntimeIdentity>,
 }
 
 impl PersistedSandboxIdentity {
@@ -108,10 +175,23 @@ impl PersistedSandboxIdentity {
             auth_epoch: CredentialEpoch::new(1)?,
             gateway_token_id: Uuid::new_v4(),
             refresh_replay: None,
+            prepared_runtime: None,
         })
     }
 
     pub fn read(annotations: &HashMap<String, String>) -> Result<Self, SessionJwtError> {
+        let prepared_runtime = annotations
+            .get(PREPARED_RUNTIME_ANNOTATION)
+            .map(|value| {
+                if value.len() > 64 * 1024 {
+                    return Err(SessionJwtError::InvalidRuntimeIdentity);
+                }
+                let identity: PreparedRuntimeIdentity = serde_json::from_str(value)
+                    .map_err(|_| SessionJwtError::InvalidRuntimeIdentity)?;
+                identity.validate()?;
+                Ok(identity)
+            })
+            .transpose()?;
         let runtime_generation = annotations
             .get(RUNTIME_GENERATION_ANNOTATION)
             .ok_or(SessionJwtError::MissingRuntimeIdentity)
@@ -171,10 +251,16 @@ impl PersistedSandboxIdentity {
             auth_epoch,
             gateway_token_id,
             refresh_replay,
+            prepared_runtime,
         })
     }
 
     pub fn write(&self, annotations: &mut HashMap<String, String>) {
+        if let Some(prepared) = &self.prepared_runtime {
+            annotations.insert(PREPARED_RUNTIME_ANNOTATION.into(), prepared.encode());
+        } else {
+            annotations.remove(PREPARED_RUNTIME_ANNOTATION);
+        }
         annotations.insert(
             RUNTIME_GENERATION_ANNOTATION.to_string(),
             self.runtime_generation.to_string(),
@@ -221,18 +307,18 @@ impl PersistedSandboxIdentity {
         }
     }
 
-    #[must_use]
     pub fn next_gateway_token(
         &self,
         request_hash: RefreshRequestHash,
         issued_at: i64,
         replay_grace_seconds: i64,
-    ) -> Self {
+    ) -> Result<Self, CryptoError> {
         let rotation_id = Uuid::new_v4();
-        Self {
+        Ok(Self {
             runtime_generation: self.runtime_generation.clone(),
             auth_epoch: self.auth_epoch,
-            gateway_token_id: derive_token_id(rotation_id, b"gateway"),
+            gateway_token_id: derive_token_id(rotation_id, b"gateway")?,
+            prepared_runtime: self.prepared_runtime.clone(),
             refresh_replay: Some(GatewayRefreshReplay {
                 previous_gateway_token_id: self.gateway_token_id,
                 request_hash,
@@ -240,47 +326,76 @@ impl PersistedSandboxIdentity {
                 issued_at,
                 rotation_id,
             }),
-        }
+        })
     }
+}
+
+fn reject(reason: AuthFailureReason, status: Status) -> AuthRejection {
+    AuthRejection::new(AuthMechanism::SandboxJwt, reason, status)
+}
+
+fn stale_identity() -> AuthRejection {
+    reject(
+        AuthFailureReason::StaleIdentity,
+        Status::unauthenticated("gateway token does not match the active sandbox identity"),
+    )
 }
 
 #[allow(clippy::result_large_err)]
 async fn load_identity(
     store: &Store,
     principal: &AuthenticatedSandboxSession,
-) -> Result<(Sandbox, PersistedSandboxIdentity), Status> {
+) -> Result<(Sandbox, PersistedSandboxIdentity), AuthRejection> {
     let sandbox = store
         .get_message::<Sandbox>(principal.sandbox_id.as_str())
         .await
-        .map_err(|error| Status::unavailable(format!("load sandbox identity failed: {error}")))?
-        .ok_or_else(|| Status::unauthenticated("sandbox identity does not exist"))?;
+        .map_err(|error| {
+            reject(
+                AuthFailureReason::IdentityProviderUnavailable,
+                Status::unavailable(format!("load sandbox identity failed: {error}")),
+            )
+        })?
+        .ok_or_else(|| {
+            reject(
+                AuthFailureReason::UnknownIdentity,
+                Status::unauthenticated("sandbox identity does not exist"),
+            )
+        })?;
 
     let phase = SandboxPhase::try_from(sandbox.phase()).unwrap_or(SandboxPhase::Unknown);
+    // A suspending runtime stays live until its supervisor captures the
+    // workload and exits; a suspended runtime's identity is never reused.
     if !matches!(
         phase,
         SandboxPhase::Provisioning
             | SandboxPhase::Ready
             | SandboxPhase::Starting
+            | SandboxPhase::Suspending
             | SandboxPhase::Completed
             | SandboxPhase::Error
     ) {
-        return Err(Status::failed_precondition(
-            "sandbox runtime identity is not active",
+        return Err(reject(
+            AuthFailureReason::StaleIdentity,
+            Status::failed_precondition("sandbox runtime identity is not active"),
         ));
     }
 
-    let metadata = sandbox
-        .metadata
-        .as_ref()
-        .ok_or_else(|| Status::unauthenticated("sandbox identity metadata is missing"))?;
-    let identity = PersistedSandboxIdentity::read(&metadata.annotations)
-        .map_err(|_| Status::unauthenticated("sandbox runtime identity is invalid"))?;
+    let metadata = sandbox.metadata.as_ref().ok_or_else(|| {
+        reject(
+            AuthFailureReason::UnknownIdentity,
+            Status::unauthenticated("sandbox identity metadata is missing"),
+        )
+    })?;
+    let identity = PersistedSandboxIdentity::read(&metadata.annotations).map_err(|_| {
+        reject(
+            AuthFailureReason::UnknownIdentity,
+            Status::unauthenticated("sandbox runtime identity is invalid"),
+        )
+    })?;
     if principal.runtime_generation != identity.runtime_generation
         || principal.auth_epoch != identity.auth_epoch
     {
-        return Err(Status::unauthenticated(
-            "gateway token does not match the active sandbox identity",
-        ));
+        return Err(stale_identity());
     }
     Ok((sandbox, identity))
 }
@@ -289,14 +404,21 @@ async fn load_identity(
 pub async fn authorize_persisted(
     store: &Store,
     principal: &AuthenticatedSandboxSession,
-) -> Result<PersistedSandboxIdentity, Status> {
-    let (_, identity) = load_identity(store, principal).await?;
+) -> Result<PersistedSandboxIdentity, AuthRejection> {
+    authorize_persisted_sandbox(store, principal)
+        .await
+        .map(|(_, identity)| identity)
+}
+
+pub async fn authorize_persisted_sandbox(
+    store: &Store,
+    principal: &AuthenticatedSandboxSession,
+) -> Result<(Sandbox, PersistedSandboxIdentity), AuthRejection> {
+    let (sandbox, identity) = load_identity(store, principal).await?;
     if principal.token_id != identity.gateway_token_id {
-        return Err(Status::unauthenticated(
-            "gateway token does not match the active sandbox identity",
-        ));
+        return Err(stale_identity());
     }
-    Ok(identity)
+    Ok((sandbox, identity))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -311,22 +433,21 @@ pub async fn authorize_refresh(
     principal: &AuthenticatedSandboxSession,
     request_hash: &RefreshRequestHash,
     now: i64,
-) -> Result<RefreshAuthorization, Status> {
+) -> Result<RefreshAuthorization, AuthRejection> {
     let (_, identity) = load_identity(store, principal).await?;
     if principal.token_id == identity.gateway_token_id {
         return Ok(RefreshAuthorization::Current(identity));
     }
     let Some(replay) = &identity.refresh_replay else {
-        return Err(Status::unauthenticated(
-            "gateway token does not match the active sandbox identity",
-        ));
+        return Err(stale_identity());
     };
     if principal.token_id != replay.previous_gateway_token_id
         || request_hash != &replay.request_hash
         || now > replay.replay_until
     {
-        return Err(Status::unauthenticated(
-            "gateway refresh retry does not match the active lineage",
+        return Err(reject(
+            AuthFailureReason::StaleIdentity,
+            Status::unauthenticated("gateway refresh retry does not match the active lineage"),
         ));
     }
     Ok(RefreshAuthorization::Replay(identity))
@@ -343,7 +464,11 @@ pub async fn rotate_gateway_token(
     principal: &AuthenticatedSandboxSession,
     next: &PersistedSandboxIdentity,
 ) -> Result<PersistedSandboxIdentity, Status> {
-    let (sandbox, current) = load_identity(store, principal).await?;
+    // `authorize_refresh` already audited this bearer; a rejection here means
+    // the sandbox changed during the refresh.
+    let (sandbox, current) = load_identity(store, principal)
+        .await
+        .map_err(|rejection| rejection.status)?;
     if principal.token_id != current.gateway_token_id {
         return Err(Status::unauthenticated(
             "gateway token does not match the active sandbox identity",
@@ -374,14 +499,184 @@ pub async fn rotate_gateway_token(
     Ok(next.clone())
 }
 
+/// Outcome of advancing a sandbox's credential epoch for a supervisor takeover.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TakeoverIdentity {
+    /// The epoch now equals the takeover's; earlier credentials are revoked.
+    Advanced,
+    /// The takeover's epoch was already in force (a retried transaction).
+    AlreadyAdvanced,
+    /// The takeover must not proceed: the sandbox is gone, stopping, or runs
+    /// another generation, or a later term already replaced this one.
+    Refused(&'static str),
+}
+
+/// Phases in which a running generation may change supervisor owner.
+fn takeover_allowed(phase: SandboxPhase) -> bool {
+    matches!(
+        phase,
+        SandboxPhase::Provisioning
+            | SandboxPhase::Starting
+            | SandboxPhase::Ready
+            | SandboxPhase::Error
+            | SandboxPhase::Completed
+            | SandboxPhase::Unknown
+    )
+}
+
+/// Advance the persisted credential epoch of `generation` to `auth_epoch`
+/// and start a new gateway-token lineage, so every credential of earlier
+/// supervisor terms is rejected by every gateway replica. Ordinary refresh
+/// never changes the epoch; only an ownership takeover calls this.
+///
+/// Stop and delete win: a sandbox that is stopping, stopped, deleting, or
+/// gone, or that runs another generation, refuses the takeover.
+pub async fn advance_identity_for_takeover(
+    store: &Store,
+    sandbox_id: &str,
+    generation: &str,
+    auth_epoch: CredentialEpoch,
+    gateway_token_id: Uuid,
+) -> Result<TakeoverIdentity, crate::persistence::PersistenceError> {
+    const ATTEMPTS: u32 = 5;
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let Some(sandbox) = store.get_message::<Sandbox>(sandbox_id).await? else {
+            return Ok(TakeoverIdentity::Refused("sandbox no longer exists"));
+        };
+        let phase = SandboxPhase::try_from(sandbox.phase()).unwrap_or(SandboxPhase::Unknown);
+        if !takeover_allowed(phase) {
+            return Ok(TakeoverIdentity::Refused(
+                "sandbox is stopping, stopped, restarting, or deleting",
+            ));
+        }
+        let Some(metadata) = sandbox.metadata.as_ref() else {
+            return Ok(TakeoverIdentity::Refused(
+                "sandbox identity metadata is missing",
+            ));
+        };
+        let Ok(current) = PersistedSandboxIdentity::read(&metadata.annotations) else {
+            return Ok(TakeoverIdentity::Refused(
+                "sandbox runtime identity is invalid",
+            ));
+        };
+        if current.runtime_generation.as_str() != generation {
+            return Ok(TakeoverIdentity::Refused(
+                "sandbox runs another runtime generation",
+            ));
+        }
+        if current.auth_epoch == auth_epoch {
+            // Only the intent that advanced the term may grant it; its
+            // credentials name its own token lineage.
+            return Ok(if current.gateway_token_id == gateway_token_id {
+                TakeoverIdentity::AlreadyAdvanced
+            } else {
+                TakeoverIdentity::Refused("another takeover already holds this term")
+            });
+        }
+        if current.auth_epoch > auth_epoch {
+            return Ok(TakeoverIdentity::Refused(
+                "a later supervisor term replaced this takeover",
+            ));
+        }
+        let next = PersistedSandboxIdentity {
+            runtime_generation: current.runtime_generation.clone(),
+            auth_epoch,
+            gateway_token_id,
+            refresh_replay: None,
+            prepared_runtime: current.prepared_runtime.clone(),
+        };
+        match store
+            .update_message_cas::<Sandbox, _>(sandbox_id, metadata.resource_version, |sandbox| {
+                if let Some(metadata) = sandbox.metadata.as_mut() {
+                    next.write(&mut metadata.annotations);
+                }
+            })
+            .await
+        {
+            Ok(_) => return Ok(TakeoverIdentity::Advanced),
+            Err(crate::persistence::PersistenceError::Conflict { .. }) if attempt < ATTEMPTS => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claim_source_must_fit_the_persisted_identity_limit() {
+        let session = openshell_core::SandboxSessionId::new();
+        let small =
+            PreparedRuntimeIdentity::new(session, [("pod".into(), "x".into())].into()).unwrap();
+        let overhead = small.encode().len() - 1;
+        let mut full = PreparedRuntimeIdentity::new(
+            session,
+            [("pod".into(), "x".repeat(64 * 1024 - overhead))].into(),
+        )
+        .unwrap();
+        let identity = PersistedSandboxIdentity::new().unwrap();
+        assert!(
+            full.set_claim_source(identity.runtime_generation, identity.auth_epoch)
+                .is_err()
+        );
+    }
     use openshell_core::jwt::SandboxId;
     use openshell_core::proto::SandboxStatus;
     use openshell_core::proto::datamodel::v1::ObjectMeta;
     use uuid::Uuid;
 
+    #[test]
+    fn prepared_identity_rejects_corrupt_or_incomplete_annotations() {
+        let mut annotations = HashMap::new();
+        PersistedSandboxIdentity::new()
+            .unwrap()
+            .write(&mut annotations);
+        for invalid in [
+            "null".to_string(),
+            "{}".to_string(),
+            serde_json::json!({"session_id": openshell_core::SandboxSessionId::new(), "resource_claims": {}}).to_string(),
+            serde_json::json!({"session_id": openshell_core::SandboxSessionId::new(), "resource_claims": {"pod": ""}}).to_string(),
+            serde_json::json!({"session_id": "invalid", "resource_claims": {"pod": "uid"}}).to_string(),
+            "x".repeat(64 * 1024 + 1),
+        ] {
+            annotations.insert(PREPARED_RUNTIME_ANNOTATION.into(), invalid);
+            assert!(PersistedSandboxIdentity::read(&annotations).is_err());
+        }
+    }
+
+    #[test]
+    fn refresh_hashes_and_token_ids_preserve_legacy_bytes() {
+        assert_eq!(
+            RefreshRequestHash::from_extension_services(&["alpha".into(), "beta".into()])
+                .unwrap()
+                .to_string(),
+            "42627fafd657ebd41917ab717004cfd73b765d158e5c59404ba3af91ccc144e4"
+        );
+        for (label, expected) in [
+            (
+                b"sandbox".as_slice(),
+                "8b5ad747-0e41-46d0-9c9c-c7df0be60b55",
+            ),
+            (
+                b"extension\0svc\0aud".as_slice(),
+                "cc3d696b-f306-a46a-ea39-3186e5a4c4f3",
+            ),
+            (
+                b"gateway".as_slice(),
+                "2ad443ec-b10d-6c85-9cc8-2d08d60ed022",
+            ),
+        ] {
+            assert_eq!(
+                derive_token_id(Uuid::from_u128(1), label)
+                    .unwrap()
+                    .to_string(),
+                expected
+            );
+        }
+    }
     async fn persist_sandbox(store: &Store, phase: SandboxPhase) {
         let identity = PersistedSandboxIdentity {
             runtime_generation: SandboxGenerationId::parse("generation-a")
@@ -389,6 +684,7 @@ mod tests {
             auth_epoch: CredentialEpoch::new(1).expect("auth epoch"),
             gateway_token_id: Uuid::from_u128(1),
             refresh_replay: None,
+            prepared_runtime: None,
         };
         let mut metadata = ObjectMeta {
             id: "sandbox-a".to_string(),
@@ -410,6 +706,7 @@ mod tests {
 
     fn principal(auth_epoch: u64, token_id: Uuid) -> AuthenticatedSandboxSession {
         AuthenticatedSandboxSession {
+            resource_binding: BTreeMap::new(),
             sandbox_id: SandboxId::parse("sandbox-a").expect("sandbox ID"),
             runtime_generation: SandboxGenerationId::parse("generation-a")
                 .expect("runtime generation"),
@@ -435,7 +732,8 @@ mod tests {
         let error = authorize_persisted(&store, &principal(1, Uuid::from_u128(2)))
             .await
             .expect_err("a different token lineage must be rejected");
-        assert_eq!(error.code(), tonic::Code::Unauthenticated);
+        assert_eq!(error.status.code(), tonic::Code::Unauthenticated);
+        assert_eq!(error.reason, AuthFailureReason::StaleIdentity);
 
         store
             .update_message_cas::<Sandbox, _>("sandbox-a", 0, |sandbox| {
@@ -445,6 +743,7 @@ mod tests {
                     auth_epoch: CredentialEpoch::new(2).expect("auth epoch"),
                     gateway_token_id: Uuid::from_u128(2),
                     refresh_replay: None,
+                    prepared_runtime: None,
                 };
                 next.write(&mut sandbox.metadata.as_mut().expect("metadata").annotations);
             })
@@ -454,7 +753,8 @@ mod tests {
         let error = authorize_persisted(&store, &principal(1, Uuid::from_u128(1)))
             .await
             .expect_err("old epoch must be revoked on every replica");
-        assert_eq!(error.code(), tonic::Code::Unauthenticated);
+        assert_eq!(error.status.code(), tonic::Code::Unauthenticated);
+        assert_eq!(error.reason, AuthFailureReason::StaleIdentity);
         authorize_persisted(&store, &principal(2, Uuid::from_u128(2)))
             .await
             .expect("new epoch is active");
@@ -468,7 +768,28 @@ mod tests {
         let error = authorize_persisted(&store, &principal(2, Uuid::from_u128(2)))
             .await
             .expect_err("stopped runtime must reject its token");
-        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(error.status.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(error.reason, AuthFailureReason::StaleIdentity);
+    }
+
+    #[tokio::test]
+    async fn suspension_revokes_runtime_identity_only_once_settled() {
+        let store = Store::connect("sqlite::memory:").await.expect("store");
+        persist_sandbox(&store, SandboxPhase::Suspending).await;
+        authorize_persisted(&store, &principal(1, Uuid::from_u128(1)))
+            .await
+            .expect("suspending runtime is still live");
+
+        store
+            .update_message_cas::<Sandbox, _>("sandbox-a", 0, |sandbox| {
+                sandbox.set_phase(SandboxPhase::Suspended as i32);
+            })
+            .await
+            .expect("suspend sandbox");
+        let error = authorize_persisted(&store, &principal(1, Uuid::from_u128(1)))
+            .await
+            .expect_err("suspended runtime must reject its token");
+        assert_eq!(error.reason, AuthFailureReason::StaleIdentity);
     }
 
     #[tokio::test]
@@ -489,11 +810,12 @@ mod tests {
         persist_sandbox(&store, SandboxPhase::Ready).await;
         let first = principal(1, Uuid::from_u128(1));
 
-        let request_hash = RefreshRequestHash::from_extension_services(&[]);
+        let request_hash = RefreshRequestHash::from_extension_services(&[]).unwrap();
         let expected = authorize_persisted(&store, &first)
             .await
             .expect("current identity")
-            .next_gateway_token(request_hash.clone(), 100, 30);
+            .next_gateway_token(request_hash.clone(), 100, 30)
+            .unwrap();
         let next = rotate_gateway_token(&store, &first, &expected)
             .await
             .expect("rotate current gateway token");
@@ -502,7 +824,8 @@ mod tests {
         let error = authorize_persisted(&store, &first)
             .await
             .expect_err("consumed gateway token must be rejected");
-        assert_eq!(error.code(), tonic::Code::Unauthenticated);
+        assert_eq!(error.status.code(), tonic::Code::Unauthenticated);
+        assert_eq!(error.reason, AuthFailureReason::StaleIdentity);
         assert!(matches!(
             authorize_refresh(&store, &first, &request_hash, 130)
                 .await
@@ -512,7 +835,8 @@ mod tests {
         let error = authorize_refresh(&store, &first, &request_hash, 131)
             .await
             .expect_err("predecessor retry must expire");
-        assert_eq!(error.code(), tonic::Code::Unauthenticated);
+        assert_eq!(error.status.code(), tonic::Code::Unauthenticated);
+        assert_eq!(error.reason, AuthFailureReason::StaleIdentity);
         authorize_persisted(&store, &principal(1, next.gateway_token_id))
             .await
             .expect("successor gateway token is current");

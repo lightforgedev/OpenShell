@@ -36,6 +36,8 @@ Use `openshell --help` and nested `--help` output as the authority for the insta
 
 - [Manage gateways](https://docs.nvidia.com/openshell/latest/how-it-works/gateways/overview)
 - [Manage sandboxes](https://docs.nvidia.com/openshell/latest/how-it-works/sandboxes/overview)
+- [Child sandboxes](https://docs.nvidia.com/openshell/latest/how-it-works/sandboxes/child-sandboxes)
+- [MCP tools](https://docs.nvidia.com/openshell/latest/how-it-works/sandboxes/mcp-tools)
 - [Manage providers](https://docs.nvidia.com/openshell/latest/how-it-works/providers/overview)
 - [Profiles](https://docs.nvidia.com/openshell/latest/how-it-works/providers/profiles)
 - [Sandbox policies](https://docs.nvidia.com/openshell/latest/how-it-works/policies/overview)
@@ -80,6 +82,14 @@ openshell sandbox create
 This creates a sandbox whose canonical main process is `/bin/bash -l` and
 attaches your terminal to that retained process. Add `--detach` to return after
 the sandbox becomes ready without attaching.
+
+Creates retry while the gateway mutation lock is busy. The CLI retries for up
+to 60 seconds by default, backing off from the gateway's suggested delay to a
+10-second ceiling and making at most five create attempts, and prints its
+progress to stderr. Change the budget with `--create-retry-timeout SECONDS` or
+`OPENSHELL_CREATE_RETRY_TIMEOUT`, or pass `--no-create-retry` to fail on the
+first busy reply. Only a `MUTATION_LOCK_TIMEOUT` failure retries; every other
+failure stops the command.
 
 An explicit trailing command is foreground even when stdin or stdout is not a
 terminal. The CLI streams its stdout and stderr and reports the command's exit
@@ -140,7 +150,7 @@ openshell provider create --name my-openai --type openai \
   --credential OPENAI_API_KEY
 ```
 
-Bare `KEY` reads the value from the environment variable of that name and avoids placing the secret in shell history. Use `KEY=VALUE` only when the user explicitly accepts that exposure.
+Export each credential under a name listed in `env_vars`. For a broker-only credential with no `env_vars`, use the credential's `name`, such as `subject_token`. Pass the exported name with `--credential KEY`.
 
 Other credential sources are `--from-gcloud-adc` for compatible profiles and `--runtime-credentials` when the gateway or sandbox resolves the required credentials at runtime.
 
@@ -149,6 +159,23 @@ the provider profile. Use `profile export` to inspect that boundary
 when a placeholder is present but requests receive
 `credential_endpoint_mismatch`. A profileless static provider fails closed
 because the gateway cannot construct a binding.
+
+Usable credential placement is enforced automatically when both gateway and
+supervisor support it. `credential_placement_mismatch` means a placeholder is
+outside its declared header, query parameter, or path-template slot. Match the
+profile. Explicit body/WebSocket rewrite policies retain their documented
+behavior for ordinary credentials. Without placement metadata, a supporting
+supervisor permits only `Authorization` and those explicit rewrite policies;
+malformed metadata is rejected. For custom headers, query parameters, or path
+slots, update the imported profile with explicit placement and upgrade the
+gateway before the supervisor. Older gateways cannot forward placement metadata;
+older supervisors retain their previous behavior. Updating example YAML does not
+update an imported profile. Check provider readiness after changing placement and
+launch a new process if retained references were revoked. For path-based APIs
+that use one token across multiple methods, select `auth_style: path_subtree`
+and set `path_template` to the base path, such as `/bot{credential}`. This
+authorizes the base and its descendants at the bound endpoint. With
+`auth_style: path`, the template matches exactly, including literal stars.
 
 When an inspected request receives `request_authority_mismatch`, compare its
 HTTP authority with the CONNECT tunnel endpoint. The host and effective port
@@ -160,6 +187,24 @@ authority.
 Profile-backed providers always contribute policy unless a gateway-global
 policy is active. Static credential endpoint binding remains independently
 enforced.
+
+### Label and select providers
+
+Attach labels during provider creation with repeatable `--label KEY=VALUE`
+flags. Labels work with each credential source. List selectors require every
+comma-separated key-value pair to match and apply before pagination.
+
+```shell
+openshell provider create --name public-pypi --type pypi --label env=dev --label team=ml
+openshell provider list --label-selector env=dev,team=ml
+openshell provider list --all-workspaces --label-selector team=ml --output json
+openshell provider get public-pypi
+```
+
+Use an imported profile, such as `pypi` in this example. `get` displays labels;
+structured list output includes them. `--all-workspaces` requires Platform
+Admin access. Preserve the selector and workspace scope when passing the next
+`--page-token`. Labels cannot be changed or removed after provider creation.
 
 ### Inspect and manage provider profiles
 
@@ -196,6 +241,8 @@ openshell provider delete my-github
 
 `provider update` does not take `--type`. It updates credentials, config, or credential expiry on the existing provider.
 
+For an external updater whose workload must retain its original environment reference, use a credential profile with `stable_placeholder: true` and a gateway and supervisor that support that mode. The CLI checks gateway support before importing or updating the opt-in. The default remains `false`, preserving existing revision-scoped behavior and ordinary legacy gateway operation. Preserve the supervisor-issued value; never manufacture a placeholder. After the supervisor installs a value-only update, the retained reference resolves the current credential only at its effective host, port, and path binding. Replacement, expiry, changed binding, or an activated detach prevents old authority from resolving. Remove the opt-in and activate that change before downgrading the gateway. See the provider profiles documentation for the lifecycle contract and its separation from gateway-managed refresh and `token_grant`.
+
 ### Configure credential refresh
 
 Use refresh commands only when the provider profile and gateway support refreshable credentials:
@@ -210,7 +257,40 @@ openshell provider refresh configure my-provider \
 openshell provider refresh rotate my-provider --credential-key ACCESS_TOKEN
 ```
 
+For browser sign-in with a public OAuth client, use `openshell provider refresh authorize NAME --credential KEY --issuer URL --client-id ID`. This saves the refresh material and rotates the selected credential immediately. Set the requested scopes in the profile credential's `refresh.scopes`.
+
 Prefer `--secret-material-env KEY[=ENVVAR]` for secret refresh material. `--material KEY=VALUE` is for non-secret material; `--secret-material-key` marks supplied material keys as secret.
+
+When many providers share one OAuth client secret, store it once as a workspace secret and reference it with `--material-secret client_secret=NAME`. Rotating it with `openshell secret update` reaches every referencing provider at its next refresh. A secret only reaches its allowed token endpoints (`--allowed-endpoint` at creation); one without them is reveal-only and cannot be referenced. On a gateway with `enable_secret_endpoint_updates`, an mTLS operator can change them with `openshell secret update-endpoints NAME --add URL|--remove URL|--clear`. and `openshell secret delete` fails while a refresh references it; run `openshell provider refresh inline-secrets` to copy the value into the provider first. The gateway operator must set `enable_workspace_secrets`. See `openshell secret --help`.
+
+For OAuth JWT Bearer grants, check `openshell provider refresh configure --help`
+for `oauth2-jwt-bearer` and follow the
+[JWT Bearer setup guide](https://docs.nvidia.com/openshell/latest/how-it-works/providers/profiles#oauth-jwt-bearer-grants).
+Use `--runtime-credentials` to create the provider without an initial token.
+Check refresh status before attaching it to a sandbox.
+
+For GitHub App installations, check installed refresh help for
+`github-app-installation` and read the
+[provider profile documentation](https://docs.nvidia.com/openshell/latest/how-it-works/providers/profiles#github-app-installation-tokens).
+Use explicit repository IDs and permissions, keep the app private key in secret
+refresh material, and check refresh status before attaching the provider. Token
+permissions do not grant API writes or Git push through a read-only sandbox policy.
+Use `--material-secret private_key=NAME` to reference a workspace secret; allow
+the concrete installation token endpoint when creating it. Updating that secret
+applies at the next refresh without reconfiguration. Inline key or scope
+replacement withdraws the old token from gateway delivery. After reconfiguring,
+rotate and restart processes holding the old workload handle.
+Use one refresh configuration for the GitHub App token credential. The logical
+name selects its configured environment alias; use status without a credential
+filter and exact-key deletion to clean up legacy alias conflicts. Clear any
+static sibling alias before configuring refresh. For `gh` on GitHub Enterprise
+Server, declare and configure `GH_ENTERPRISE_TOKEN` or `GITHUB_ENTERPRISE_TOKEN`.
+
+Do not infer GitHub App installation access from `GITHUB_TOKEN` or `GH_TOKEN`.
+These aliases also carry personal access and OAuth tokens. Choose the provider
+profile for the user's authentication method: existing tokens use static provider
+setup, while App installations use `--runtime-credentials` followed by refresh
+configuration. A static installation token does not rotate automatically.
 
 The gateway stores secret refresh material through its active credential driver.
 With Vault selected, refresh tokens, client secrets, and private keys live in
@@ -242,12 +322,22 @@ When OAuth refresh fails, inspect the `RECOVERY` and `FAILURE_CODE` columns from
 `LAST_ERROR`. `retry` means the worker will try again, `reauthorize` means the
 user must obtain a new OAuth grant and run `provider refresh configure`,
 `fix_configuration` means an operator must repair the OAuth client, scopes, or
-administrator policy, and `investigate` means the issuer returned an
-unrecognized response. The gateway parks `reauthorize` records until a manual
-rotate or reconfiguration. It retries
+administrator policy, and `investigate` can mean an unrecognized issuer
+response or an interrupted mint with an uncertain outcome. The gateway parks
+`reauthorize` records until a manual rotate or reconfiguration. It retries
 `fix_configuration` records hourly so externally repaired configuration can
 recover without rapid token-endpoint traffic. The existing access credential
 remains usable only until its recorded expiry.
+
+`refresh_in_progress` and `refresh_committing` can indicate active work. Check
+gateway health and refresh status again before treating them as failures;
+concurrent refresh requests wait for the active mint. If a gateway interruption
+leaves either marker behind and rotation reports an uncertain previous mint,
+the gateway will not reuse the grant automatically. Investigate the issuer state,
+then run `provider refresh configure` with a valid grant. Obtain a new OAuth
+grant first if the previous refresh token may have been consumed. Do not clear
+the marker directly or repeatedly rotate it; reconfiguration revokes old
+workload handles, so restart processes holding them.
 
 ---
 
@@ -261,7 +351,6 @@ openshell sandbox create \
   --provider my-github \
   --provider my-claude \
   --policy ./my-policy.yaml \
-  --upload .:/workspace \
   --label team=agents \
   -- claude
 ```
@@ -273,18 +362,29 @@ Key flags:
 - `--gpu [COUNT]`: Request the driver's default GPU selection or a specific GPU count
 - `--cpu`, `--memory`: Set per-sandbox compute sizing. Docker/Podman apply limits; Kubernetes applies matching requests and limits.
 - `--driver-config-json`: Pass experimental driver-specific sandbox configuration
-- `--template NAME`: Create from a named sandbox workload template. Conflicts with inline workload flags such as `--from`, `--gpu`, `--cpu`, `--memory`, `--env`, and `--driver-config-json`.
+- `--template NAME`: Create from a named sandbox workload template. Conflicts with inline workload flags such as `--from`, `--gpu`, `--cpu`, `--memory`, `--env`, `--env-from`, and `--driver-config-json`.
 - `--label KEY=VALUE`: Add labels for later selection (repeatable)
+- `--annotation KEY=VALUE`: Add non-secret metadata such as file paths (repeatable)
 - `--env KEY=VALUE`: Set non-secret sandbox environment variables (repeatable); use `--provider` for credentials
+- `--env-from KEY[=ENVVAR]`: Read a sandbox environment value from the CLI process environment without putting its value in arguments; use `--provider` to keep credentials hidden from the workload
 - `--tty`: Allocate a retained PTY for the canonical main process
 - `--restart-policy never|on-failure|always`: Select gateway-owned main-process restart behavior; `never` is the default
 - `--approval-mode manual|auto`: Control handling of agent-authored policy proposals; `manual` is the default
 - `--upload <PATH>[:<DEST>]`: Upload local files into the container working directory or an explicit destination
 - `--no-git-ignore`: Disable `.gitignore` filtering for uploads
 - `--no-keep`: Delete the sandbox after main output and the exit result drain
+- `--create-retry-timeout SECONDS`: Keep retrying while the gateway mutation lock is busy for this many seconds (default 60, or `OPENSHELL_CREATE_RETRY_TIMEOUT`); at most five create attempts are made, with the delay backing off to 10 seconds. The budget bounds the waits between attempts; the attempt in flight when it runs out can still wait the gateway's 10-second lock budget before the final answer
+- `--no-create-retry`: Fail immediately instead of retrying a busy gateway mutation lock
 - `--detach`: Start the canonical main process without attaching
 - `--forward [BIND_ADDRESS:]PORT`: Forward a local port and keep the sandbox alive
 - `--editor vscode|cursor`: Open a remote editor after creation and keep the sandbox alive
+
+If the driver rejects foreground attachment during create validation, use `--detach`.
+
+A named create that hits `ALREADY_EXISTS` while the previous sandbox with that
+name is still being deleted or is still being created waits for cleanup and
+retries within the same budget. A live sandbox holding the name is reported
+immediately.
 
 `--detach` adds no attachment grace period. When the canonical process exits,
 its terminal phase is reported immediately. A foreground create declares one
@@ -343,6 +443,32 @@ applies its default sandbox image when creating a sandbox from the template.
 Create-time policy, providers, labels, uploads, forwarding, editor launch, and
 the initial command stay on `sandbox create`.
 
+### Create child sandboxes (experimental)
+
+Needs `experimental_enable_child_sandboxes` on the gateway. A child is created
+under a parent sandbox, uses the parent's policy, and can use only the
+parent's providers. A child cannot have children, and a sandbox created with
+`--no-keep` cannot be a parent.
+
+```bash
+openshell sandbox create --name reviewer --parent lead --provider anthropic
+openshell sandbox list --parent lead
+openshell sandbox delete reviewer   # delete children before their parent
+openshell sandbox delete lead
+```
+
+Do not pass `--policy` with `--parent`; change the parent's policy instead. A
+provider the parent lacks is refused. If deleting the parent is refused
+because a child's delete is still finishing, run the delete again. `sandbox list` shows a `PARENT` column
+when the page holds a child.
+
+### Serve the sandbox tools to an MCP client (experimental)
+
+`openshell mcp serve` runs a local MCP server over stdio that forwards tool
+calls to the active gateway with the CLI login, acting in `--workspace`. Add it
+to the MCP client's configuration as the command `openshell mcp serve`. Its
+stdout carries only MCP messages; diagnostics go to stderr.
+
 ### List and inspect sandboxes
 
 ```bash
@@ -377,6 +503,8 @@ attachments running. Configure VS Code Remote-SSH with:
 openshell sandbox ssh-config my-sandbox >> ~/.ssh/config
 ```
 
+A writable attachment that finds another attachment holding stdin reports `attached read-only; retry input after the owner disconnects`. Automatic recovery can hit this when it reattaches before the supervisor closes the dead connection. The supervisor closes a connection 60 seconds after it last received bytes from it, which can be later than 60 seconds after the network failed if the relay buffered data. After the old owner disconnects or times out, send the input you meant to type next. If stdin is free, the attachment prints `input enabled` and forwards that input to the process, so do not probe with Enter or a prompt answer such as `y`. If nothing prints, the old connection still holds stdin. Input sent while the attachment was read-only never reaches the process, so send it again later. `Ctrl-C`, `Ctrl-D`, and `Ctrl-P` then `Ctrl-Q` still exit a read-only attachment instead of enabling input; enable input first if you need `Ctrl-C` to interrupt the process. Recovery never takes stdin from a healthy owner, and an explicitly read-only attachment stays read-only.
+
 If `connect` reports `canonical main process already finished`, inspect the
 result with `sandbox get`. A pending foreground attachment can still retrieve
 retained output in `Completed` or `Error`; phase alone does not determine
@@ -396,7 +524,11 @@ openshell sandbox upload my-sandbox ./src
 openshell sandbox download my-sandbox output ./local-output
 ```
 
-Uploads honor `.gitignore` by default. Add `--no-git-ignore` only when ignored files are intentionally in scope.
+Uploads use bounded streaming and wait for sandbox input consumption; the 4 MiB process-input budget is not a total upload-size limit. Upgrade both the CLI and the supervisor runtime used by the sandbox. An older supervisor rejects the upload protocol before file data is sent. Failed or canceled uploads may leave incomplete files in the destination; check it before retrying or remove the partial files.
+
+Uploads inside a Git work tree honor `.gitignore` by default and stop if Git filtering fails or selects no files. Sources confirmed to be outside a Git work tree upload without filtering, with a warning that `.gitignore` rules are not applied. Git must be available to determine whether filtering applies; broken or inaccessible repositories stop the upload. Add `--no-git-ignore` for an intentional unfiltered upload. This also applies to `sandbox create --upload`.
+
+`sandbox create --upload` checks every upload locally before provisioning and creates no sandbox if one is rejected. If a transfer fails after provisioning, the sandbox remains running and earlier uploads may have completed. Retry with `sandbox upload` against that sandbox, or remove it with `sandbox delete`.
 
 Uploads preserve symlinks, including dangling symlinks, instead of dereferencing their targets. A symlink source bypasses Git-aware filtering so the link itself is archived.
 
@@ -409,9 +541,13 @@ within it.
 ### Execute a non-interactive command
 
 ```bash
-openshell sandbox exec --name my-sandbox --workdir /workspace -- ls -la
+openshell sandbox exec my-sandbox --workdir /workspace -- ls -la
 openshell sandbox exec --name my-sandbox --env MODE=test -- cargo test
 ```
+
+The sandbox is a positional name or `--name`, not both; omit it to use the
+last-used sandbox. `--` is required and everything after it is the remote
+command, so put options such as `--tty` before it.
 
 `sandbox exec` starts an independent sibling process and streams output. After
 stdout and stderr drain, it returns the remote command's exit code if delivery
@@ -484,6 +620,97 @@ stopped or completed. Starting a retained `Completed` or
 invalidates SSH sessions from the previous runtime generation. Delete remains
 the operation that removes retained state.
 
+Before updating a retained `Completed` or `Error/MainProcessFailed` sandbox,
+run `sandbox stop`. It cleans up compute and transitions to `Stopped`, retaining
+the exit code until the next start. If the terminal sandbox's compute resource
+is already gone, stop succeeds and preserves its terminal phase and exit code;
+configuration updates require retained compute.
+
+The sandbox's SSH host identity survives stop/start and runtime restarts.
+API clients can read its public fingerprint from the sandbox resource or
+SSH-session response and pin it to the sandbox ID. Recreating a deleted
+sandbox, even under the same name, creates a different identity. See the
+[sandbox SSH documentation](https://docs.nvidia.com/openshell/latest/how-it-works/sandboxes/overview.md)
+for verification behavior and release compatibility.
+
+The CLI, the TUI, and generated SSH config entries verify the host key against
+that fingerprint on every SSH connection they open, and refuse a different key
+with `SSH host key mismatch`. They also refuse a connection they cannot
+verify: the gateway published no fingerprint, or the SSH config entry predates
+host-key verification. The output prints the fix. Set
+`OPENSHELL_SSH_REQUIRE_HOST_KEY=0` to connect anyway, with a `NOT verified`
+warning.
+
+For an infrastructure `Error` on a backend that supports restarting stopped sandboxes, fix the reported cause, run `sandbox stop`, and wait for it to succeed before running `sandbox start`. This retains the sandbox and persistent workspace but cannot recover deleted resources or storage. For a provisioning timeout, wait for cleanup to finish, then run `sandbox start` directly.
+
+### Suspend and resume sandboxes
+
+On a gateway whose compute driver and isolation backend support it, suspend
+freezes a `Ready` sandbox and retains its memory state:
+
+```bash
+openshell sandbox suspend [name]
+openshell sandbox resume [name]
+```
+
+Suspend waits for `Suspended`, then stops background forwards. A rejected
+suspend leaves forwards running. Resume restores the state in a new runtime
+generation and waits for `Ready`. A gateway without
+support rejects suspend with `FAILED_PRECONDITION`. Resume fails when retained
+state cannot be restored; use `sandbox start` for an explicit clean boot. `sandbox start`,
+`sandbox stop`, and `sandbox delete` on a suspended sandbox discard the
+retained memory state.
+
+### Change a stopped sandbox's workload image
+
+Do not invent a `sandbox update` command or use delete/create to change an
+existing sandbox's configuration. The separate
+`openshell.v1.SandboxUpdates/UpdateSandbox` RPC uses the same gateway listener
+and authentication as `OpenShell`. Follow the
+[upgrade and rollback guidance](https://docs.nvidia.com/openshell/latest/kubernetes/high-availability#sandbox-update-upgrades-and-rollbacks)
+for mixed-version gateways. Stopped Kubernetes sandboxes support image,
+command, and environment updates. Docker supports image-only updates for workspaces
+created with the driver's `persist_workspace` setting: both images must be cached,
+the target must declare a numeric `USER UID:GID` matching the recorded non-root
+identity, and neither image may declare volumes. Existing Docker writable-layer
+workspaces are not migrated; command and environment updates remain unsupported.
+Other drivers return `UNIMPLEMENTED` for configuration fields. Metadata-only
+updates also support stopped sandboxes on other drivers. Stop and
+wait for `Stopped`, read the sandbox's current resource version through
+`GetSandbox`, call raw `UpdateSandbox` with the named workspace, sandbox name,
+selected image, command, environment overrides, labels or annotations, and required nonzero `expected_resource_version`, then start after
+success. Rust SDK callers use `client.raw_sandbox_updates_fresh()`; generated
+clients use `SandboxUpdates`, not the unchanged `OpenShell` service. There is no
+curated SDK update method. The sandbox identity and persistent workspace remain;
+Kubernetes retains its custom resource and PVC, while Docker replaces the stopped
+workload container and retains its owned `/sandbox` volume. The existing workspace is
+not reseeded and trusted runtime images do not change. Omitted update fields are
+unchanged; supplied lists and maps replace their user-owned values, including
+explicitly empty values. Template environment defaults still apply. System metadata
+is protected; top-level labels and annotations do not update pod metadata.
+Combined configuration changes require the configuration-update driver capability
+and a uniformly upgraded gateway deployment. Metadata-only updates need no
+driver capability and preserve the retention annotation.
+
+For an image that fails to start and reaches a provisioning timeout, wait for
+cleanup completion and settlement of the original driver operation, then run
+`sandbox stop` to obtain `Stopped` before correcting the image. This retains the
+timeout diagnostic and storage and does not bypass pending cleanup.
+
+An operation-pending error blocks start, stop, and provisioning retry. The gateway
+limits preflight and each accepted update attempt to one minute each. A timeout
+after acceptance preserves pending intent for recovery; it does not imply rollback.
+The gateway retries automatically even when new updates are disabled. Repeated automatic
+failures back off up to 15 minutes per gateway; restarting a gateway resets the delay.
+To resume immediately,
+read a fresh resource version and call `UpdateSandbox` with no selected fields;
+the gateway loads the stored targets. Use a new request ID or no ID for this
+explicit resume. An unresolved original ID returns uncertainty, and its payload
+must not change. Explicit delete can reclaim a sandbox whose update cannot
+complete, including its storage. See the published
+[image update workflow](https://docs.nvidia.com/openshell/latest/how-it-works/sandboxes/overview#update-the-image-of-a-stopped-sandbox)
+and [API errors](https://docs.nvidia.com/openshell/latest/sdk/api-errors).
+
 ---
 
 ## Workflow 4: Policy Iteration Loop
@@ -497,7 +724,7 @@ repair the complete policy or provider set through the gateway. The workload
 has not started on its first activation, so static fields can also be replaced
 during this initial repair. A previously activated sandbox retains static-field
 restrictions while restart admission is pending or rejected.
-Before the gateway's 300-second repair window expires, successful validation
+Before the gateway's configured repair window expires (300 seconds by default), successful validation
 completes startup in place. Effective stored configuration changes and their
 first failed load reset that window; repeated failures do not. After
 `ProvisioningTimedOut`, inspect the retained record and cleanup status, repair
@@ -533,6 +760,10 @@ Create sandbox with initial policy
         ▼                          │
   Verify reload succeeded ─────────┘
 ```
+
+Validate an authored policy offline with `openshell policy lint policy.yaml`
+before creating or updating a sandbox. Gateway-dependent provider, middleware
+registration, image and driver checks are deferred until application.
 
 ### Step 1: Create sandbox with initial policy
 
@@ -657,6 +888,8 @@ openshell rule history dev
 ```
 
 Review the proposed scope, candidate hash, prover findings, and application errors before approval. Treat `rule approve-all --include-security-flagged` as a high-risk bulk action.
+
+`validation unavailable` blocks approval until the gateway can analyze both the current and proposed policies. It is not an accepted-risk finding.
 
 ---
 
@@ -800,7 +1033,15 @@ openshell sandbox exec work-session -- <client-command>
 The application owns the native base URL, model, request shape, and timeout.
 Launch a new process after attachment readiness so it inherits the installed provider environment. Use the `debug-inference` skill for endpoint, policy, credential-binding, or migration failures.
 
-For an ordinary static provider update, wait for the update and launch a new client process to obtain the new reference. Do not claim that readiness updates the environment of an existing process or retargets its old reference. Acknowledged detach revokes retained references and removes them from future process environments.
+For an ordinary static provider update, wait for the update and launch a new
+client process with `openshell sandbox exec`, or restart the sandbox's main
+process with `openshell sandbox stop` and `openshell sandbox start`, to obtain
+the new reference. Readiness does not update an existing process's environment
+or guarantee that it uses the replacement value. The update command prints this
+reminder in table output when a credential update reaches attached sandboxes.
+See [Runtime Limitations](https://docs.nvidia.com/openshell/latest/how-it-works/providers/profiles#runtime-limitations)
+for retained revision and stable-placeholder behavior. Acknowledged detach
+revokes retained references and removes them from future process environments.
 
 ## Workflow 8: Gateway Management
 
@@ -850,10 +1091,9 @@ openshell settings delete work-session --key ocsf_json_enabled
 
 openshell settings get --global --json
 openshell settings set --global --key ocsf_json_enabled --value true
-
-# OCSF schema version downgrade for SIEM compatibility (allowed: "1.1", "1.3")
-openshell settings set --global --key ocsf_schema_version --value "1.1"
 ```
+
+Enabling `ocsf_json_enabled` adds compact `OCSF-JSON` records to the supervisor's stderr, alongside shorthand, and to its JSONL file when file storage is available. Collect these records through the supervisor's platform logs (`docker logs`, `podman logs`, or `kubectl logs`); `openshell logs` still serves shorthand. Match the `OCSF-JSON` marker after the timestamp and parse the remainder as JSON. See the published [OCSF JSON export guide](https://docs.nvidia.com/openshell/latest/observability/ocsf-json-export) for delivery and retention limits.
 
 Global mutations prompt for confirmation. Use `--yes` only in reviewed automation.
 
@@ -880,15 +1120,20 @@ openshell sandbox create \
   --name my-app \
   --from my-app:latest \
   --expose 8080 \
+  --expose-authorization-mode bearer-passthrough \
   --detach \
   -- ./start-server.sh
 
-# Expose and manage an HTTP service through the gateway.
-openshell service expose my-app 8080 web
+# Expose and manage a named HTTP service.
+openshell service expose my-app 8080 web \
+  --authorization-mode bearer-passthrough
 openshell service list my-app
 openshell service list my-app --output json
 openshell service get my-app web
 openshell service delete my-app web
+
+# Expose a service that listens for cleartext HTTP/2, such as native gRPC.
+openshell service expose my-app 50051 agent --backend-http-version 2
 ```
 
 Use `openshell service list --all-workspaces` for a Platform Admin view across
@@ -898,6 +1143,22 @@ workspaces. A sandbox name and `--all-workspaces` are mutually exclusive.
 request and keeps the sandbox running. Add `--output json` for automation; the
 result contains a `service_urls` map whose empty key is the unnamed endpoint.
 Use `openshell service expose` after creation to add or update named endpoints.
+An HTTP/2 backend requires the supervisor application listener. Clients use the
+application URL with HTTP/2 over TLS.
+
+Exposed services strip `Authorization` by default. Select
+`bearer-passthrough` only when the application inside the sandbox authenticates
+its own clients. This mode accepts either no `Authorization` header or exactly
+one non-empty Bearer credential and forwards that value unchanged. It rejects
+duplicate, malformed, or non-Bearer authorization before contacting the
+application. The application remains responsible for validating the token, and
+the raw token reaches the sandbox process, so never log it. Service routes
+bypass control-plane RPC authorization. Gateway service URLs use the gateway's
+listener and TLS configuration, including any client certificate requirement.
+The supervisor application listener uses application or ingress authentication.
+See the published
+[sandbox service documentation](https://docs.nvidia.com/openshell/latest/how-it-works/sandboxes/overview.md)
+for the complete security contract.
 
 Prefer loopback binds unless the user explicitly needs LAN-visible local access.
 

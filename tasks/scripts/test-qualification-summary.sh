@@ -13,15 +13,15 @@ trap 'rm -rf "${TEST_DIR}"' EXIT
 export RELEASE_TAG=v0.1.0-pre.8
 export SOURCE_SHA=0123456789abcdef0123456789abcdef01234567
 export IS_PRERELEASE=true
-export GITHUB_REPOSITORY=NVIDIA/OpenShell
+export GITHUB_REPOSITORY=ai-openshell/openshell
 export GITHUB_SERVER_URL=https://github.com
 export GITHUB_RUN_ID=1234
 export GITHUB_RUN_ATTEMPT=2
 export SECURITY_RESULT=failure
 export CONFORMANCE_RESULT=success
+export CONTINUITY_RESULT=success
 export FEATURE_INTEGRATION_RESULT=success
-export DOCKER_E2E_RESULT=success
-export VM_E2E_RESULT=success
+export PROTO_COMPATIBILITY_RESULT=success
 
 current_profile_passed=$("${GENERATOR}" "${TEST_DIR}/qualification-summary.json")
 [[ "${current_profile_passed}" == "false" ]]
@@ -35,11 +35,26 @@ jq -e '
   and .suites.security == "failure"
   and .run.id == "1234"
   and .run.attempt == "2"
+  and .advisory_reviews.compatibility.required == false
+  and .advisory_reviews.compatibility.status == "reported_separately"
+  and .advisory_reviews.compatibility.artifact_name == "compatibility-review-run-1234-attempt-2"
+  and .advisory_reviews.compatibility.run_url == .run.url
 ' "${TEST_DIR}/qualification-summary.json" >/dev/null
 
 export SECURITY_RESULT=success
 current_profile_passed=$("${GENERATOR}" "${TEST_DIR}/qualified-summary.json")
 [[ "${current_profile_passed}" == "true" ]]
-jq -e '.current_profile_passed == true' "${TEST_DIR}/qualified-summary.json" >/dev/null
+jq -e '.current_profile_passed == true and .suites.continuity_integration == "success"' "${TEST_DIR}/qualified-summary.json" >/dev/null
+
+CONTINUITY_RESULT=failure "${GENERATOR}" "${TEST_DIR}/continuity-failed-summary.json" >/dev/null
+jq -e '.current_profile_passed == false' "${TEST_DIR}/continuity-failed-summary.json" >/dev/null
+
+FEATURE_INTEGRATION_RESULT=failure "${GENERATOR}" "${TEST_DIR}/feature-failed-summary.json" >/dev/null
+jq -e '.current_profile_passed == false' "${TEST_DIR}/feature-failed-summary.json" >/dev/null
+
+jq -e '
+  (.suites | has("compatibility") | not)
+  and (.profile.missing_suites | index("SDK/configuration compatibility and migration review") != null)
+' "${TEST_DIR}/qualified-summary.json" >/dev/null
 
 echo "qualification summary tests passed"
