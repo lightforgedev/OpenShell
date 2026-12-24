@@ -19,33 +19,47 @@ pub const DEFAULT_MAX_BODY_BYTES: usize = 64 * 1024;
 
 pub use openshell_policy_runtime_interface::l7::graphql::*;
 
+type GqlResult<T> = std::result::Result<T, GraphqlInspectionError>;
+
+fn gql_error(kind: GraphqlErrorKind, detail: impl Into<String>) -> GraphqlInspectionError {
+    GraphqlInspectionError::new(kind, detail)
+}
+
 pub struct GraphqlHttpRequest {
     pub request: L7Request,
     pub info: GraphqlRequestInfo,
 }
 
+/// Content-free log summary of an inspected GraphQL request (aegis-97n03, Kiran
+/// Q1): the operation count and types, or the fixed error code. Operation names,
+/// fields, persisted-query ids or hashes, documents and variables are
+/// request-derived and never logged.
 pub(crate) fn log_summary(info: &GraphqlRequestInfo) -> String {
     if let Some(error) = &info.error {
-        return format!("graphql_error={error:?}");
+        return format!("graphql_error={}", error.code());
     }
-    let operations = info.operations.iter().map(|operation| {
-        let name = operation.operation_name.as_deref().unwrap_or("-");
-        let fields = if operation.fields.is_empty() {
+    let types = info
+        .operations
+        .iter()
+        .map(|operation| match operation.operation_type.as_str() {
+            kind @ ("query" | "mutation" | "subscription") => kind,
+            _ => "other",
+        })
+        .collect::<Vec<_>>();
+    let persisted = info
+        .operations
+        .iter()
+        .filter(|operation| operation.persisted_query)
+        .count();
+    format!(
+        "graphql_ops={} types={} persisted={persisted}",
+        types.len(),
+        if types.is_empty() {
             "-".to_string()
         } else {
-            operation.fields.join(",")
-        };
-        let persisted = operation
-            .persisted_query_hash
-            .as_deref()
-            .or(operation.persisted_query_id.as_deref())
-            .unwrap_or("-");
-        format!(
-            "type={} name={} fields={} persisted={}",
-            operation.operation_type, name, fields, persisted
-        )
-    });
-    format!("graphql_ops={}", operations.collect::<Vec<_>>().join(";"))
+            types.join(",")
+        }
+    )
 }
 
 pub async fn parse_graphql_http_request<C: AsyncRead + AsyncWrite + Unpin + Send>(
@@ -69,13 +83,21 @@ pub(crate) async fn inspect_graphql_request<C: AsyncRead + Unpin>(
     max_body_bytes: usize,
 ) -> Result<GraphqlRequestInfo> {
     let header_str = header_str(request)?;
-    reject_unsupported_headers(header_str)?;
-    if request.action.eq_ignore_ascii_case("POST")
-        && let Err(detail) = validate_post_content_type(header_str)
-    {
+    // An unsupported encoding or multipart body is an inspection failure like an
+    // invalid Content-Type: the fixed-code 403, not a parse error (Hugo #56 R1).
+    let unsupported = reject_unsupported_headers(header_str).err().or_else(|| {
+        if request.action.eq_ignore_ascii_case("POST") {
+            validate_post_content_type(header_str)
+                .err()
+                .map(|detail| gql_error(GraphqlErrorKind::ContentTypeInvalid, detail))
+        } else {
+            None
+        }
+    });
+    if let Some(error) = unsupported {
         return Ok(GraphqlRequestInfo {
             operations: Vec::new(),
-            error: Some(detail.to_owned()),
+            error: Some(error),
         });
     }
     let body = crate::l7::http::read_body_for_inspection(client, request, max_body_bytes).await?;
@@ -116,15 +138,18 @@ pub fn classify_json_envelope_value(value: &Value) -> GraphqlRequestInfo {
 fn classify_request_inner(
     request: &L7Request,
     body: &[u8],
-) -> std::result::Result<Vec<GraphqlOperationInfo>, String> {
+) -> GqlResult<Vec<GraphqlOperationInfo>> {
     match request.action.to_ascii_uppercase().as_str() {
         "GET" => classify_get(request),
         "POST" => classify_post(request, body),
-        method => Err(format!("unsupported GraphQL HTTP method {method}")),
+        method => Err(gql_error(
+            GraphqlErrorKind::MethodUnsupported,
+            format!("unsupported GraphQL HTTP method {method}"),
+        )),
     }
 }
 
-fn classify_get(request: &L7Request) -> std::result::Result<Vec<GraphqlOperationInfo>, String> {
+fn classify_get(request: &L7Request) -> GqlResult<Vec<GraphqlOperationInfo>> {
     let mut fields = [None; REQUEST_FIELDS.len()];
     for (key, values) in &request.query_params {
         let Some(index) = REQUEST_FIELDS
@@ -135,13 +160,15 @@ fn classify_get(request: &L7Request) -> std::result::Result<Vec<GraphqlOperation
         };
         let name = REQUEST_FIELDS[index];
         if key != name {
-            return Err(format!(
-                "noncanonical alias for GraphQL GET parameter {name:?}"
+            return Err(gql_error(
+                GraphqlErrorKind::NoncanonicalAlias,
+                format!("noncanonical alias for GraphQL GET parameter {name:?}"),
             ));
         }
         if values.len() > 1 {
-            return Err(format!(
-                "GraphQL GET parameter {name:?} must not appear more than once"
+            return Err(gql_error(
+                GraphqlErrorKind::DuplicateParameter,
+                format!("GraphQL GET parameter {name:?} must not appear more than once"),
             ));
         }
         fields[index] = values
@@ -154,7 +181,16 @@ fn classify_get(request: &L7Request) -> std::result::Result<Vec<GraphqlOperation
     let extensions = extensions
         .map(|raw| wire::decode(raw.as_bytes(), Shape::Extensions))
         .transpose()
-        .map_err(|error| format!("invalid GraphQL GET extensions: {error}"))?;
+        .map_err(|error| {
+            let kind = match error.kind() {
+                GraphqlErrorKind::DuplicateField => GraphqlErrorKind::DuplicateField,
+                _ => GraphqlErrorKind::ExtensionsInvalid,
+            };
+            gql_error(
+                kind,
+                format!("invalid GraphQL GET extensions: {}", error.detail()),
+            )
+        })?;
     classify_envelope(
         query,
         operation_name,
@@ -163,10 +199,7 @@ fn classify_get(request: &L7Request) -> std::result::Result<Vec<GraphqlOperation
     )
 }
 
-fn classify_post(
-    request: &L7Request,
-    body: &[u8],
-) -> std::result::Result<Vec<GraphqlOperationInfo>, String> {
+fn classify_post(request: &L7Request, body: &[u8]) -> GqlResult<Vec<GraphqlOperationInfo>> {
     // Some upstreams give URL parameters precedence over the POST body.
     for key in request.query_params.keys() {
         if key.eq_ignore_ascii_case("variables")
@@ -174,21 +207,27 @@ fn classify_post(
                 .iter()
                 .any(|name| key.eq_ignore_ascii_case(name))
         {
-            return Err(format!(
-                "GraphQL POST parameter {key:?} must be in the JSON body"
+            return Err(gql_error(
+                GraphqlErrorKind::ParameterOutsideBody,
+                format!("GraphQL POST parameter {key:?} must be in the JSON body"),
             ));
         }
     }
     if body.is_empty() {
-        return Err("GraphQL POST body is empty".to_string());
+        return Err(gql_error(
+            GraphqlErrorKind::BodyEmpty,
+            "GraphQL POST body is empty",
+        ));
     }
-    let value = wire::decode(body, Shape::HttpBody)
-        .map_err(|err| format!("invalid GraphQL request body: {err}"))?;
+    let value = wire::decode(body, Shape::HttpBody)?;
 
     match value {
         Value::Array(items) => {
             if items.is_empty() {
-                return Err("GraphQL batch request is empty".to_string());
+                return Err(gql_error(
+                    GraphqlErrorKind::BatchEmpty,
+                    "GraphQL batch request is empty",
+                ));
             }
             let mut operations = Vec::new();
             for item in items {
@@ -197,18 +236,27 @@ fn classify_post(
             Ok(operations)
         }
         Value::Object(_) => classify_json_envelope(&value),
-        _ => Err("GraphQL JSON envelope must be an object or array".to_string()),
+        _ => Err(gql_error(
+            GraphqlErrorKind::EnvelopeInvalid,
+            "GraphQL JSON envelope must be an object or array",
+        )),
     }
 }
 
-fn alias_error(canonical: &str) -> String {
-    format!("noncanonical alias for GraphQL field {canonical:?}")
+fn alias_error(canonical: &str) -> GraphqlInspectionError {
+    gql_error(
+        GraphqlErrorKind::NoncanonicalAlias,
+        format!("noncanonical alias for GraphQL field {canonical:?}"),
+    )
 }
 
-fn classify_json_envelope(value: &Value) -> std::result::Result<Vec<GraphqlOperationInfo>, String> {
-    let obj = value
-        .as_object()
-        .ok_or_else(|| "GraphQL batch item must be an object".to_string())?;
+fn classify_json_envelope(value: &Value) -> GqlResult<Vec<GraphqlOperationInfo>> {
+    let obj = value.as_object().ok_or_else(|| {
+        gql_error(
+            GraphqlErrorKind::EnvelopeInvalid,
+            "GraphQL batch item must be an object",
+        )
+    })?;
     let [query, operation_name, extensions, id, document_id, query_id] =
         json_fields(obj, REQUEST_FIELDS).map_err(alias_error)?;
 
@@ -229,7 +277,7 @@ fn classify_envelope(
     operation_name: Option<&str>,
     extensions: Option<&Value>,
     persisted_ids: [Option<&str>; 3],
-) -> std::result::Result<Vec<GraphqlOperationInfo>, String> {
+) -> GqlResult<Vec<GraphqlOperationInfo>> {
     let apq = optional_protocol_field(extensions, PERSISTED_QUERY)?;
     let persisted_hash = optional_protocol_field(apq, SHA256_HASH)?
         .and_then(Value::as_str)
@@ -242,9 +290,10 @@ fn classify_envelope(
         .filter(|id| !id.is_empty());
     let persisted_id = ids.next();
     if persisted_id.is_some() && (ids.next().is_some() || query.is_some() || apq.is_some()) {
-        return Err(
-            "GraphQL saved-document ids must not be combined with other selectors".to_string(),
-        );
+        return Err(gql_error(
+            GraphqlErrorKind::SelectorConflict,
+            "GraphQL saved-document ids must not be combined with other selectors",
+        ));
     }
 
     if let Some(query) = query {
@@ -265,18 +314,21 @@ fn classify_envelope(
         }]);
     }
 
-    Err("GraphQL request has no query document or persisted query identifier".to_string())
+    Err(gql_error(
+        GraphqlErrorKind::QueryMissing,
+        "GraphQL request has no query document or persisted query identifier",
+    ))
 }
 
-fn classify_document(
-    query: &str,
-    operation_name: Option<&str>,
-) -> std::result::Result<GraphqlOperationInfo, String> {
+fn classify_document(query: &str, operation_name: Option<&str>) -> GqlResult<GraphqlOperationInfo> {
     let parser = Parser::new(query).recursion_limit(128).token_limit(20_000);
     let cst = parser.parse();
     let mut parse_errors = cst.errors();
     if let Some(err) = parse_errors.next() {
-        return Err(format!("GraphQL document parse error: {err}"));
+        return Err(gql_error(
+            GraphqlErrorKind::ParseError,
+            format!("GraphQL document parse error: {err}"),
+        ));
     }
 
     let document = cst.document();
@@ -296,7 +348,10 @@ fn classify_document(
     }
 
     if operations.is_empty() {
-        return Err("GraphQL document contains no executable operation".to_string());
+        return Err(gql_error(
+            GraphqlErrorKind::NoOperation,
+            "GraphQL document contains no executable operation",
+        ));
     }
 
     let selected = if let Some(expected_name) = operation_name.filter(|name| !name.is_empty()) {
@@ -306,18 +361,29 @@ fn classify_document(
                 op.name()
                     .is_some_and(|name| name.text().as_ref() == expected_name)
             })
-            .ok_or_else(|| format!("GraphQL operationName {expected_name:?} was not found"))?
+            .ok_or_else(|| {
+                gql_error(
+                    GraphqlErrorKind::OperationNameNotFound,
+                    format!("GraphQL operationName {expected_name:?} was not found"),
+                )
+            })?
     } else if operations.len() == 1 {
         operations.remove(0)
     } else {
-        return Err("GraphQL document has multiple operations but no operationName".to_string());
+        return Err(gql_error(
+            GraphqlErrorKind::OperationNameRequired,
+            "GraphQL document has multiple operations but no operationName",
+        ));
     };
 
     let operation_type = operation_type(&selected);
     let operation_name = selected.name().map(|name| name.text().to_string());
-    let selection_set = selected
-        .selection_set()
-        .ok_or_else(|| "GraphQL operation has no selection set".to_string())?;
+    let selection_set = selected.selection_set().ok_or_else(|| {
+        gql_error(
+            GraphqlErrorKind::SelectionMissing,
+            "GraphQL operation has no selection set",
+        )
+    })?;
     let mut fields = HashSet::new();
     let mut visited_fragments = HashSet::new();
     collect_root_fields(
@@ -391,7 +457,7 @@ fn collect_root_fields(
 fn optional_protocol_field<'a>(
     parent: Option<&'a Value>,
     name: &'static str,
-) -> std::result::Result<Option<&'a Value>, String> {
+) -> GqlResult<Option<&'a Value>> {
     let Some(object) = parent.and_then(Value::as_object) else {
         return Ok(None);
     };
@@ -399,11 +465,14 @@ fn optional_protocol_field<'a>(
     Ok(value.filter(|value| !value.is_null()))
 }
 
-fn json_persisted_id(value: Option<&Value>) -> std::result::Result<Option<&str>, String> {
+fn json_persisted_id(value: Option<&Value>) -> GqlResult<Option<&str>> {
     match value {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(id)) => Ok(Some(id)),
-        Some(_) => Err("GraphQL persisted query id must be a string".to_string()),
+        Some(_) => Err(gql_error(
+            GraphqlErrorKind::PersistedQueryIdInvalid,
+            "GraphQL persisted query id must be a string",
+        )),
     }
 }
 
@@ -483,21 +552,26 @@ fn valid_post_parameter(param: &str) -> bool {
     !name.eq_ignore_ascii_case("charset") || value.eq_ignore_ascii_case("utf-8")
 }
 
-fn reject_unsupported_headers(headers: &str) -> Result<()> {
+fn reject_unsupported_headers(headers: &str) -> GqlResult<()> {
     for line in headers.lines().skip(1) {
         let lower = line.to_ascii_lowercase();
         if lower.starts_with("content-encoding:") {
             let encoding = lower.split_once(':').map_or("", |(_, v)| v.trim());
             if !encoding.is_empty() && encoding != "identity" {
-                return Err(miette!(
-                    "GraphQL request content-encoding {encoding:?} is not supported"
+                // The value is request-derived: never quote it (aegis-97n03).
+                return Err(gql_error(
+                    GraphqlErrorKind::ContentEncodingUnsupported,
+                    "GraphQL request content-encoding is not supported",
                 ));
             }
         }
         if lower.starts_with("content-type:") {
             let content_type = lower.split_once(':').map_or("", |(_, v)| v.trim());
             if content_type.starts_with("multipart/") {
-                return Err(miette!("GraphQL multipart requests are not supported"));
+                return Err(gql_error(
+                    GraphqlErrorKind::MultipartUnsupported,
+                    "GraphQL multipart requests are not supported",
+                ));
             }
         }
     }
@@ -639,7 +713,10 @@ mod tests {
             info.operations.is_empty(),
             "rejected request yielded operations: {info:?}"
         );
-        info.error.expect("expected a GraphQL inspection error")
+        info.error
+            .expect("expected a GraphQL inspection error")
+            .detail()
+            .to_string()
     }
 
     #[test]
@@ -814,13 +891,46 @@ mod tests {
     }
 
     #[test]
+    fn errors_are_classified_by_kind_not_by_text() {
+        // Hugo #56 R1: an operation name that quotes another diagnostic's words
+        // (Content-Type, persisted, batch, extensions) keeps its own code.
+        let req = request("POST", "/graphql");
+        for name in [
+            "persisted",
+            "Content-Type",
+            "batch",
+            "extensions",
+            "multipart",
+        ] {
+            let body = format!(r#"{{"query":"query Real {{ viewer }}","operationName":"{name}"}}"#);
+            let info = classify_request(&req, body.as_bytes());
+            let error = info.error.expect("unknown operationName must fail");
+            assert_eq!(
+                error.kind(),
+                GraphqlErrorKind::OperationNameNotFound,
+                "{name}"
+            );
+            assert_eq!(error.code(), "graphql_operation_name_not_found", "{name}");
+            // Debug and serialization show only the code.
+            assert_eq!(format!("{error:?}"), "graphql_operation_name_not_found");
+            assert_eq!(
+                serde_json::to_value(&error).unwrap(),
+                json!("graphql_operation_name_not_found")
+            );
+        }
+    }
+
+    #[test]
     fn multiple_operations_without_name_errors() {
         let req = request("POST", "/graphql");
         let info = classify_request(
             &req,
             br#"{"query":"query A { viewer { login } } query B { rateLimit { limit } }"}"#,
         );
-        assert!(info.error.unwrap().contains("multiple operations"));
+        // Classified by kind, not by its text (Hugo #56 R1).
+        let error = info.error.unwrap();
+        assert_eq!(error.kind(), GraphqlErrorKind::OperationNameRequired);
+        assert!(error.detail().contains("multiple operations"));
     }
 
     #[test]

@@ -49,6 +49,9 @@ pub enum JsonRpcInspectionErrorKind {
     McpProfileViolation,
     /// An MCP lifecycle message appeared in a forbidden wire shape.
     McpLifecycleViolation,
+    /// The request declared a `Content-Encoding` other than `identity`
+    /// (Kiran P5): the inspected bytes may not be what the upstream decodes.
+    UnsupportedContentEncoding,
 }
 
 /// Typed JSON-RPC inspection failure with an inseparable kind and diagnostic.
@@ -101,6 +104,33 @@ impl JsonRpcInspectionError {
         }
     }
 
+    /// A body declared with a `Content-Encoding` other than `identity`.
+    pub fn unsupported_content_encoding() -> Self {
+        Self {
+            kind: JsonRpcInspectionErrorKind::UnsupportedContentEncoding,
+            detail: "unsupported Content-Encoding".to_string(),
+        }
+    }
+
+    /// Return the fixed reason code for this failure (aegis-97n03, Kiran Q1).
+    ///
+    /// The diagnostic in [`Self::detail`] can carry request-derived text (method
+    /// names, JSON keys, decoder messages). Logs, OCSF events and denial reasons
+    /// use this closed code instead.
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        match self.kind {
+            JsonRpcInspectionErrorKind::InvalidJson => "invalid_json",
+            JsonRpcInspectionErrorKind::InvalidMessage => "invalid_message",
+            JsonRpcInspectionErrorKind::RevisionNotSelected => "mcp_revision_not_selected",
+            JsonRpcInspectionErrorKind::McpProfileViolation => "mcp_profile_violation",
+            JsonRpcInspectionErrorKind::McpLifecycleViolation => "mcp_lifecycle_violation",
+            JsonRpcInspectionErrorKind::UnsupportedContentEncoding => {
+                "content_encoding_unsupported"
+            }
+        }
+    }
+
     /// Return the stable failure kind used by typed control flow.
     #[must_use]
     pub const fn kind(&self) -> JsonRpcInspectionErrorKind {
@@ -115,9 +145,10 @@ impl JsonRpcInspectionError {
         &self.detail
     }
 
-    /// Render the existing proxy denial reason for an inspection failure.
+    /// Render the proxy denial reason for an inspection failure: a fixed code,
+    /// never the request-derived diagnostic (aegis-97n03, Kiran Q1).
     pub fn rejection_reason(&self) -> String {
-        format!("JSON-RPC request rejected: {self}")
+        format!("JSON-RPC request rejected: {}", self.code())
     }
 }
 

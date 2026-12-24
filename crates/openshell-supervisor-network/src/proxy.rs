@@ -14370,10 +14370,11 @@ network_policies:
     #[test]
     fn l7_hard_deny_reason_includes_jsonrpc_errors() {
         let cases: &[(&[u8], &str)] = &[
-            (b"{", "JSON-RPC request rejected: invalid JSON"),
+            // Fixed codes, never the request-derived diagnostic (aegis-97n03).
+            (b"{", "JSON-RPC request rejected: invalid_json"),
             (
                 br#"{"id":1,"method":"reports.list"}"#,
-                "JSON-RPC request rejected: missing or non-string 'jsonrpc' field",
+                "JSON-RPC request rejected: invalid_message",
             ),
         ];
 
@@ -19087,6 +19088,43 @@ network_policies:
             response.starts_with(b"HTTP/1.1 415 "),
             "{}",
             String::from_utf8_lossy(&response)
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn forward_graphql_content_encoding_gets_the_fixed_code_403() {
+        // Hugo #56 R1: not the pre-policy 400 parse-error path, and the
+        // request-derived encoding value is never echoed.
+        let Some(ip) = non_loopback_test_ipv4() else {
+            eprintln!("skipping: no routable non-loopback IPv4 test address");
+            return;
+        };
+        let upstream = TcpListener::bind((ip, 0)).await.unwrap();
+        let port = upstream.local_addr().unwrap().port();
+        let endpoint = format!(
+            "      - {{ host: '{ip}', port: {port}, allowed_ips: ['{ip}/32'], protocol: graphql, rules: [{{ allow: {{ operation_type: query }} }}] }}\n"
+        );
+        let body = r#"{"query":"{ viewer }"}"#;
+        let request = format!(
+            "POST http://{ip}:{port}/graphql HTTP/1.1\r\nHost: {ip}:{port}\r\nContent-Type: application/json\r\nContent-Encoding: zqEncoding97n03\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let (response, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            Box::pin(drive_forward_request_through_handler(&endpoint, request)),
+        )
+        .await
+        .expect("forward proxy must reject before waiting for an upstream response");
+        let response = String::from_utf8_lossy(&response);
+        assert!(response.starts_with("HTTP/1.1 403 "), "{response}");
+        assert!(
+            response.contains("graphql_content_encoding_unsupported"),
+            "{response}"
+        );
+        assert!(
+            !response.to_ascii_lowercase().contains("zqencoding97n03"),
+            "{response}"
         );
     }
 

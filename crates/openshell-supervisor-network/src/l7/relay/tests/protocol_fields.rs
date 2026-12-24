@@ -102,7 +102,8 @@ network_policies:
     binaries:
       - { path: /usr/bin/python3 }
 ";
-    let alias = Malformed(400, "noncanonical alias");
+    // Fixed codes, never the request-derived diagnostic (aegis-97n03).
+    let alias = Malformed(400, "invalid_message");
     for (expected, body) in [
         // Application-owned data and escaped canonical field names pass through unchanged.
         (
@@ -168,8 +169,8 @@ network_policies:
     binaries:
       - { path: /usr/bin/python3 }
 ";
-    let conflict = Malformed(403, "must not be combined");
-    let duplicate = Malformed(403, "duplicate GraphQL");
+    let conflict = Malformed(403, "graphql_selector_conflict");
+    let duplicate = Malformed(403, "graphql_duplicate_field");
     for (expected, body) in [
         (
             Allowed,
@@ -183,7 +184,7 @@ network_policies:
         (conflict, r#"{"query":"{ viewer }","id":"B"}"#),
         (PolicyDenied, r#"{"id":"B"}"#),
         (
-            Malformed(403, "noncanonical alias"),
+            Malformed(403, "graphql_noncanonical_alias"),
             r#"{"id":"A","extensions":{"persistedQuery":{"version":1,"SHA256HASH":"B"}}}"#,
         ),
         (
@@ -206,7 +207,7 @@ network_policies:
 
 #[tokio::test]
 async fn ghsa_l7_graphql_http_aliases_never_reach_upstream() {
-    let alias = Malformed(403, "noncanonical alias");
+    let alias = Malformed(403, "graphql_noncanonical_alias");
     for (expected, body) in [
         (
             Allowed,
@@ -268,7 +269,7 @@ async fn graphql_post_requires_protocol_parameters_in_the_body() {
         assert_http_admission(
             graphql_test_relay_context,
             GraphqlPost(target, body),
-            Malformed(403, "must be in the JSON body"),
+            Malformed(403, "graphql_parameter_outside_body"),
         )
         .await;
     }
