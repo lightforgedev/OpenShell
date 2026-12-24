@@ -1573,8 +1573,8 @@ fn inspect_graphql_websocket_message(
             };
             let parse_error_reason = graphql
                 .error
-                .as_deref()
-                .map(|error| format!("GraphQL WebSocket message rejected: {error}"));
+                .as_ref()
+                .map(|error| format!("GraphQL WebSocket message rejected: {}", error.code()));
             let force_deny = parse_error_reason.is_some();
             let l7_decision = if let Some(reason) = parse_error_reason {
                 L7Decision::deny(reason, Vec::new())
@@ -1634,19 +1634,27 @@ enum GraphqlWebSocketMessage {
     },
 }
 
+use crate::l7::graphql::GraphqlErrorKind as Kind;
+
 fn classify_graphql_websocket_message(text: &str) -> GraphqlWebSocketMessage {
     let value = match wire::decode(text.as_bytes(), Shape::WebSocket) {
         Ok(value) => value,
         Err(err) => {
+            let kind = match err.kind() {
+                Kind::DuplicateField => Kind::DuplicateField,
+                _ => Kind::WebSocketMessageInvalid,
+            };
             return invalid_graphql_message(
                 "unknown",
-                format!("invalid GraphQL WebSocket message: {err}"),
+                kind,
+                format!("invalid GraphQL WebSocket message: {}", err.detail()),
             );
         }
     };
     let Some(obj) = value.as_object() else {
         return invalid_graphql_message(
             "unknown",
+            Kind::WebSocketMessageInvalid,
             "GraphQL WebSocket message must be a JSON object",
         );
     };
@@ -1655,12 +1663,17 @@ fn classify_graphql_websocket_message(text: &str) -> GraphqlWebSocketMessage {
         Err(name) => {
             return invalid_graphql_message(
                 "unknown",
+                Kind::NoncanonicalAlias,
                 format!("noncanonical alias for GraphQL WebSocket field {name:?}"),
             );
         }
     };
     let Some(message_type) = message_type.and_then(serde_json::Value::as_str) else {
-        return invalid_graphql_message("unknown", "GraphQL WebSocket message missing string type");
+        return invalid_graphql_message(
+            "unknown",
+            Kind::WebSocketMessageInvalid,
+            "GraphQL WebSocket message missing string type",
+        );
     };
     match message_type {
         kind if wire::is_websocket_operation(kind) => {
@@ -1670,12 +1683,14 @@ fn classify_graphql_websocket_message(text: &str) -> GraphqlWebSocketMessage {
             {
                 return invalid_graphql_message(
                     message_type,
+                    Kind::WebSocketMessageInvalid,
                     "GraphQL WebSocket operation message missing non-empty id",
                 );
             }
             let Some(payload) = payload.filter(|value| value.is_object()) else {
                 return invalid_graphql_message(
                     message_type,
+                    Kind::WebSocketMessageInvalid,
                     "GraphQL WebSocket operation message missing object payload",
                 );
             };
@@ -1689,8 +1704,11 @@ fn classify_graphql_websocket_message(text: &str) -> GraphqlWebSocketMessage {
                 message_type: message_type.to_string(),
             }
         }
+        // The caller's type string is request-derived; it is logged as
+        // `graphql_ws_type`, so a fixed word stands in for it (aegis-97n03).
         _ => invalid_graphql_message(
-            message_type,
+            "unsupported",
+            Kind::WebSocketMessageInvalid,
             format!("unsupported GraphQL WebSocket client message type {message_type:?}"),
         ),
     }
@@ -1698,13 +1716,16 @@ fn classify_graphql_websocket_message(text: &str) -> GraphqlWebSocketMessage {
 
 fn invalid_graphql_message(
     message_type: &str,
+    kind: Kind,
     detail: impl Into<String>,
 ) -> GraphqlWebSocketMessage {
     GraphqlWebSocketMessage::Operation {
         message_type: message_type.to_string(),
         graphql: crate::l7::graphql::GraphqlRequestInfo {
             operations: Vec::new(),
-            error: Some(detail.into()),
+            error: Some(crate::l7::graphql::GraphqlInspectionError::new(
+                kind, detail,
+            )),
         },
     }
 }
@@ -3696,6 +3717,8 @@ network_policies:
         graphql
             .error
             .unwrap_or_else(|| panic!("accepted malformed GraphQL message: {text}"))
+            .detail()
+            .to_string()
     }
 
     #[test]
@@ -3874,8 +3897,8 @@ network_policies:
                 assert!(
                     graphql
                         .error
-                        .as_deref()
-                        .is_some_and(|error| error.contains("unsupported"))
+                        .as_ref()
+                        .is_some_and(|error| error.detail().contains("unsupported"))
                 );
             }
             other @ GraphqlWebSocketMessage::Control { .. } => {

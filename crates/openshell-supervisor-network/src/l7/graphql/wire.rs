@@ -3,6 +3,7 @@
 //! Detect duplicate protocol fields while decoding. Application-owned values
 //! follow the usual object-key handling in `serde_json`.
 
+use openshell_policy_runtime_interface::l7::graphql::{GraphqlErrorKind, GraphqlInspectionError};
 use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor, value::SeqAccessDeserializer};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
@@ -59,7 +60,15 @@ struct Duplicates {
     operation: Option<&'static str>,
 }
 
-pub(in crate::l7) fn decode(bytes: &[u8], shape: Shape) -> Result<Value, String> {
+/// Decode with duplicate-protocol-field detection. A JSON failure is
+/// `BodyInvalid`; a duplicated protocol field is `DuplicateField`.
+pub(in crate::l7) fn decode(bytes: &[u8], shape: Shape) -> Result<Value, GraphqlInspectionError> {
+    let invalid = |e: serde_json::Error| {
+        GraphqlInspectionError::new(
+            GraphqlErrorKind::BodyInvalid,
+            format!("invalid GraphQL request body: {e}"),
+        )
+    };
     let mut duplicates = Duplicates::default();
     let mut decoder = serde_json::Deserializer::from_slice(bytes);
     let value = FieldVisitor {
@@ -67,11 +76,14 @@ pub(in crate::l7) fn decode(bytes: &[u8], shape: Shape) -> Result<Value, String>
         duplicates: &mut duplicates,
     }
     .deserialize(&mut decoder)
-    .map_err(|e| e.to_string())?;
-    decoder.end().map_err(|e| e.to_string())?;
+    .map_err(invalid)?;
+    decoder.end().map_err(invalid)?;
 
     if let Some(name) = duplicates.wrapper {
-        return Err(format!("duplicate GraphQL WebSocket field {name:?}"));
+        return Err(GraphqlInspectionError::new(
+            GraphqlErrorKind::DuplicateField,
+            format!("duplicate GraphQL WebSocket field {name:?}"),
+        ));
     }
     if let Some(name) = duplicates.operation {
         // A WebSocket control payload is opaque, and its type can follow its payload.
@@ -80,7 +92,10 @@ pub(in crate::l7) fn decode(bytes: &[u8], shape: Shape) -> Result<Value, String>
             _ => true,
         };
         if inspect {
-            return Err(format!("duplicate GraphQL field {name:?}"));
+            return Err(GraphqlInspectionError::new(
+                GraphqlErrorKind::DuplicateField,
+                format!("duplicate GraphQL field {name:?}"),
+            ));
         }
     }
     Ok(value)

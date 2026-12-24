@@ -19092,6 +19092,43 @@ network_policies:
     }
 
     #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn forward_graphql_content_encoding_gets_the_fixed_code_403() {
+        // Hugo #56 R1: not the pre-policy 400 parse-error path, and the
+        // request-derived encoding value is never echoed.
+        let Some(ip) = non_loopback_test_ipv4() else {
+            eprintln!("skipping: no routable non-loopback IPv4 test address");
+            return;
+        };
+        let upstream = TcpListener::bind((ip, 0)).await.unwrap();
+        let port = upstream.local_addr().unwrap().port();
+        let endpoint = format!(
+            "      - {{ host: '{ip}', port: {port}, allowed_ips: ['{ip}/32'], protocol: graphql, rules: [{{ allow: {{ operation_type: query }} }}] }}\n"
+        );
+        let body = r#"{"query":"{ viewer }"}"#;
+        let request = format!(
+            "POST http://{ip}:{port}/graphql HTTP/1.1\r\nHost: {ip}:{port}\r\nContent-Type: application/json\r\nContent-Encoding: zqEncoding97n03\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let (response, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            Box::pin(drive_forward_request_through_handler(&endpoint, request)),
+        )
+        .await
+        .expect("forward proxy must reject before waiting for an upstream response");
+        let response = String::from_utf8_lossy(&response);
+        assert!(response.starts_with("HTTP/1.1 403 "), "{response}");
+        assert!(
+            response.contains("graphql_content_encoding_unsupported"),
+            "{response}"
+        );
+        assert!(
+            !response.to_ascii_lowercase().contains("zqencoding97n03"),
+            "{response}"
+        );
+    }
+
+    #[tokio::test]
     async fn forward_handler_preserves_ssrf_response_and_denial_stage() {
         if !cfg!(target_os = "linux") {
             eprintln!("skipping: handler identity binding requires /proc (Linux)");

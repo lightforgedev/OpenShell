@@ -8,8 +8,9 @@ pub const DEFAULT_MAX_BODY_BYTES: usize = 64 * 1024;
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct GraphqlRequestInfo {
     pub operations: Vec<GraphqlOperationInfo>,
+    /// The inspection failure. It serializes (policy input) as its fixed code.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
+    pub error: Option<GraphqlInspectionError>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -25,58 +26,112 @@ pub struct GraphqlOperationInfo {
     pub persisted_query_id: Option<String>,
 }
 
-/// Fixed reason code for a GraphQL inspection diagnostic (aegis-97n03, Kiran Q1).
+/// Closed kind of a GraphQL inspection failure (aegis-97n03, Kiran Q1).
 ///
-/// Diagnostics can quote request-derived text (field and parameter names, parser
-/// messages that echo the document). Logs, OCSF events, policy-visible errors and
-/// denial reasons use this closed set instead; an unrecognised diagnostic maps
-/// to `graphql_request_invalid`.
-#[must_use]
-pub fn graphql_error_code(detail: &str) -> &'static str {
-    const CODES: &[(&str, &str)] = &[
-        ("content-encoding", "graphql_content_encoding_unsupported"),
-        ("multipart", "graphql_multipart_unsupported"),
-        ("Content-Type", "graphql_content_type_invalid"),
-        (
-            "unsupported GraphQL HTTP method",
-            "graphql_method_unsupported",
-        ),
-        ("duplicate GraphQL", "graphql_duplicate_field"),
-        ("noncanonical alias", "graphql_noncanonical_alias"),
-        (
-            "must not appear more than once",
-            "graphql_duplicate_parameter",
-        ),
-        ("must be in the JSON body", "graphql_parameter_outside_body"),
-        ("extensions", "graphql_extensions_invalid"),
-        ("body is empty", "graphql_body_empty"),
-        ("invalid GraphQL request body", "graphql_body_invalid"),
-        ("batch", "graphql_batch_invalid"),
-        ("envelope", "graphql_envelope_invalid"),
-        ("saved-document", "graphql_selector_conflict"),
-        ("persisted", "graphql_persisted_query_invalid"),
-        ("no query document", "graphql_query_missing"),
-        ("parse error", "graphql_parse_error"),
-        ("no executable operation", "graphql_no_operation"),
-        ("operationName", "graphql_operation_name_invalid"),
-        ("selection set", "graphql_selection_missing"),
-    ];
-    CODES
-        .iter()
-        .find(|(needle, _)| detail.contains(needle))
-        .map_or("graphql_request_invalid", |(_, code)| code)
+/// Every failure is classified where it is detected, never by matching its
+/// diagnostic text: diagnostics can quote request-derived names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphqlErrorKind {
+    ContentEncodingUnsupported,
+    MultipartUnsupported,
+    ContentTypeInvalid,
+    MethodUnsupported,
+    DuplicateField,
+    NoncanonicalAlias,
+    DuplicateParameter,
+    ParameterOutsideBody,
+    ExtensionsInvalid,
+    BodyEmpty,
+    BodyInvalid,
+    BatchEmpty,
+    EnvelopeInvalid,
+    SelectorConflict,
+    PersistedQueryIdInvalid,
+    QueryMissing,
+    ParseError,
+    NoOperation,
+    OperationNameNotFound,
+    OperationNameRequired,
+    SelectionMissing,
+    WebSocketMessageInvalid,
 }
 
-/// The GraphQL request as policy sees it: operations as parsed, the inspection
-/// failure only as its fixed code ([`graphql_error_code`]).
-#[must_use]
-pub fn graphql_policy_input(info: &GraphqlRequestInfo) -> serde_json::Value {
-    let mut value = serde_json::to_value(info).unwrap_or(serde_json::Value::Null);
-    if let (Some(object), Some(error)) = (value.as_object_mut(), info.error.as_deref()) {
-        object.insert(
-            "error".to_string(),
-            serde_json::Value::String(graphql_error_code(error).to_string()),
-        );
+impl GraphqlErrorKind {
+    /// The fixed reason code used in logs, OCSF events, policy input and
+    /// denial reasons.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::ContentEncodingUnsupported => "graphql_content_encoding_unsupported",
+            Self::MultipartUnsupported => "graphql_multipart_unsupported",
+            Self::ContentTypeInvalid => "graphql_content_type_invalid",
+            Self::MethodUnsupported => "graphql_method_unsupported",
+            Self::DuplicateField => "graphql_duplicate_field",
+            Self::NoncanonicalAlias => "graphql_noncanonical_alias",
+            Self::DuplicateParameter => "graphql_duplicate_parameter",
+            Self::ParameterOutsideBody => "graphql_parameter_outside_body",
+            Self::ExtensionsInvalid => "graphql_extensions_invalid",
+            Self::BodyEmpty => "graphql_body_empty",
+            Self::BodyInvalid => "graphql_body_invalid",
+            Self::BatchEmpty => "graphql_batch_empty",
+            Self::EnvelopeInvalid => "graphql_envelope_invalid",
+            Self::SelectorConflict => "graphql_selector_conflict",
+            Self::PersistedQueryIdInvalid => "graphql_persisted_query_id_invalid",
+            Self::QueryMissing => "graphql_query_missing",
+            Self::ParseError => "graphql_parse_error",
+            Self::NoOperation => "graphql_no_operation",
+            Self::OperationNameNotFound => "graphql_operation_name_not_found",
+            Self::OperationNameRequired => "graphql_operation_name_required",
+            Self::SelectionMissing => "graphql_selection_missing",
+            Self::WebSocketMessageInvalid => "graphql_websocket_message_invalid",
+        }
     }
-    value
+}
+
+/// Typed GraphQL inspection failure: a closed kind plus a diagnostic.
+///
+/// The diagnostic can quote request-derived text and is for tests and local
+/// debugging only. `Debug` and serialization show only the kind's code.
+#[derive(Clone, PartialEq, Eq)]
+pub struct GraphqlInspectionError {
+    kind: GraphqlErrorKind,
+    detail: String,
+}
+
+impl GraphqlInspectionError {
+    pub fn new(kind: GraphqlErrorKind, detail: impl Into<String>) -> Self {
+        Self {
+            kind,
+            detail: detail.into(),
+        }
+    }
+
+    #[must_use]
+    pub const fn kind(&self) -> GraphqlErrorKind {
+        self.kind
+    }
+
+    /// The fixed reason code ([`GraphqlErrorKind::code`]).
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        self.kind.code()
+    }
+
+    /// The request-derived diagnostic. Never log or emit it.
+    #[must_use]
+    pub fn detail(&self) -> &str {
+        &self.detail
+    }
+}
+
+impl std::fmt::Debug for GraphqlInspectionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.code())
+    }
+}
+
+impl Serialize for GraphqlInspectionError {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.code())
+    }
 }

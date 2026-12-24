@@ -124,21 +124,22 @@ pub(crate) async fn inspect_jsonrpc_request<C: AsyncRead + Unpin>(
     inspection_options: JsonRpcInspectionOptions,
     mut inspection: impl FnMut(fn(&mut Timer)),
 ) -> Result<JsonRpcRequestInfo> {
-    if jsonrpc_receive_stream_request(request) {
-        return Ok(JsonRpcRequestInfo::receive_stream());
-    }
-    inspection(Timer::pause);
-    let body = crate::l7::http::read_body_for_inspection(client, request, max_body_bytes).await;
-    inspection(Timer::resume);
-    let body = body?;
-    // Kiran P5: the inspected bytes must be the bytes the upstream decodes.
+    // Kiran P5: the inspected bytes must be the bytes the upstream decodes. Checked
+    // first, so a bodyless receive-stream GET cannot carry an encoding through
+    // (Hugo #56 R1).
     if declares_content_encoding(request) {
         return Ok(JsonRpcRequestInfo::rejected(
             false,
             JsonRpcInspectionError::unsupported_content_encoding(),
         ));
     }
-    Ok(parse_jsonrpc_body_with_options(&body, inspection_options))
+    if jsonrpc_receive_stream_request(request) {
+        return Ok(JsonRpcRequestInfo::receive_stream());
+    }
+    inspection(Timer::pause);
+    let body = crate::l7::http::read_body_for_inspection(client, request, max_body_bytes).await;
+    inspection(Timer::resume);
+    Ok(parse_jsonrpc_body_with_options(&body?, inspection_options))
 }
 
 /// Reinspect a fully buffered JSON-RPC-family HTTP request after middleware.
@@ -152,6 +153,14 @@ pub(crate) fn inspect_buffered_jsonrpc_http_request(
     request: &L7Request,
     inspection_options: JsonRpcInspectionOptions,
 ) -> Result<JsonRpcRequestInfo> {
+    // Kiran P5, before the receive-stream shortcut (Hugo #56 R1): middleware may
+    // have added an encoding.
+    if declares_content_encoding(request) {
+        return Ok(JsonRpcRequestInfo::rejected(
+            false,
+            JsonRpcInspectionError::unsupported_content_encoding(),
+        ));
+    }
     if jsonrpc_receive_stream_request(request) {
         return Ok(JsonRpcRequestInfo::receive_stream());
     }
@@ -186,13 +195,6 @@ pub(crate) fn inspect_buffered_jsonrpc_http_request(
         }
     }
 
-    // Kiran P5: middleware may have added an encoding; refuse it here too.
-    if declares_content_encoding(request) {
-        return Ok(JsonRpcRequestInfo::rejected(
-            false,
-            JsonRpcInspectionError::unsupported_content_encoding(),
-        ));
-    }
     Ok(parse_jsonrpc_body_with_options(body, inspection_options))
 }
 
@@ -1779,6 +1781,49 @@ mod tests {
                 .first()
                 .is_some_and(|call| call.params.is_empty() && call.tool.is_none())
         );
+    }
+
+    #[test]
+    fn receive_stream_get_with_content_encoding_is_refused_first() {
+        // Hugo #56 R1: the encoding check runs before the bodyless SSE shortcut.
+        let request = L7Request {
+            action: "GET".to_string(),
+            target: "/rpc".to_string(),
+            query_params: HashMap::new(),
+            raw_header: b"GET /rpc HTTP/1.1\r\nHost: jsonrpc.test\r\nAccept: text/event-stream\r\nContent-Encoding: gzip\r\n\r\n".to_vec(),
+            body_length: crate::l7::provider::BodyLength::None,
+        };
+        assert!(jsonrpc_receive_stream_request(&request));
+        let info =
+            inspect_buffered_jsonrpc_http_request(&request, JsonRpcInspectionMode::JsonRpc.into())
+                .unwrap();
+        assert!(!info.receive_stream);
+        assert_eq!(
+            info.error.as_ref().map(JsonRpcInspectionError::code),
+            Some("content_encoding_unsupported")
+        );
+
+        for (header, refused) in [
+            ("Content-Encoding: identity\r\n", false),
+            ("Content-Encoding:\r\n", false),
+            ("content-encoding: identity, br\r\n", true),
+            (
+                "Content-Encoding: identity\r\nContent-Encoding: gzip\r\n",
+                true,
+            ),
+        ] {
+            let request = L7Request {
+                action: "GET".to_string(),
+                target: "/rpc".to_string(),
+                query_params: HashMap::new(),
+                body_length: crate::l7::provider::BodyLength::None,
+                raw_header: format!(
+                    "GET /rpc HTTP/1.1\r\nHost: jsonrpc.test\r\nAccept: text/event-stream\r\n{header}\r\n"
+                )
+                .into_bytes(),
+            };
+            assert_eq!(declares_content_encoding(&request), refused, "{header:?}");
+        }
     }
 
     #[test]
