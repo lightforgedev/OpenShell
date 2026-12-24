@@ -24,28 +24,36 @@ pub struct GraphqlHttpRequest {
     pub info: GraphqlRequestInfo,
 }
 
+/// Content-free log summary of an inspected GraphQL request (aegis-97n03, Kiran
+/// Q1): the operation count and types, or the fixed error code. Operation names,
+/// fields, persisted-query ids or hashes, documents and variables are
+/// request-derived and never logged.
 pub(crate) fn log_summary(info: &GraphqlRequestInfo) -> String {
     if let Some(error) = &info.error {
-        return format!("graphql_error={error:?}");
+        return format!("graphql_error={}", graphql_error_code(error));
     }
-    let operations = info.operations.iter().map(|operation| {
-        let name = operation.operation_name.as_deref().unwrap_or("-");
-        let fields = if operation.fields.is_empty() {
+    let types = info
+        .operations
+        .iter()
+        .map(|operation| match operation.operation_type.as_str() {
+            kind @ ("query" | "mutation" | "subscription") => kind,
+            _ => "other",
+        })
+        .collect::<Vec<_>>();
+    let persisted = info
+        .operations
+        .iter()
+        .filter(|operation| operation.persisted_query)
+        .count();
+    format!(
+        "graphql_ops={} types={} persisted={persisted}",
+        types.len(),
+        if types.is_empty() {
             "-".to_string()
         } else {
-            operation.fields.join(",")
-        };
-        let persisted = operation
-            .persisted_query_hash
-            .as_deref()
-            .or(operation.persisted_query_id.as_deref())
-            .unwrap_or("-");
-        format!(
-            "type={} name={} fields={} persisted={}",
-            operation.operation_type, name, fields, persisted
-        )
-    });
-    format!("graphql_ops={}", operations.collect::<Vec<_>>().join(";"))
+            types.join(",")
+        }
+    )
 }
 
 pub async fn parse_graphql_http_request<C: AsyncRead + AsyncWrite + Unpin + Send>(
@@ -489,9 +497,8 @@ fn reject_unsupported_headers(headers: &str) -> Result<()> {
         if lower.starts_with("content-encoding:") {
             let encoding = lower.split_once(':').map_or("", |(_, v)| v.trim());
             if !encoding.is_empty() && encoding != "identity" {
-                return Err(miette!(
-                    "GraphQL request content-encoding {encoding:?} is not supported"
-                ));
+                // The value is request-derived: never quote it (aegis-97n03).
+                return Err(miette!("GraphQL request content-encoding is not supported"));
             }
         }
         if lower.starts_with("content-type:") {

@@ -14370,10 +14370,11 @@ network_policies:
     #[test]
     fn l7_hard_deny_reason_includes_jsonrpc_errors() {
         let cases: &[(&[u8], &str)] = &[
-            (b"{", "JSON-RPC request rejected: invalid JSON"),
+            // Fixed codes, never the request-derived diagnostic (aegis-97n03).
+            (b"{", "JSON-RPC request rejected: invalid_json"),
             (
                 br#"{"id":1,"method":"reports.list"}"#,
-                "JSON-RPC request rejected: missing or non-string 'jsonrpc' field",
+                "JSON-RPC request rejected: invalid_message",
             ),
         ];
 

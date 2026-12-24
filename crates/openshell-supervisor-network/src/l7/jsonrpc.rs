@@ -130,7 +130,15 @@ pub(crate) async fn inspect_jsonrpc_request<C: AsyncRead + Unpin>(
     inspection(Timer::pause);
     let body = crate::l7::http::read_body_for_inspection(client, request, max_body_bytes).await;
     inspection(Timer::resume);
-    Ok(parse_jsonrpc_body_with_options(&body?, inspection_options))
+    let body = body?;
+    // Kiran P5: the inspected bytes must be the bytes the upstream decodes.
+    if declares_content_encoding(request) {
+        return Ok(JsonRpcRequestInfo::rejected(
+            false,
+            JsonRpcInspectionError::unsupported_content_encoding(),
+        ));
+    }
+    Ok(parse_jsonrpc_body_with_options(&body, inspection_options))
 }
 
 /// Reinspect a fully buffered JSON-RPC-family HTTP request after middleware.
@@ -178,7 +186,36 @@ pub(crate) fn inspect_buffered_jsonrpc_http_request(
         }
     }
 
+    // Kiran P5: middleware may have added an encoding; refuse it here too.
+    if declares_content_encoding(request) {
+        return Ok(JsonRpcRequestInfo::rejected(
+            false,
+            JsonRpcInspectionError::unsupported_content_encoding(),
+        ));
+    }
     Ok(parse_jsonrpc_body_with_options(body, inspection_options))
+}
+
+/// Whether the request declares a `Content-Encoding` other than `identity`
+/// (Kiran P5). Every header line and every listed coding counts; an empty value
+/// is no encoding. The value is request-derived and is never quoted.
+pub(crate) fn declares_content_encoding(request: &L7Request) -> bool {
+    let header_end = request
+        .raw_header
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map_or(request.raw_header.len(), |p| p + 4);
+    let header = String::from_utf8_lossy(&request.raw_header[..header_end]);
+    header.lines().skip(1).any(|line| {
+        let Some((name, value)) = line.split_once(':') else {
+            return false;
+        };
+        name.trim().eq_ignore_ascii_case("content-encoding")
+            && value.split(',').any(|coding| {
+                let coding = coding.trim();
+                !coding.is_empty() && !coding.eq_ignore_ascii_case("identity")
+            })
+    })
 }
 
 pub use openshell_policy_runtime_interface::l7::jsonrpc::*;
@@ -392,15 +429,10 @@ fn mcp_named_param(method: &str) -> Option<&'static str> {
     }
 }
 
-#[derive(Debug)]
-struct DuplicateJsonObjectKey {
-    key: String,
-    object_path: String,
-}
-
+// Whether any object held a duplicate key. The key and its path are
+// request-derived and never kept (aegis-97n03, Kiran Q1).
 struct UniqueJsonValueSeed<'a> {
-    duplicate: &'a mut Option<DuplicateJsonObjectKey>,
-    path: String,
+    duplicate: &'a mut bool,
 }
 
 impl<'de> DeserializeSeed<'de> for UniqueJsonValueSeed<'_> {
@@ -412,14 +444,12 @@ impl<'de> DeserializeSeed<'de> for UniqueJsonValueSeed<'_> {
     {
         deserializer.deserialize_any(UniqueJsonValueVisitor {
             duplicate: self.duplicate,
-            path: self.path,
         })
     }
 }
 
 struct UniqueJsonValueVisitor<'a> {
-    duplicate: &'a mut Option<DuplicateJsonObjectKey>,
-    path: String,
+    duplicate: &'a mut bool,
 }
 
 impl<'de> Visitor<'de> for UniqueJsonValueVisitor<'_> {
@@ -471,7 +501,6 @@ impl<'de> Visitor<'de> for UniqueJsonValueVisitor<'_> {
     {
         UniqueJsonValueSeed {
             duplicate: self.duplicate,
-            path: self.path,
         }
         .deserialize(deserializer)
     }
@@ -487,7 +516,6 @@ impl<'de> Visitor<'de> for UniqueJsonValueVisitor<'_> {
         let mut values = Vec::new();
         while let Some(value) = sequence.next_element_seed(UniqueJsonValueSeed {
             duplicate: &mut *self.duplicate,
-            path: format!("{}[{}]", self.path, values.len()),
         })? {
             values.push(value);
         }
@@ -502,15 +530,11 @@ impl<'de> Visitor<'de> for UniqueJsonValueVisitor<'_> {
         while let Some(key) = object.next_key::<String>()? {
             // Record the first duplicate but continue decoding so syntax and
             // trailing-data failures still use serde_json's normal handling.
-            if values.contains_key(&key) && self.duplicate.is_none() {
-                *self.duplicate = Some(DuplicateJsonObjectKey {
-                    key: key.clone(),
-                    object_path: self.path.clone(),
-                });
+            if values.contains_key(&key) {
+                *self.duplicate = true;
             }
             let value = object.next_value_seed(UniqueJsonValueSeed {
                 duplicate: &mut *self.duplicate,
-                path: format!("{}.{}", self.path, key),
             })?;
             values.insert(key, value);
         }
@@ -526,11 +550,10 @@ impl<'de> Visitor<'de> for UniqueJsonValueVisitor<'_> {
 pub(crate) fn parse_unique_json_value(
     body: &[u8],
 ) -> std::result::Result<serde_json::Value, JsonRpcInspectionError> {
-    let mut duplicate = None;
+    let mut duplicate = false;
     let mut deserializer = serde_json::Deserializer::from_slice(body);
     let value = UniqueJsonValueSeed {
         duplicate: &mut duplicate,
-        path: "$".to_string(),
     }
     .deserialize(&mut deserializer)
     .map_err(|_| JsonRpcInspectionError::invalid_json())?;
@@ -538,11 +561,11 @@ pub(crate) fn parse_unique_json_value(
         .end()
         .map_err(|_| JsonRpcInspectionError::invalid_json())?;
 
-    if let Some(duplicate) = duplicate {
-        return Err(JsonRpcInspectionError::invalid_json_with_detail(format!(
-            "duplicate JSON object key '{}' at {}",
-            duplicate.key, duplicate.object_path
-        )));
+    if duplicate {
+        // Fixed text: the key name and its path are request-derived.
+        return Err(JsonRpcInspectionError::invalid_json_with_detail(
+            "duplicate JSON object key".to_string(),
+        ));
     }
     Ok(value)
 }
@@ -1546,11 +1569,11 @@ mod tests {
                 Some(JsonRpcInspectionErrorKind::InvalidJson),
                 "duplicate {key} must fail before MCP inspection: {info:?}"
             );
-            assert!(
-                info.error
-                    .as_ref()
-                    .is_some_and(|error| error.detail().contains(key)),
-                "duplicate-key detail should identify {key}: {info:?}"
+            // Fixed text: the key name is request-derived (aegis-97n03, Kiran Q1).
+            assert_eq!(
+                info.error.as_ref().map(JsonRpcInspectionError::detail),
+                Some("duplicate JSON object key"),
+                "duplicate {key} detail must be the fixed text: {info:?}"
             );
         }
     }

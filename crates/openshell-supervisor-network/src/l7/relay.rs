@@ -392,8 +392,10 @@ where
                     // even when the caller disconnects before receiving it.
                     observer.observe(EndpointResult::PolicyDenied);
                 }
+                // The fixed code, never the request-derived diagnostic (aegis-97n03).
                 let reason = format!(
-                    "{error}; {}",
+                    "{}; {}",
+                    error.code(),
                     crate::l7::mcp::selected_revision_context(request, version)
                 );
                 let summary = l7_protocol_log_summary(None, Some(&info));
@@ -4210,7 +4212,12 @@ pub(crate) fn l7_request_hard_deny_reason(
         .graphql
         .as_ref()
         .and_then(|info| info.error.as_deref())
-        .map(|error| format!("GraphQL request rejected: {error}"))
+        .map(|error| {
+            format!(
+                "GraphQL request rejected: {}",
+                crate::l7::graphql::graphql_error_code(error)
+            )
+        })
         .or_else(|| {
             request.jsonrpc.as_ref().and_then(|info| {
                 info.error
@@ -17137,11 +17144,12 @@ network_policies:
             "{response}"
         );
         assert!(response.contains("invalid_mcp_request"), "{response}");
+        // The fixed code, never the diagnostic (aegis-97n03, Kiran Q1).
+        assert!(response.contains("mcp_profile_violation"), "{response}");
         assert!(
-            response.contains("does not permit top-level JSON-RPC batches"),
+            !response.contains("top-level JSON-RPC batches"),
             "{response}"
         );
-        assert!(response.contains("send each JSON-RPC message in a separate request"));
         assert!(response.contains("selected MCP revision 2025-11-25 from MCP-Protocol-Version"));
         assert!(
             forwarded.is_empty(),
@@ -17166,8 +17174,9 @@ network_policies:
                 "{response}"
             );
             assert!(response.contains("invalid_mcp_request"), "{response}");
-            assert!(response.contains("`tasks/update` is unavailable in revision 2025-11-25"));
-            assert!(response.contains("allow_all_known_mcp_methods cannot enable"));
+            // The fixed code: the method name is request-derived (aegis-97n03, Kiran Q1).
+            assert!(response.contains("mcp_profile_violation"), "{response}");
+            assert!(!response.contains("tasks/update"), "{response}");
             assert!(response.contains("from MCP-Protocol-Version"));
             assert!(!response.contains("private-task-marker"));
             assert!(!response.contains("private-argument-marker"));
@@ -17546,5 +17555,232 @@ network_policies:
             !forwarded,
             "a changed chain must not apply to the old connection"
         );
+    }
+
+    /// Records every tracing event's and span's fields as text, so a test can
+    /// assert that a value never reached any log line.
+    struct FieldTextCapture(Arc<std::sync::Mutex<Vec<String>>>);
+
+    struct FieldText<'a>(&'a mut String);
+
+    impl tracing::field::Visit for FieldText<'_> {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            use std::fmt::Write as _;
+            let _ = write!(self.0, " {}={value:?}", field.name());
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            use std::fmt::Write as _;
+            let _ = write!(self.0, " {}={value}", field.name());
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for FieldTextCapture {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut text = event.metadata().target().to_string();
+            event.record(&mut FieldText(&mut text));
+            self.0.lock().unwrap().push(text);
+        }
+
+        fn on_new_span(
+            &self,
+            attrs: &tracing::span::Attributes<'_>,
+            _: &tracing::span::Id,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut text = attrs.metadata().name().to_string();
+            attrs.record(&mut FieldText(&mut text));
+            self.0.lock().unwrap().push(text);
+        }
+
+        fn on_record(
+            &self,
+            _: &tracing::span::Id,
+            values: &tracing::span::Record<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut text = String::new();
+            values.record(&mut FieldText(&mut text));
+            self.0.lock().unwrap().push(text);
+        }
+    }
+
+    /// Records each OCSF event as its JSON and its shorthand line.
+    struct OcsfTextCapture(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for OcsfTextCapture {
+        fn on_event(&self, _: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+            if let Some(event) = openshell_ocsf::tracing_layers::clone_current_event() {
+                let mut sink = self.0.lock().unwrap();
+                sink.push(serde_json::to_string(&event).unwrap());
+                sink.push(event.format_shorthand());
+            }
+        }
+    }
+
+    /// aegis-97n03 (Kiran Q1, P5): request-derived text in a GraphQL body, a
+    /// GraphQL GET query, a REST query value, a JSON-RPC duplicate key or a
+    /// `Content-Encoding` value never reaches an OCSF event (JSON or
+    /// shorthand), a log line or the response sent to the client.
+    #[tokio::test]
+    async fn request_derived_sentinels_never_reach_ocsf_logs_or_responses() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        const CHILD: &str = "OPENSHELL_TEST_L7_SENTINEL_CHILD";
+        const SENTINEL: &str = "zqSentinel97n03x";
+        // Tracing callsite interest is process-wide, so run the capture in an
+        // isolated child process, as the generation test above does.
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "l7::relay::tests::request_derived_sentinels_never_reach_ocsf_logs_or_responses",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let ocsf = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let logs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::registry()
+                .with(OcsfTextCapture(Arc::clone(&ocsf)))
+                .with(FieldTextCapture(Arc::clone(&logs))),
+        );
+
+        let graphql_body = format!(
+            r#"{{"query":"query {SENTINEL}Op($v: String) {{ {SENTINEL}Field(arg: $v) }}","variables":{{"v":"{SENTINEL}"}},"operationName":"{SENTINEL}Op"}}"#
+        );
+        let mcp_initialize = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#;
+        let duplicate_key = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"{SENTINEL}":1,"{SENTINEL}":2}}}}"#
+        );
+        let post = |host: &str, path: &str, extra: &str, body: &str| {
+            format!(
+                "POST {path} HTTP/1.1\r\nHost: {host}:8000\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        let graphql = "graphql.example.test";
+        let mcp = "mcp.example.test";
+        let cases: Vec<(&str, bool, String)> = vec![
+            (
+                "graphql POST operation name, field and variables",
+                true,
+                post(graphql, "/graphql", "", &graphql_body),
+            ),
+            (
+                "graphql GET query parameter",
+                true,
+                format!(
+                    "GET /graphql?query=%7B{SENTINEL}%7D HTTP/1.1\r\nHost: {graphql}:8000\r\nConnection: close\r\n\r\n"
+                ),
+            ),
+            (
+                "graphql Content-Encoding value",
+                true,
+                post(
+                    graphql,
+                    "/graphql",
+                    &format!("Content-Encoding: {SENTINEL}\r\n"),
+                    r#"{"query":"{ viewer }"}"#,
+                ),
+            ),
+            (
+                "rest GET query value beside graphql",
+                true,
+                format!(
+                    "GET /api/items?q={SENTINEL} HTTP/1.1\r\nHost: {graphql}:8000\r\nConnection: close\r\n\r\n"
+                ),
+            ),
+            (
+                "json-rpc duplicate key name",
+                false,
+                post(mcp, "/mcp", "", &duplicate_key),
+            ),
+            (
+                "json-rpc Content-Encoding value",
+                false,
+                post(
+                    mcp,
+                    "/mcp",
+                    &format!("Content-Encoding: {SENTINEL}\r\n"),
+                    mcp_initialize,
+                ),
+            ),
+        ];
+
+        for (name, is_graphql, request) in cases {
+            let (configs, tunnel_engine, ctx) = if is_graphql {
+                graphql_and_rest_route_configs("enforce")
+            } else {
+                jsonrpc_and_rest_route_configs("mcp", "enforce")
+            };
+            let before = (ocsf.lock().unwrap().len(), logs.lock().unwrap().len());
+            let (mut app, mut relay_client) = tokio::io::duplex(65536);
+            let (mut relay_upstream, mut upstream) = tokio::io::duplex(65536);
+            app.write_all(request.as_bytes()).await.unwrap();
+            app.shutdown().await.unwrap();
+            // An allowed request reaches this canned answer and the relay ends.
+            upstream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                relay_with_route_selection(
+                    &configs,
+                    tunnel_engine,
+                    &mut relay_client,
+                    &mut relay_upstream,
+                    &ctx,
+                ),
+            )
+            .await;
+            drop(relay_client);
+            let mut response = Vec::new();
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                app.read_to_end(&mut response),
+            )
+            .await;
+            let response = String::from_utf8_lossy(&response);
+
+            let ocsf = ocsf.lock().unwrap();
+            let logs = logs.lock().unwrap();
+            assert!(
+                ocsf.len() > before.0,
+                "{name}: the request produced no OCSF event"
+            );
+            for line in &ocsf[before.0..] {
+                assert!(
+                    !line.contains(SENTINEL),
+                    "{name}: OCSF carries the sentinel: {line}"
+                );
+            }
+            for line in &logs[before.1..] {
+                assert!(
+                    !line.contains(SENTINEL),
+                    "{name}: a log line carries the sentinel: {line}"
+                );
+            }
+            assert!(
+                !response.contains(SENTINEL),
+                "{name}: the response carries the sentinel: {response}"
+            );
+        }
     }
 }

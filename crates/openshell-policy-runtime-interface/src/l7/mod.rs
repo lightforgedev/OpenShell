@@ -1759,7 +1759,7 @@ pub fn l7_request_policy_input(
             "method": request.action,
             "path": request.target,
             "query_params": request.query_params.clone(),
-            "graphql": request.graphql.clone(),
+            "graphql": request.graphql.as_ref().map(graphql::graphql_policy_input),
             "jsonrpc": request.jsonrpc.as_ref().map(jsonrpc_policy_input),
         }
     })

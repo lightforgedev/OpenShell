@@ -3898,8 +3898,8 @@ network_policies:
         };
         let summary = crate::l7::graphql::log_summary(&graphql);
 
-        assert!(summary.contains("type=query"));
-        assert!(summary.contains("fields=viewer"));
+        // Counts and types only; names and fields are request-derived (aegis-97n03).
+        assert_eq!(summary, "graphql_ops=1 types=query persisted=0");
         assert!(!summary.contains(placeholder));
         assert!(!summary.contains("real-token"));
         assert!(!summary.contains("variables"));
