@@ -3477,7 +3477,7 @@ fn isolation_retry_wait(attempt: u32) -> std::time::Duration {
     #[cfg(test)]
     {
         let _ = attempt;
-        std::time::Duration::from_millis(5)
+        std::time::Duration::from_millis(tests::retry_wait_ms())
     }
     #[cfg(not(test))]
     {
@@ -3544,15 +3544,38 @@ fn ensure_not_fenced(state: &ServerState, sandbox: &Sandbox) -> Result<(), Statu
     Ok(())
 }
 
-/// Write `pending` on the affected folder records, so the fence survives a
-/// restart and lists the folders. Best effort per folder: a failed write
-/// leaves the in-memory fence, and the background retry writes again.
-async fn mark_folders_pending(state: &ServerState, sandbox_id: &str, folders: &[String]) {
-    for name in folders {
-        let name = name.clone();
+/// Write `pending` on the folders the fence still lists, so the fence
+/// survives a restart. The set is read under the sandbox's mutation guards,
+/// and a folder settled meanwhile (verified read-only or detached) is no
+/// longer in it, so a settled folder is never marked again. Best effort: a
+/// failed write leaves the in-memory fence, and the next retry writes again.
+/// The caller must not hold the guards.
+async fn mark_unsettled_pending(state: &ServerState, sandbox: &Sandbox) {
+    let sandbox_id = sandbox.object_id();
+    let _guards = match state
+        .compute
+        .sandbox_create_guards(sandbox.object_workspace(), sandbox_id)
+        .await
+    {
+        Ok(guards) => guards,
+        Err(error) => {
+            warn!(sandbox_id = %sandbox_id, error = %error,
+                "Could not lock the sandbox to mark its unsettled folders; the fence is in memory");
+            return;
+        }
+    };
+    let unsettled: Vec<String> = state
+        .fenced_sandboxes
+        .lock()
+        .expect("fence set")
+        .get(sandbox_id)
+        .map(|fence| fence.folders.iter().cloned().collect())
+        .unwrap_or_default();
+    for name in unsettled {
+        let target = name.clone();
         if let Err(error) = update_sandbox_cas(state, sandbox_id, 0, |sandbox| {
             if let Some(ref mut spec) = sandbox.spec
-                && let Some(folder) = spec.connected_folders.iter_mut().find(|f| f.name == name)
+                && let Some(folder) = spec.connected_folders.iter_mut().find(|f| f.name == target)
             {
                 folder.pending = true;
             }
@@ -3565,12 +3588,17 @@ async fn mark_folders_pending(state: &ServerState, sandbox_id: &str, folders: &[
     }
 }
 
-/// Stop the workload and read the stored phase back. True only when the
-/// stored sandbox is confirmed stopped.
+/// Stop the workload of exactly this sandbox (by id, so a same-named
+/// replacement is never stopped) and read the stored phase back. True only
+/// when the stored sandbox is confirmed stopped.
 async fn stop_and_confirm(state: &Arc<ServerState>, sandbox: &Sandbox) -> bool {
     match state
         .compute
-        .stop_sandbox(sandbox.object_workspace(), sandbox.object_name())
+        .stop_sandbox_expecting(
+            sandbox.object_workspace(),
+            sandbox.object_name(),
+            sandbox.object_id(),
+        )
         .await
     {
         Ok(_) => state
@@ -3592,8 +3620,9 @@ async fn stop_and_confirm(state: &Arc<ServerState>, sandbox: &Sandbox) -> bool {
 /// workload and read the result back. True only when the stored sandbox is
 /// confirmed stopped. When the stop is not confirmed the sandbox stays fenced
 /// and a bounded background retry keeps trying (`isolate_retry`, then
-/// `isolate` or `isolate_gave_up` in the audit). The caller must not hold the
-/// sandbox's mutation guards (stopping takes the lifecycle gate they hold).
+/// `isolate`, `isolate_gave_up` or `isolate_retired` in the audit). The caller
+/// must not hold the sandbox's mutation guards (stopping takes the lifecycle
+/// gate they hold).
 async fn isolate_sandbox(
     state: &Arc<ServerState>,
     sandbox: &Sandbox,
@@ -3601,7 +3630,7 @@ async fn isolate_sandbox(
     folders: &[String],
 ) -> bool {
     fence_sandbox(state, sandbox.object_id(), folders);
-    mark_folders_pending(state, sandbox.object_id(), folders).await;
+    mark_unsettled_pending(state, sandbox).await;
     let confirmed = stop_and_confirm(state, sandbox).await;
     audit_connected_folder(
         if confirmed {
@@ -3616,18 +3645,21 @@ async fn isolate_sandbox(
         Some(reason),
     );
     if !confirmed {
-        spawn_isolation_retry(state, sandbox.clone(), folders.to_vec());
+        spawn_isolation_retry(state, sandbox.clone());
     }
     confirmed
 }
 
 /// Keep trying to stop a sandbox whose first isolation was not confirmed:
 /// bounded attempts with a growing wait, one task per sandbox, ended by
-/// gateway shutdown. Each attempt rewrites the durable marks, stops and reads
-/// the phase back; once stopped it also tries to settle the folders. The
-/// sandbox stays fenced throughout and after giving up. Other sandboxes are
-/// not touched.
-fn spawn_isolation_retry(state: &Arc<ServerState>, sandbox: Sandbox, folders: Vec<String>) {
+/// gateway shutdown. The task is bound to the sandbox id: each attempt reads
+/// the stored sandbox by id, and if it was deleted the retry is retired
+/// (audit `isolate_retired`, fence dropped) and nothing else is touched; the
+/// stop itself is refused when a different sandbox holds the name. Each
+/// attempt marks only the folders still unsettled, stops and reads the phase
+/// back; once stopped it also tries to settle the folders. The sandbox stays
+/// fenced throughout and after giving up. Other sandboxes are not touched.
+fn spawn_isolation_retry(state: &Arc<ServerState>, sandbox: Sandbox) {
     {
         let mut fences = state.fenced_sandboxes.lock().expect("fence set");
         let fence = fences.entry(sandbox.object_id().to_string()).or_default();
@@ -3639,12 +3671,34 @@ fn spawn_isolation_retry(state: &Arc<ServerState>, sandbox: Sandbox, folders: Ve
     let state = state.clone();
     tokio::spawn(async move {
         let sandbox_id = sandbox.object_id().to_string();
+        let mut sandbox = sandbox;
         let mut confirmed = false;
         let mut settled = false;
+        let mut retired = false;
         for attempt in 0..ISOLATION_RETRY_ATTEMPTS {
             tokio::time::sleep(isolation_retry_wait(attempt)).await;
             if state.gateway_shutting_down.load(Ordering::Relaxed) {
                 break;
+            }
+            // The original sandbox, by id. Gone: end the retry.
+            match state.store.get_message::<Sandbox>(&sandbox_id).await {
+                Ok(Some(current)) => sandbox = current,
+                Ok(None) => {
+                    audit_connected_folder(
+                        "isolate_retired",
+                        &sandbox,
+                        "",
+                        "",
+                        false,
+                        Some("sandbox_deleted"),
+                    );
+                    retired = true;
+                    break;
+                }
+                Err(error) => {
+                    warn!(sandbox_id = %sandbox_id, error = %error,
+                        "Could not read the sandbox for an isolation retry");
+                }
             }
             if fence_folders_settled(&state, &sandbox_id) {
                 // Every affected folder was verified read-only or detached
@@ -3653,12 +3707,20 @@ fn spawn_isolation_retry(state: &Arc<ServerState>, sandbox: Sandbox, folders: Ve
                 break;
             }
             audit_connected_folder("isolate_retry", &sandbox, "", "", false, Some("reconcile"));
-            mark_folders_pending(&state, &sandbox_id, &folders).await;
+            mark_unsettled_pending(&state, &sandbox).await;
             if stop_and_confirm(&state, &sandbox).await {
                 audit_connected_folder("isolate", &sandbox, "", "", false, Some("reconcile"));
                 confirmed = true;
                 break;
             }
+        }
+        if retired {
+            state
+                .fenced_sandboxes
+                .lock()
+                .expect("fence set")
+                .remove(&sandbox_id);
+            return;
         }
         if confirmed {
             // Contained: now try to bring the folders to a verified state.
@@ -6804,6 +6866,12 @@ mod tests {
         static FAIL_APPLIED_RECORD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static FAIL_SETTLE_FOR: std::cell::RefCell<Option<String>> =
             const { std::cell::RefCell::new(None) };
+        static RETRY_WAIT_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(5) };
+    }
+
+    /// Wait before each isolation retry attempt in this test (default 5 ms).
+    pub(super) fn retry_wait_ms() -> u64 {
+        RETRY_WAIT_MS.with(std::cell::Cell::get)
     }
 
     /// Whether the applied-record write of the current attach should fail.
@@ -9980,6 +10048,145 @@ mod tests {
             stored
                 .iter()
                 .all(|f| f.read_only.unwrap_or(true) && !f.pending)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_retry_never_stops_a_same_named_replacement_and_ends_when_the_original_is_deleted() {
+        audit_lines();
+        RETRY_WAIT_MS.with(|w| w.set(300));
+        let (state, driver) = read_write_state(false).await;
+        let original = put_work_sandbox(
+            &state,
+            vec![folder_record(
+                "stuck",
+                "/Users/dev/stuck",
+                Some(false),
+                false,
+            )],
+        )
+        .await;
+        driver.fail_connected_folders(false, true, true);
+        // The first isolation fails; the retry's stop would succeed.
+        driver.fail_next_stops(1);
+        downgrade_read_write_connected_folders(&state)
+            .await
+            .unwrap_err();
+        assert_eq!(driver.stop_calls(), 1);
+        assert!(
+            state
+                .fenced_sandboxes
+                .lock()
+                .unwrap()
+                .contains_key(original.object_id())
+        );
+
+        // Delete the original and create a replacement under the same name.
+        assert!(
+            state
+                .store
+                .delete("sandbox", original.object_id())
+                .await
+                .unwrap()
+        );
+        let mut replacement = test_sandbox("work", Vec::new());
+        replacement.metadata.as_mut().unwrap().id = "sandbox-work-replacement".into();
+        state.store.put_message(&replacement).await.unwrap();
+
+        // The retry ends with an audit line, drops the fence and stops nothing.
+        let mut seen = audit_lines();
+        wait_for_audit(&mut seen, "event=\"isolate_retired\"").await;
+        for _ in 0..400 {
+            if state.fenced_sandboxes.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        RETRY_WAIT_MS.with(|w| w.set(5));
+        assert!(state.fenced_sandboxes.lock().unwrap().is_empty());
+        assert_eq!(driver.stop_calls(), 1, "no stop after the original is gone");
+        assert_ne!(phase_of(&state, "work").await, SandboxPhase::Stopped as i32);
+        let replacement_after = state
+            .store
+            .get_message::<Sandbox>("sandbox-work-replacement")
+            .await
+            .unwrap()
+            .unwrap();
+        ensure_not_fenced(&state, &replacement_after).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_stop_is_bound_to_the_expected_sandbox_id() {
+        let (state, driver) = read_write_state(false).await;
+        let mut replacement = test_sandbox("work", Vec::new());
+        replacement.metadata.as_mut().unwrap().id = "sandbox-work-replacement".into();
+        state.store.put_message(&replacement).await.unwrap();
+        let error = state
+            .compute
+            .stop_sandbox_expecting("default", "work", "sandbox-work-original")
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Aborted);
+        assert_eq!(driver.stop_calls(), 0);
+        assert_ne!(phase_of(&state, "work").await, SandboxPhase::Stopped as i32);
+    }
+
+    #[tokio::test]
+    async fn a_retry_does_not_mark_a_settled_folder_pending_again() {
+        audit_lines();
+        RETRY_WAIT_MS.with(|w| w.set(300));
+        let (state, driver) = read_write_state(false).await;
+        let work = put_work_sandbox(
+            &state,
+            vec![
+                folder_record("a", "/Users/dev/a", Some(false), false),
+                folder_record("b", "/Users/dev/b", Some(false), false),
+            ],
+        )
+        .await;
+        FAIL_SETTLE_FOR.with(|id| *id.borrow_mut() = Some(work.object_id().to_string()));
+        driver.fail_next_stops(1000);
+        downgrade_read_write_connected_folders(&state)
+            .await
+            .unwrap_err();
+        FAIL_SETTLE_FOR.with(|id| *id.borrow_mut() = None);
+        // Both folders are fenced and durably pending.
+        assert!(stored_folders(&state).await.iter().all(|f| f.pending));
+
+        // Folder a settles by a verified read-only attach; b stays unsettled
+        // and keeps the retry alive.
+        handle_attach_connected_folder(&state, attach_folder_request("a", "/Users/dev/a"))
+            .await
+            .unwrap();
+        let stored = stored_folders(&state).await;
+        let a = stored.iter().find(|f| f.name == "a").unwrap();
+        assert!(a.read_only.unwrap_or(true) && !a.pending);
+
+        // Wait until a retry attempt has marked and stopped (second stop call).
+        let mut seen = audit_lines();
+        wait_for_audit(&mut seen, "event=\"isolate_retry\"").await;
+        for _ in 0..400 {
+            if driver.stop_calls() >= 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        RETRY_WAIT_MS.with(|w| w.set(5));
+        assert!(driver.stop_calls() >= 2);
+        let stored = stored_folders(&state).await;
+        let a = stored.iter().find(|f| f.name == "a").unwrap();
+        let b = stored.iter().find(|f| f.name == "b").unwrap();
+        assert!(
+            a.read_only.unwrap_or(true) && !a.pending,
+            "settled a stays read-only, not pending"
+        );
+        assert!(b.pending, "unsettled b stays marked");
+        assert!(
+            state
+                .fenced_sandboxes
+                .lock()
+                .unwrap()
+                .contains_key(work.object_id())
         );
     }
 

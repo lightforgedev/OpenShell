@@ -2693,7 +2693,20 @@ impl ComputeRuntime {
         workspace: &str,
         name: &str,
     ) -> Result<Sandbox, Status> {
-        self.quiesce_sandbox(QuiesceOperation::Stop, workspace, name)
+        self.quiesce_sandbox(QuiesceOperation::Stop, workspace, name, None)
+            .await
+    }
+
+    /// Stop the sandbox with this exact id. A different sandbox that now holds
+    /// the name (the original was deleted and the name reused) is refused,
+    /// not stopped.
+    pub(crate) async fn stop_sandbox_expecting(
+        &self,
+        workspace: &str,
+        name: &str,
+        expected_id: &str,
+    ) -> Result<Sandbox, Status> {
+        self.quiesce_sandbox(QuiesceOperation::Stop, workspace, name, Some(expected_id))
             .await
     }
 
@@ -2720,7 +2733,7 @@ impl ComputeRuntime {
         name: &str,
     ) -> Result<Sandbox, Status> {
         self.require_suspend_resume()?;
-        self.quiesce_sandbox(QuiesceOperation::Suspend, workspace, name)
+        self.quiesce_sandbox(QuiesceOperation::Suspend, workspace, name, None)
             .await
     }
 
@@ -2729,6 +2742,7 @@ impl ComputeRuntime {
         operation: QuiesceOperation,
         workspace: &str,
         name: &str,
+        expected_id: Option<&str>,
     ) -> Result<Sandbox, Status> {
         let verb = operation.verb();
         let candidate = self
@@ -2737,6 +2751,16 @@ impl ComputeRuntime {
             .await
             .map_err(|e| Status::internal(format!("fetch sandbox failed: {e}")))?
             .ok_or_else(|| Status::not_found("sandbox not found"))?;
+        // Bound to the expected sandbox before any lock or driver call; the
+        // lifecycle lock below is taken on this id and the sandbox is re-read
+        // by it, so no other sandbox can be reached.
+        if let Some(expected) = expected_id
+            && candidate.object_id() != expected
+        {
+            return Err(Status::aborted(format!(
+                "sandbox {name} is no longer the sandbox this {verb} was issued for"
+            )));
+        }
         let sandbox_id = candidate.object_id().to_string();
         let sandbox_name = candidate.object_name().to_string();
         let lifecycle_guard = self.lifecycle_gates.lock_for(&sandbox_id).await;
