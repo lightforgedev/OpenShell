@@ -369,6 +369,13 @@ pub struct ServerState {
     /// Active SSH tunnel connection counts per sandbox id.
     pub ssh_connections_by_sandbox: Mutex<HashMap<String, u32>>,
 
+    /// Sandboxes fenced because a connected folder could not be settled to a
+    /// verified read-only mount or detached. A fenced sandbox accepts no
+    /// start, exec, SSH or forward, and no read-write attach, until a
+    /// read-only settle succeeds. In memory by design: the durable record is
+    /// the folder's `pending` flag, which fences the same way after a restart.
+    pub(crate) fenced_sandboxes: Mutex<std::collections::HashSet<String>>,
+
     /// Active service forward connection counts per sandbox id.
     pub service_connections_by_sandbox: Mutex<HashMap<String, u32>>,
 
@@ -727,6 +734,7 @@ impl ServerState {
             telemetry: telemetry::TelemetryState::new(),
             ssh_connections_by_token: Mutex::new(HashMap::new()),
             ssh_connections_by_sandbox: Mutex::new(HashMap::new()),
+            fenced_sandboxes: Mutex::new(std::collections::HashSet::new()),
             service_connections_by_sandbox: Mutex::new(HashMap::new()),
             supervisor_sessions,
             gateway_shutting_down: AtomicBool::new(false),
@@ -1516,6 +1524,12 @@ pub(crate) async fn run_server(
         .await
     {
         warn!(error = %err, "Failed to start persisted sandboxes during startup");
+    }
+
+    // Read-write connected folders never survive a restart: return any the
+    // spec still records as read-write to read-only.
+    if let Err(err) = grpc::downgrade_read_write_connected_folders(&state).await {
+        warn!(error = %err, "Failed to downgrade read-write connected folders during startup");
     }
 
     startup_tx.send_replace(true);

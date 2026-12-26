@@ -330,6 +330,25 @@ fn compute_service_method_contract_preserves_baseline_and_folder_rpcs() {
             Some(".openshell.compute.v1.DriverConnectedFolder")
         );
     }
+    // Read-write is opt-in per folder: `read_only` is an explicit-presence field
+    // whose absence means read-only, so an older gateway or a replayed record
+    // never reads as read-write.
+    let driver_folder = compute
+        .message_type
+        .iter()
+        .find(|descriptor| descriptor.name.as_deref() == Some("DriverConnectedFolder"))
+        .unwrap();
+    let read_only = driver_folder
+        .field
+        .iter()
+        .find(|field| field.name.as_deref() == Some("read_only"))
+        .unwrap();
+    assert_eq!(read_only.number, Some(3));
+    assert_eq!(read_only.proto3_optional, Some(true));
+    assert_eq!(
+        read_only.r#type(),
+        prost_types::field_descriptor_proto::Type::Bool
+    );
     let image_updates = compute
         .service
         .iter()

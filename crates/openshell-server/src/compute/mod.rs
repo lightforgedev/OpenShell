@@ -8589,6 +8589,9 @@ fn driver_connected_folders_from_spec(spec: &SandboxSpec) -> Vec<DriverConnected
         .map(|folder| DriverConnectedFolder {
             name: folder.name.clone(),
             host_path: folder.host_path.clone(),
+            // Replay, recreate and start never restore read-write: a session's
+            // consent is not carried into the next one.
+            read_only: Some(true),
         })
         .collect()
 }
@@ -10080,15 +10083,67 @@ fn is_terminal_failure_reason(reason: &str) -> bool {
 pub struct NoopTestDriver {
     workspace_delete_failures: std::sync::atomic::AtomicUsize,
     sandbox_authentication: Option<Result<(String, String), (Code, String)>>,
+    /// `(folder name, host path, read_only)` of every connected-folder attach.
+    connected_folder_attaches: std::sync::Mutex<Vec<(String, String, Option<bool>)>>,
+    /// Folder names of every connected-folder detach, in order.
+    connected_folder_detaches: std::sync::Mutex<Vec<String>>,
+    /// Injected failures for the connected-folder driver calls.
+    fail_read_write_attach: std::sync::atomic::AtomicBool,
+    fail_read_only_attach: std::sync::atomic::AtomicBool,
+    fail_detach: std::sync::atomic::AtomicBool,
+    /// When set, each attach records the stored `(read_only, pending)` of the
+    /// folder as the gateway had written it by the time the driver was called.
+    intent_store: std::sync::Mutex<Option<Arc<Store>>>,
+    intent_seen: std::sync::Mutex<Vec<(Option<bool>, bool)>>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
 impl NoopTestDriver {
+    /// Every connected-folder attach the driver received, in order.
+    #[cfg(test)]
+    pub fn connected_folder_attaches(&self) -> Vec<(String, String, Option<bool>)> {
+        self.connected_folder_attaches.lock().unwrap().clone()
+    }
+
+    /// Folder names of every connected-folder detach the driver received.
+    #[cfg(test)]
+    pub fn connected_folder_detaches(&self) -> Vec<String> {
+        self.connected_folder_detaches.lock().unwrap().clone()
+    }
+
+    /// Make read-write attaches, read-only attaches or detaches fail.
+    #[cfg(test)]
+    pub fn fail_connected_folders(&self, read_write: bool, read_only: bool, detach: bool) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.fail_read_write_attach.store(read_write, SeqCst);
+        self.fail_read_only_attach.store(read_only, SeqCst);
+        self.fail_detach.store(detach, SeqCst);
+    }
+
+    /// Record, at every attach, what the gateway had stored for the folder.
+    #[cfg(test)]
+    pub fn observe_intent_in(&self, store: Arc<Store>) {
+        *self.intent_store.lock().unwrap() = Some(store);
+    }
+
+    /// `(read_only, pending)` stored for the folder at each observed attach.
+    #[cfg(test)]
+    pub fn intent_seen(&self) -> Vec<(Option<bool>, bool)> {
+        self.intent_seen.lock().unwrap().clone()
+    }
+
     #[cfg(test)]
     pub fn failing_workspace_deletes(count: usize) -> Self {
         Self {
             workspace_delete_failures: std::sync::atomic::AtomicUsize::new(count),
             sandbox_authentication: None,
+            connected_folder_attaches: std::sync::Mutex::default(),
+            connected_folder_detaches: std::sync::Mutex::default(),
+            fail_read_write_attach: std::sync::atomic::AtomicBool::new(false),
+            fail_read_only_attach: std::sync::atomic::AtomicBool::new(false),
+            fail_detach: std::sync::atomic::AtomicBool::new(false),
+            intent_store: std::sync::Mutex::default(),
+            intent_seen: std::sync::Mutex::default(),
         }
     }
 
@@ -10097,6 +10152,13 @@ impl NoopTestDriver {
         Self {
             workspace_delete_failures: std::sync::atomic::AtomicUsize::new(0),
             sandbox_authentication: Some(Ok((sandbox_id.into(), "test-runtime".to_string()))),
+            connected_folder_attaches: std::sync::Mutex::default(),
+            connected_folder_detaches: std::sync::Mutex::default(),
+            fail_read_write_attach: std::sync::atomic::AtomicBool::new(false),
+            fail_read_only_attach: std::sync::atomic::AtomicBool::new(false),
+            fail_detach: std::sync::atomic::AtomicBool::new(false),
+            intent_store: std::sync::Mutex::default(),
+            intent_seen: std::sync::Mutex::default(),
         }
     }
 
@@ -10108,6 +10170,13 @@ impl NoopTestDriver {
         Self {
             workspace_delete_failures: std::sync::atomic::AtomicUsize::new(0),
             sandbox_authentication: Some(Ok((sandbox_id.into(), runtime_identity.into()))),
+            connected_folder_attaches: std::sync::Mutex::default(),
+            connected_folder_detaches: std::sync::Mutex::default(),
+            fail_read_write_attach: std::sync::atomic::AtomicBool::new(false),
+            fail_read_only_attach: std::sync::atomic::AtomicBool::new(false),
+            fail_detach: std::sync::atomic::AtomicBool::new(false),
+            intent_store: std::sync::Mutex::default(),
+            intent_seen: std::sync::Mutex::default(),
         }
     }
 
@@ -10116,6 +10185,13 @@ impl NoopTestDriver {
         Self {
             workspace_delete_failures: std::sync::atomic::AtomicUsize::new(0),
             sandbox_authentication: Some(Err((code, message.into()))),
+            connected_folder_attaches: std::sync::Mutex::default(),
+            connected_folder_detaches: std::sync::Mutex::default(),
+            fail_read_write_attach: std::sync::atomic::AtomicBool::new(false),
+            fail_read_only_attach: std::sync::atomic::AtomicBool::new(false),
+            fail_detach: std::sync::atomic::AtomicBool::new(false),
+            intent_store: std::sync::Mutex::default(),
+            intent_seen: std::sync::Mutex::default(),
         }
     }
 }
@@ -10126,6 +10202,13 @@ impl Default for NoopTestDriver {
         Self {
             workspace_delete_failures: std::sync::atomic::AtomicUsize::new(0),
             sandbox_authentication: None,
+            connected_folder_attaches: std::sync::Mutex::default(),
+            connected_folder_detaches: std::sync::Mutex::default(),
+            fail_read_write_attach: std::sync::atomic::AtomicBool::new(false),
+            fail_read_only_attach: std::sync::atomic::AtomicBool::new(false),
+            fail_detach: std::sync::atomic::AtomicBool::new(false),
+            intent_store: std::sync::Mutex::default(),
+            intent_seen: std::sync::Mutex::default(),
         }
     }
 }
@@ -10326,10 +10409,44 @@ impl ComputeDriver for NoopTestDriver {
         tonic::Response<openshell_core::proto::compute::v1::AttachConnectedFolderResponse>,
         Status,
     > {
-        let folder = request.into_inner().folder.unwrap_or_default();
+        let request = request.into_inner();
+        let sandbox_id = request.sandbox_id;
+        let folder = request.folder.unwrap_or_default();
+        let observed = self.intent_store.lock().unwrap().clone();
+        if let Some(store) = observed {
+            let stored = store
+                .get_message::<Sandbox>(&sandbox_id)
+                .await
+                .unwrap()
+                .and_then(|sandbox| sandbox.spec)
+                .and_then(|spec| {
+                    spec.connected_folders
+                        .into_iter()
+                        .find(|stored| stored.name == folder.name)
+                });
+            self.intent_seen
+                .lock()
+                .unwrap()
+                .push(stored.map_or((None, false), |stored| (stored.read_only, stored.pending)));
+        }
+        self.connected_folder_attaches.lock().unwrap().push((
+            folder.name.clone(),
+            folder.host_path.clone(),
+            folder.read_only,
+        ));
         if folder.host_path.starts_with("/denied") {
             return Err(Status::permission_denied(
                 "connected folder refused: test policy",
+            ));
+        }
+        let injected = if folder.read_only == Some(false) {
+            &self.fail_read_write_attach
+        } else {
+            &self.fail_read_only_attach
+        };
+        if injected.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(Status::unavailable(
+                "injected connected folder attach failure",
             ));
         }
         Ok(tonic::Response::new(
@@ -10339,11 +10456,20 @@ impl ComputeDriver for NoopTestDriver {
 
     async fn detach_connected_folder(
         &self,
-        _request: Request<openshell_core::proto::compute::v1::DetachConnectedFolderRequest>,
+        request: Request<openshell_core::proto::compute::v1::DetachConnectedFolderRequest>,
     ) -> Result<
         tonic::Response<openshell_core::proto::compute::v1::DetachConnectedFolderResponse>,
         Status,
     > {
+        self.connected_folder_detaches
+            .lock()
+            .unwrap()
+            .push(request.into_inner().folder_name);
+        if self.fail_detach.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(Status::unavailable(
+                "injected connected folder detach failure",
+            ));
+        }
         Ok(tonic::Response::new(
             openshell_core::proto::compute::v1::DetachConnectedFolderResponse {},
         ))
@@ -11265,16 +11391,35 @@ mod tests {
     #[tokio::test]
     async fn driver_spec_and_start_replay_carry_persisted_connected_folders() {
         let public = SandboxSpec {
-            connected_folders: vec![openshell_core::proto::ConnectedFolder {
-                name: "docs".to_string(),
-                host_path: "/Users/dev/docs".to_string(),
-            }],
+            // A stored read-write folder: replay must still send read-only.
+            connected_folders: vec![
+                openshell_core::proto::ConnectedFolder {
+                    name: "docs".to_string(),
+                    host_path: "/Users/dev/docs".to_string(),
+                    read_only: Some(false),
+                    pending: false,
+                },
+                openshell_core::proto::ConnectedFolder {
+                    name: "notes".to_string(),
+                    host_path: "/Users/dev/notes".to_string(),
+                    read_only: None,
+                    pending: false,
+                },
+            ],
             ..Default::default()
         };
-        let expected = vec![DriverConnectedFolder {
-            name: "docs".to_string(),
-            host_path: "/Users/dev/docs".to_string(),
-        }];
+        let expected = vec![
+            DriverConnectedFolder {
+                name: "docs".to_string(),
+                host_path: "/Users/dev/docs".to_string(),
+                read_only: Some(true),
+            },
+            DriverConnectedFolder {
+                name: "notes".to_string(),
+                host_path: "/Users/dev/notes".to_string(),
+                read_only: Some(true),
+            },
+        ];
         let driver = driver_sandbox_spec_from_public(&public, "test-driver").unwrap();
         assert_eq!(driver.connected_folders, expected);
         let runtime = test_runtime(ControlledDriver::new()).await;

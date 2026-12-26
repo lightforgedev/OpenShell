@@ -272,6 +272,9 @@ pub struct GatewayFileSection {
     pub mtls_auth: Option<MtlsAuthFileConfig>,
     #[serde(default)]
     pub audit: Option<GatewayAuditConfig>,
+    /// Connected-folder operator policy (`allow_read_write`, default false).
+    #[serde(default)]
+    pub connected_folders: Option<openshell_core::ConnectedFoldersConfig>,
     #[serde(default)]
     pub gateway_jwt: Option<GatewayJwtConfig>,
     #[serde(default)]
