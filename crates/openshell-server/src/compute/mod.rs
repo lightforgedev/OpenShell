@@ -10091,6 +10091,10 @@ pub struct NoopTestDriver {
     fail_read_write_attach: std::sync::atomic::AtomicBool,
     fail_read_only_attach: std::sync::atomic::AtomicBool,
     fail_detach: std::sync::atomic::AtomicBool,
+    /// Number of upcoming `stop_sandbox` calls that fail.
+    fail_stops: std::sync::atomic::AtomicUsize,
+    /// Count of `stop_sandbox` calls received.
+    stop_calls: std::sync::atomic::AtomicUsize,
     /// When set, each attach records the stored `(read_only, pending)` of the
     /// folder as the gateway had written it by the time the driver was called.
     intent_store: std::sync::Mutex<Option<Arc<Store>>>,
@@ -10120,6 +10124,19 @@ impl NoopTestDriver {
         self.fail_detach.store(detach, SeqCst);
     }
 
+    /// Make the next `count` stop calls fail.
+    #[cfg(test)]
+    pub fn fail_next_stops(&self, count: usize) {
+        self.fail_stops
+            .store(count, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// How many stop calls the driver received.
+    #[cfg(test)]
+    pub fn stop_calls(&self) -> usize {
+        self.stop_calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Record, at every attach, what the gateway had stored for the folder.
     #[cfg(test)]
     pub fn observe_intent_in(&self, store: Arc<Store>) {
@@ -10142,6 +10159,8 @@ impl NoopTestDriver {
             fail_read_write_attach: std::sync::atomic::AtomicBool::new(false),
             fail_read_only_attach: std::sync::atomic::AtomicBool::new(false),
             fail_detach: std::sync::atomic::AtomicBool::new(false),
+            fail_stops: std::sync::atomic::AtomicUsize::new(0),
+            stop_calls: std::sync::atomic::AtomicUsize::new(0),
             intent_store: std::sync::Mutex::default(),
             intent_seen: std::sync::Mutex::default(),
         }
@@ -10157,6 +10176,8 @@ impl NoopTestDriver {
             fail_read_write_attach: std::sync::atomic::AtomicBool::new(false),
             fail_read_only_attach: std::sync::atomic::AtomicBool::new(false),
             fail_detach: std::sync::atomic::AtomicBool::new(false),
+            fail_stops: std::sync::atomic::AtomicUsize::new(0),
+            stop_calls: std::sync::atomic::AtomicUsize::new(0),
             intent_store: std::sync::Mutex::default(),
             intent_seen: std::sync::Mutex::default(),
         }
@@ -10175,6 +10196,8 @@ impl NoopTestDriver {
             fail_read_write_attach: std::sync::atomic::AtomicBool::new(false),
             fail_read_only_attach: std::sync::atomic::AtomicBool::new(false),
             fail_detach: std::sync::atomic::AtomicBool::new(false),
+            fail_stops: std::sync::atomic::AtomicUsize::new(0),
+            stop_calls: std::sync::atomic::AtomicUsize::new(0),
             intent_store: std::sync::Mutex::default(),
             intent_seen: std::sync::Mutex::default(),
         }
@@ -10190,6 +10213,8 @@ impl NoopTestDriver {
             fail_read_write_attach: std::sync::atomic::AtomicBool::new(false),
             fail_read_only_attach: std::sync::atomic::AtomicBool::new(false),
             fail_detach: std::sync::atomic::AtomicBool::new(false),
+            fail_stops: std::sync::atomic::AtomicUsize::new(0),
+            stop_calls: std::sync::atomic::AtomicUsize::new(0),
             intent_store: std::sync::Mutex::default(),
             intent_seen: std::sync::Mutex::default(),
         }
@@ -10207,6 +10232,8 @@ impl Default for NoopTestDriver {
             fail_read_write_attach: std::sync::atomic::AtomicBool::new(false),
             fail_read_only_attach: std::sync::atomic::AtomicBool::new(false),
             fail_detach: std::sync::atomic::AtomicBool::new(false),
+            fail_stops: std::sync::atomic::AtomicUsize::new(0),
+            stop_calls: std::sync::atomic::AtomicUsize::new(0),
             intent_store: std::sync::Mutex::default(),
             intent_seen: std::sync::Mutex::default(),
         }
@@ -10325,6 +10352,15 @@ impl ComputeDriver for NoopTestDriver {
         _request: Request<StopSandboxRequest>,
     ) -> Result<tonic::Response<openshell_core::proto::compute::v1::StopSandboxResponse>, Status>
     {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.stop_calls.fetch_add(1, SeqCst);
+        if self
+            .fail_stops
+            .fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Err(Status::unavailable("injected stop failure"));
+        }
         Ok(tonic::Response::new(
             openshell_core::proto::compute::v1::StopSandboxResponse {},
         ))
