@@ -3793,6 +3793,7 @@ fn sandbox_to_json(sandbox: &Sandbox) -> serde_json::Value {
                     "name": folder.name,
                     "host_path": folder.host_path,
                     "read_only": folder.read_only.unwrap_or(true),
+                    "pending": folder.pending,
                 })
             })
             .collect::<Vec<_>>()
@@ -10715,11 +10716,13 @@ mod tests {
                         name: "docs".to_string(),
                         host_path: "/Users/dev/docs".to_string(),
                         read_only: None,
+                        pending: false,
                     },
                     openshell_core::proto::ConnectedFolder {
                         name: "notes".to_string(),
                         host_path: "/Users/dev/work/notes".to_string(),
                         read_only: Some(false),
+                        pending: false,
                     },
                 ],
                 ..Default::default()
@@ -10736,8 +10739,8 @@ mod tests {
         assert_eq!(
             json["connected_folders"],
             serde_json::json!([
-                {"name": "docs", "host_path": "/Users/dev/docs", "read_only": true},
-                {"name": "notes", "host_path": "/Users/dev/work/notes", "read_only": false},
+                {"name": "docs", "host_path": "/Users/dev/docs", "read_only": true, "pending": false},
+                {"name": "notes", "host_path": "/Users/dev/work/notes", "read_only": false, "pending": false},
             ])
         );
         // The YAML output carries the same list.

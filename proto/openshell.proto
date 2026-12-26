@@ -1307,6 +1307,12 @@ message ConnectedFolder {
   // a live read-write attach; it is never replayed (the gateway re-attaches
   // every folder read-only on restart, recreate and start).
   optional bool read_only = 3;
+  // Durable intent: set before the gateway asks a driver for a read-write
+  // mount and cleared once the driver has verified it. A pending folder's
+  // real mount is unknown (read-only, read-write or absent), so startup
+  // settles every pending or read-write folder to a verified read-only mount,
+  // or detaches it.
+  bool pending = 4;
 }
 
 message ResourceRequirements {
