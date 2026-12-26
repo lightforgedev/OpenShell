@@ -2927,6 +2927,22 @@ pub(super) async fn handle_attach_connected_folder(
     state: &Arc<ServerState>,
     request: Request<AttachConnectedFolderRequest>,
 ) -> Result<Response<SandboxResponse>, Status> {
+    let mut isolate = None;
+    let result = Box::pin(attach_connected_folder_locked(state, request, &mut isolate)).await;
+    // The mutation guards are released here: isolation takes the lifecycle
+    // gate the guards hold. A folder that could be neither verified read-only
+    // nor detached stops the sandbox before the caller hears anything.
+    if let Some(sandbox) = isolate {
+        Box::pin(isolate_sandbox(state, &sandbox, "attach_unresolved")).await;
+    }
+    result
+}
+
+async fn attach_connected_folder_locked(
+    state: &Arc<ServerState>,
+    request: Request<AttachConnectedFolderRequest>,
+    isolate: &mut Option<Sandbox>,
+) -> Result<Response<SandboxResponse>, Status> {
     let principal = super::extract_principal(&request)?;
     let request = request.into_inner();
     let sandbox = resolve_and_authorize_sandbox_name(
@@ -2952,6 +2968,9 @@ pub(super) async fn handle_attach_connected_folder(
             Some("read_write_disabled"),
         );
         return Err(read_write_disabled());
+    }
+    if !read_only {
+        ensure_not_fenced(state, &sandbox)?;
     }
 
     let _sandbox_guards = state
@@ -3043,7 +3062,11 @@ pub(super) async fn handle_attach_connected_folder(
                 // read-write request goes back to the previous read-only
                 // mount or detaches; a failed downgrade detaches.
                 let restore = !read_only && previous.is_some() && !was_read_write;
-                settle_connected_folder(state, &sandbox, &intent, restore, "attach_failed").await;
+                if settle_connected_folder(state, &sandbox, &intent, restore, "attach_failed").await
+                    == Settled::Unresolved
+                {
+                    *isolate = Some(sandbox.clone());
+                }
             }
             return Err(error);
         }
@@ -3065,13 +3088,26 @@ pub(super) async fn handle_attach_connected_folder(
         pending: false,
         ..intent.clone()
     };
-    let updated = match upsert_connected_folder(state, &sandbox_id, &applied).await {
+    let applied_write = {
+        #[cfg(test)]
+        let injected = tests::fail_applied_record();
+        #[cfg(not(test))]
+        let injected = false;
+        if injected {
+            Err(crate::persistence::PersistenceError::Database(
+                "injected applied-record write failure".into(),
+            ))
+        } else {
+            upsert_connected_folder(state, &sandbox_id, &applied).await
+        }
+    };
+    let updated = match applied_write {
         Ok(updated) => updated,
         Err(err) => {
             // Never leave a mount the spec does not record, and never leave a
             // read-write mount the spec calls read-only.
             if !read_only {
-                settle_connected_folder(
+                if settle_connected_folder(
                     state,
                     &sandbox,
                     &intent,
@@ -3080,20 +3116,23 @@ pub(super) async fn handle_attach_connected_folder(
                         .is_some_and(|f| f.read_only != Some(false)),
                     "record_failed",
                 )
-                .await;
-            } else if previous.is_none() {
-                if let Err(rollback_error) = state
+                .await
+                    == Settled::Unresolved
+                {
+                    *isolate = Some(sandbox.clone());
+                }
+            } else if previous.is_none()
+                && let Err(rollback_error) = state
                     .compute
                     .detach_connected_folder(&sandbox, &request.name)
                     .await
-                {
-                    warn!(
-                        sandbox_id = %sandbox_id,
-                        folder = %request.name,
-                        error = %rollback_error,
-                        "Failed to roll back connected folder after persistence error"
-                    );
-                }
+            {
+                warn!(
+                    sandbox_id = %sandbox_id,
+                    folder = %request.name,
+                    error = %rollback_error,
+                    "Failed to roll back connected folder after persistence error"
+                );
             }
             // A downgrade whose record write failed leaves read-write recorded
             // over a read-only mount: the safe direction, settled at startup.
@@ -3103,6 +3142,13 @@ pub(super) async fn handle_attach_connected_folder(
             ));
         }
     };
+    if !updated
+        .spec
+        .as_ref()
+        .is_some_and(|spec| spec.connected_folders.iter().any(|f| f.pending))
+    {
+        unfence_sandbox(state, &sandbox_id);
+    }
     let event = if previous
         .as_ref()
         .is_some_and(|f| f.read_only == Some(false))
@@ -3397,12 +3443,91 @@ async fn settle_connected_folder(
     }
 }
 
+/// Fence a sandbox: it accepts no start, exec, SSH or forward, and no
+/// read-write attach, until its connected folders are settled.
+fn fence_sandbox(state: &ServerState, sandbox_id: &str) {
+    state
+        .fenced_sandboxes
+        .lock()
+        .expect("fence set")
+        .insert(sandbox_id.to_string());
+}
+
+fn unfence_sandbox(state: &ServerState, sandbox_id: &str) {
+    state
+        .fenced_sandboxes
+        .lock()
+        .expect("fence set")
+        .remove(sandbox_id);
+}
+
+/// Refuse access to a sandbox with an unsettled connected folder: fenced in
+/// this process, or a durable `pending` folder record.
+fn ensure_not_fenced(state: &ServerState, sandbox: &Sandbox) -> Result<(), Status> {
+    let fenced = state
+        .fenced_sandboxes
+        .lock()
+        .expect("fence set")
+        .contains(sandbox.object_id())
+        || sandbox
+            .spec
+            .as_ref()
+            .is_some_and(|spec| spec.connected_folders.iter().any(|f| f.pending));
+    if fenced {
+        return Err(openshell_core::rpc_error::failed_precondition(
+            "CONNECTED_FOLDER_UNRESOLVED",
+            "a connected folder of this sandbox could not be verified read-only or detached; \
+             the sandbox is fenced until it is settled",
+        ));
+    }
+    Ok(())
+}
+
+/// Fence the sandbox, stop its workload and read the result back. True only
+/// when the stored sandbox is confirmed stopped. The caller must not hold the
+/// sandbox's mutation guards (stopping takes the lifecycle gate they hold).
+async fn isolate_sandbox(state: &Arc<ServerState>, sandbox: &Sandbox, reason: &str) -> bool {
+    fence_sandbox(state, sandbox.object_id());
+    let stopped = state
+        .compute
+        .stop_sandbox(sandbox.object_workspace(), sandbox.object_name())
+        .await;
+    let confirmed = match stopped {
+        Ok(_) => state
+            .store
+            .get_message::<Sandbox>(sandbox.object_id())
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|stored| stored.phase() == SandboxPhase::Stopped as i32),
+        Err(ref error) => {
+            warn!(sandbox_id = %sandbox.object_id(), error = %error,
+                "Failed to stop a sandbox with an unsettled connected folder");
+            false
+        }
+    };
+    audit_connected_folder(
+        if confirmed {
+            "isolate"
+        } else {
+            "isolate_failed"
+        },
+        sandbox,
+        "",
+        "",
+        false,
+        Some(reason),
+    );
+    confirmed
+}
+
 /// Settle every read-write or pending connected folder, once, at gateway
 /// startup. Read-write never survives a restart: each such folder is brought
 /// to a verified read-only mount or detached (`settle_connected_folder`). A
-/// sandbox that still has a folder that could be neither is not declared
-/// recovered: it is stopped, and the gateway writes an audit line. One
-/// sandbox's failure never stops the others from being settled.
+/// sandbox whose folders could not be settled, for any reason including a
+/// lock or read error, is fenced and stopped and the stop is read back; the
+/// other sandboxes are settled regardless. Returns an error only when a
+/// sandbox could not be confirmed isolated; it stays fenced.
 pub async fn downgrade_read_write_connected_folders(
     state: &Arc<ServerState>,
 ) -> Result<(), Status> {
@@ -3411,7 +3536,7 @@ pub async fn downgrade_read_write_connected_folders(
         .collect_messages::<Sandbox>(ObjectListQuery::AllWorkspaces)
         .await
         .map_err(|e| Status::internal(format!("list sandboxes failed: {e}")))?;
-    let mut failed = 0_usize;
+    let mut not_isolated = 0_usize;
     for listed in sandboxes {
         let needs_settling = listed.spec.as_ref().is_some_and(|spec| {
             spec.connected_folders
@@ -3426,39 +3551,21 @@ pub async fn downgrade_read_write_connected_folders(
             Err(error) => {
                 warn!(sandbox_id = %listed.object_id(), error = %error,
                     "Failed to settle connected folders for a sandbox");
-                failed += 1;
-                continue;
+                true
             }
         };
-        if unresolved {
-            failed += 1;
-            // The guards are released: stop the sandbox so no unverified
-            // mount stays reachable, and say so.
-            let result = state
-                .compute
-                .stop_sandbox(listed.object_workspace(), listed.object_name())
-                .await;
-            audit_connected_folder(
-                if result.is_ok() {
-                    "isolate"
-                } else {
-                    "isolate_failed"
-                },
-                &listed,
-                "",
-                "",
-                false,
-                Some("connected_folder_unresolved"),
-            );
-            if let Err(error) = result {
-                warn!(sandbox_id = %listed.object_id(), error = %error,
-                    "Failed to stop a sandbox with an unsettled connected folder");
-            }
+        if !unresolved {
+            unfence_sandbox(state, listed.object_id());
+            continue;
+        }
+        // The guards are released: fence, stop and confirm.
+        if !isolate_sandbox(state, &listed, "connected_folder_unresolved").await {
+            not_isolated += 1;
         }
     }
-    if failed > 0 {
+    if not_isolated > 0 {
         return Err(Status::unavailable(format!(
-            "{failed} sandboxes still have unsettled connected folders"
+            "{not_isolated} sandboxes with unsettled connected folders are fenced but not confirmed stopped"
         )));
     }
     Ok(())
@@ -3470,6 +3577,10 @@ async fn settle_sandbox_folders(
     state: &Arc<ServerState>,
     listed: &Sandbox,
 ) -> Result<bool, Status> {
+    #[cfg(test)]
+    if tests::settle_fails_for(listed.object_id()) {
+        return Err(Status::unavailable("injected settle failure"));
+    }
     let _guards = state
         .compute
         .sandbox_create_guards(listed.object_workspace(), listed.object_id())
@@ -3949,6 +4060,7 @@ async fn handle_start_sandbox_inner(
     if let Some(policy) = resolved.spec.as_ref().and_then(|spec| spec.policy.as_ref()) {
         require_gateway_cedar_support(policy)?;
     }
+    ensure_not_fenced(state, &resolved)?;
     let workspace = resolved.object_workspace().to_string();
     let name = resolved.object_name().to_string();
     let mut sandbox = state
@@ -4819,6 +4931,7 @@ pub(super) async fn handle_exec_sandbox(
         completion.ensure_target(sandbox.object_id())?;
     }
 
+    ensure_not_fenced(state, &sandbox)?;
     require_ready_sandbox(&sandbox)?;
 
     // Open a relay channel through the supervisor session. Use a 15s
@@ -4956,6 +5069,7 @@ pub(super) async fn handle_forward_tcp(
     // The main process may finish between minting the SSH token and opening
     // its transport. Keep the relay reachable until terminal delivery is
     // finalized so fast commands can attach without a readiness race.
+    ensure_not_fenced(state, &sandbox)?;
     if !sandbox_relay_reachable(state, &sandbox).await? {
         return Err(Status::failed_precondition("sandbox is not ready"));
     }
@@ -5470,6 +5584,7 @@ pub(super) async fn handle_exec_sandbox_interactive_start(
         completion.ensure_target(sandbox.object_id())?;
     }
 
+    ensure_not_fenced(state, &sandbox)?;
     require_ready_sandbox(&sandbox)?;
 
     let (channel_id, relay_rx) = crate::supervisor_session::open_routed_relay_with_target(
@@ -5623,6 +5738,7 @@ pub(super) async fn handle_create_ssh_session(
     .await?;
     let sandbox_id = sandbox.object_id().to_string();
 
+    ensure_not_fenced(state, &sandbox)?;
     if !sandbox_relay_reachable(state, &sandbox).await? {
         return Err(Status::failed_precondition("sandbox is not ready"));
     }
@@ -6506,6 +6622,22 @@ mod tests {
         /// Audit lines `audit_connected_folder` emitted on this test's thread.
         pub(super) static AUDIT_LINES: std::cell::RefCell<Vec<String>> =
             const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    thread_local! {
+        static FAIL_APPLIED_RECORD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static FAIL_SETTLE_FOR: std::cell::RefCell<Option<String>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Whether the applied-record write of the current attach should fail.
+    pub(super) fn fail_applied_record() -> bool {
+        FAIL_APPLIED_RECORD.with(std::cell::Cell::get)
+    }
+
+    /// Whether settling this sandbox should fail with an injected lock error.
+    pub(super) fn settle_fails_for(sandbox_id: &str) -> bool {
+        FAIL_SETTLE_FOR.with(|id| id.borrow().as_deref() == Some(sandbox_id))
     }
 
     fn audit_lines() -> Vec<String> {
@@ -9236,6 +9368,8 @@ mod tests {
         .unwrap_err();
         let stored = stored_folders(&state).await;
         assert!(stored[0].pending, "left for the startup settle");
+        // A live unresolved attach stops the workload and reads it back.
+        assert_eq!(phase_of(&state, "work").await, SandboxPhase::Stopped as i32);
     }
 
     #[tokio::test]
@@ -9302,16 +9436,20 @@ mod tests {
         assert!(stored_folders(&state).await.is_empty());
     }
 
+    async fn phase_of(state: &Arc<ServerState>, name: &str) -> i32 {
+        state
+            .store
+            .get_message_by_name::<Sandbox>("default", name)
+            .await
+            .unwrap()
+            .unwrap()
+            .phase()
+    }
+
     #[tokio::test]
-    async fn startup_does_not_declare_a_sandbox_recovered_when_a_folder_cannot_be_settled() {
+    async fn startup_isolates_and_fences_a_sandbox_whose_folder_cannot_be_settled() {
         audit_lines();
         let (state, driver) = read_write_state(false).await;
-        // A second sandbox that settles fine, listed after the broken one.
-        let mut other = test_sandbox("other", Vec::new());
-        other.metadata.as_mut().unwrap().id = "sandbox-other".into();
-        other.spec.as_mut().unwrap().connected_folders =
-            vec![folder_record("good", "/Users/dev/good", Some(false), false)];
-        state.store.put_message(&other).await.unwrap();
         put_work_sandbox(
             &state,
             vec![folder_record(
@@ -9324,28 +9462,171 @@ mod tests {
         .await;
         driver.fail_connected_folders(false, true, true);
 
-        let error = downgrade_read_write_connected_folders(&state)
+        // Everything is unresolved, yet isolation is confirmed: no error.
+        downgrade_read_write_connected_folders(&state)
             .await
-            .unwrap_err();
-        assert_eq!(error.code(), tonic::Code::Unavailable);
+            .unwrap();
 
-        // The unsettled folder stays pending, the sandbox is isolated (a stop
-        // was attempted) and the gateway says so in the audit log.
-        assert!(stored_folders(&state).await[0].pending);
         let output = audit_lines().join("\n");
         assert!(output.contains("event=\"unresolved\""), "{output}");
-        assert!(
-            output.contains("event=\"isolate\"") || output.contains("event=\"isolate_failed\""),
-            "{output}"
+        assert!(output.contains("event=\"isolate\""), "{output}");
+        assert!(!output.contains("isolate_failed"), "{output}");
+        assert_eq!(
+            phase_of(&state, "work").await,
+            SandboxPhase::Stopped as i32,
+            "read back from the store"
         );
-        // One sandbox's failure did not stop the others from being settled.
-        let other_after = state
+        let work = state
             .store
-            .get_message::<Sandbox>("sandbox-other")
+            .get_message_by_name::<Sandbox>("default", "work")
             .await
             .unwrap()
             .unwrap();
-        let _ = other_after;
+        assert!(stored_folders(&state).await[0].pending);
+        let fenced = ensure_not_fenced(&state, &work).unwrap_err();
+        assert_eq!(fenced.code(), tonic::Code::FailedPrecondition);
+    }
+
+    #[tokio::test]
+    async fn a_lock_error_for_one_sandbox_isolates_it_and_settles_the_sibling() {
+        audit_lines();
+        let (state, driver) = read_write_state(false).await;
+        // Sibling listed first or last does not matter; both hold read-write.
+        let mut sibling = test_sandbox("sibling", Vec::new());
+        sibling.metadata.as_mut().unwrap().id = "sandbox-sibling".into();
+        sibling.spec.as_mut().unwrap().connected_folders =
+            vec![folder_record("good", "/Users/dev/good", Some(false), false)];
+        state.store.put_message(&sibling).await.unwrap();
+        let work = put_work_sandbox(
+            &state,
+            vec![folder_record("rw", "/Users/dev/rw", Some(false), false)],
+        )
+        .await;
+        FAIL_SETTLE_FOR.with(|id| *id.borrow_mut() = Some(work.object_id().to_string()));
+
+        downgrade_read_write_connected_folders(&state)
+            .await
+            .unwrap();
+        FAIL_SETTLE_FOR.with(|id| *id.borrow_mut() = None);
+
+        // The failing sandbox: isolation confirmed (not isolate_failed), fenced.
+        let output = audit_lines().join("\n");
+        assert!(output.contains("event=\"isolate\""), "{output}");
+        assert!(!output.contains("isolate_failed"), "{output}");
+        assert_eq!(phase_of(&state, "work").await, SandboxPhase::Stopped as i32);
+        assert!(
+            state
+                .fenced_sandboxes
+                .lock()
+                .unwrap()
+                .contains(work.object_id())
+        );
+        // The sibling: settled, read back as verified read-only, not fenced.
+        let sibling_after = state
+            .store
+            .get_message::<Sandbox>("sandbox-sibling")
+            .await
+            .unwrap()
+            .unwrap();
+        let folders = sibling_after.spec.unwrap().connected_folders;
+        assert_eq!(folders.len(), 1);
+        assert!(folders[0].read_only.unwrap_or(true) && !folders[0].pending);
+        assert_ne!(
+            phase_of_named(&state, "sibling").await,
+            SandboxPhase::Stopped as i32
+        );
+        assert!(
+            !state
+                .fenced_sandboxes
+                .lock()
+                .unwrap()
+                .contains("sandbox-sibling")
+        );
+        // The driver was asked for read-only only for the sibling's folder.
+        assert_eq!(
+            driver.connected_folder_attaches(),
+            vec![("good".into(), "/Users/dev/good".into(), Some(true))]
+        );
+    }
+
+    async fn phase_of_named(state: &Arc<ServerState>, name: &str) -> i32 {
+        phase_of(state, name).await
+    }
+
+    #[tokio::test]
+    async fn a_fenced_sandbox_refuses_start_and_read_write_attach() {
+        let (state, _driver) = read_write_state(true).await;
+        let work = put_work_sandbox(&state, Vec::new()).await;
+        fence_sandbox(&state, work.object_id());
+        let error = handle_start_sandbox(
+            &state,
+            authed_request(StartSandboxRequest {
+                name: "work".into(),
+                workspace_scope: Some(openshell_core::proto::workspace_selector(
+                    "default".to_string(),
+                )),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        let error = handle_attach_connected_folder(
+            &state,
+            attach_folder_request_mode("docs", "/Users/dev/docs", Some(false)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        // A read-only attach is how a fenced folder gets settled.
+        handle_attach_connected_folder(&state, attach_folder_request("docs", "/Users/dev/docs"))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_applied_record_write_settles_to_the_verified_read_only_mount() {
+        let (state, driver) = read_write_state(true).await;
+        handle_attach_connected_folder(&state, attach_folder_request("docs", "/Users/dev/docs"))
+            .await
+            .unwrap();
+        FAIL_APPLIED_RECORD.with(|f| f.set(true));
+        handle_attach_connected_folder(
+            &state,
+            attach_folder_request_mode("docs", "/Users/dev/docs", Some(false)),
+        )
+        .await
+        .unwrap_err();
+        FAIL_APPLIED_RECORD.with(|f| f.set(false));
+        // Read-write was mounted, the record write failed, so the gateway
+        // went back to a verified read-only mount and says so in the record.
+        let attaches = driver.connected_folder_attaches();
+        assert_eq!(attaches[1].2, Some(false));
+        assert_eq!(attaches.last().unwrap().2, Some(true));
+        let stored = stored_folders(&state).await;
+        assert!(stored[0].read_only.unwrap_or(true) && !stored[0].pending);
+        assert_ne!(phase_of(&state, "work").await, SandboxPhase::Stopped as i32);
+    }
+
+    #[tokio::test]
+    async fn a_failed_applied_record_write_that_cannot_be_settled_isolates_the_sandbox() {
+        audit_lines();
+        let (state, driver) = read_write_state(true).await;
+        FAIL_APPLIED_RECORD.with(|f| f.set(true));
+        // The read-only restore and the detach both fail after the mount.
+        driver.fail_connected_folders(false, true, true);
+        handle_attach_connected_folder(
+            &state,
+            attach_folder_request_mode("docs", "/Users/dev/docs", Some(false)),
+        )
+        .await
+        .unwrap_err();
+        FAIL_APPLIED_RECORD.with(|f| f.set(false));
+        let output = audit_lines().join("\n");
+        assert!(output.contains("event=\"unresolved\""), "{output}");
+        assert!(output.contains("event=\"isolate\""), "{output}");
+        assert_eq!(phase_of(&state, "work").await, SandboxPhase::Stopped as i32);
+        assert!(stored_folders(&state).await[0].pending);
     }
 
     #[tokio::test]
