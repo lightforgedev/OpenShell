@@ -3460,7 +3460,7 @@ async fn settle_connected_folder(
 /// One fenced sandbox: the folders still unsettled and whether a background
 /// isolation retry is running for it.
 #[derive(Debug, Default)]
-pub(crate) struct SandboxFence {
+pub struct SandboxFence {
     folders: std::collections::BTreeSet<String>,
     reconciling: bool,
 }
@@ -3471,7 +3471,7 @@ const ISOLATION_RETRY_ATTEMPTS: u32 = 8;
 #[cfg(not(test))]
 const ISOLATION_RETRY_FIRST_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 #[cfg(not(test))]
-const ISOLATION_RETRY_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
+const ISOLATION_RETRY_MAX_WAIT: std::time::Duration = std::time::Duration::from_mins(5);
 
 fn isolation_retry_wait(attempt: u32) -> std::time::Duration {
     #[cfg(test)]

@@ -14,7 +14,7 @@ mod sandbox;
 pub mod secret;
 pub use sandbox::sandbox_spec_from_stored_workload_template;
 pub mod supervisor_host;
-pub(crate) use sandbox::SandboxFence;
+pub use sandbox::SandboxFence;
 pub use sandbox::mint_persisted_authentication;
 pub use sandbox::{downgrade_read_write_connected_folders, sync_all_children};
 mod service;
