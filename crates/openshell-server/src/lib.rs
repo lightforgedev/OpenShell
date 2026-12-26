@@ -1518,6 +1518,12 @@ pub(crate) async fn run_server(
         warn!(error = %err, "Failed to start persisted sandboxes during startup");
     }
 
+    // Read-write connected folders never survive a restart: return any the
+    // spec still records as read-write to read-only.
+    if let Err(err) = grpc::downgrade_read_write_connected_folders(&state).await {
+        warn!(error = %err, "Failed to downgrade read-write connected folders during startup");
+    }
+
     startup_tx.send_replace(true);
     // Bring children up to their roots now, for changes made while the
     // gateway was down, and then every 30 seconds, for copies a failed or

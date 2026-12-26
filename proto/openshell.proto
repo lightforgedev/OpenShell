@@ -1295,13 +1295,18 @@ message SandboxSpec {
   repeated ConnectedFolder connected_folders = 16;
 }
 
-// A host folder attached read-only to a sandbox at
-// `<workspace>/connected/<name>`.
+// A host folder attached to a sandbox at `<workspace>/connected/<name>`.
+// Read-only unless `read_only` is explicitly false.
 message ConnectedFolder {
   // Folder name: 1-40 characters from [a-z0-9-], unique per sandbox.
   string name = 1;
   // Absolute, canonical host path (no symlinks, no `.` or `..` segments).
   string host_path = 2;
+  // Whether the folder is mounted read-only. Absent means true, so rows
+  // written before read-write support stay read-only. A false value records
+  // a live read-write attach; it is never replayed (the gateway re-attaches
+  // every folder read-only on restart, recreate and start).
+  optional bool read_only = 3;
 }
 
 message ResourceRequirements {
@@ -1753,11 +1758,17 @@ message AttachConnectedFolderRequest {
   string sandbox = 2;
   // Folder name: 1-40 characters from [a-z0-9-], unique per sandbox.
   string name = 3;
-  // Absolute, canonical host path to attach read-only.
+  // Absolute, canonical host path to attach.
   string host_path = 4;
   // Optional nonzero UUID for durable at-most-once admission. Successful results
   // can be replayed for 24 hours; see the API errors and retries reference.
   string request_id = 5;
+  // Mount mode. Absent means read-only. False requests a read-write mount and
+  // is refused with reason `read_write_disabled` unless the gateway sets
+  // `connected_folders.allow_read_write`. Attaching an already attached folder
+  // with a different mode changes its mode (read-write to read-only is the
+  // session-end downgrade).
+  optional bool read_only = 6;
 }
 
 // Detach connected folder request.

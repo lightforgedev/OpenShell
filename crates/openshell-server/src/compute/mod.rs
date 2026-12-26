@@ -8589,6 +8589,9 @@ fn driver_connected_folders_from_spec(spec: &SandboxSpec) -> Vec<DriverConnected
         .map(|folder| DriverConnectedFolder {
             name: folder.name.clone(),
             host_path: folder.host_path.clone(),
+            // Replay, recreate and start never restore read-write: a session's
+            // consent is not carried into the next one.
+            read_only: Some(true),
         })
         .collect()
 }
@@ -10080,15 +10083,24 @@ fn is_terminal_failure_reason(reason: &str) -> bool {
 pub struct NoopTestDriver {
     workspace_delete_failures: std::sync::atomic::AtomicUsize,
     sandbox_authentication: Option<Result<(String, String), (Code, String)>>,
+    /// `(folder name, host path, read_only)` of every connected-folder attach.
+    connected_folder_attaches: std::sync::Mutex<Vec<(String, String, Option<bool>)>>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
 impl NoopTestDriver {
+    /// Every connected-folder attach the driver received, in order.
+    #[cfg(test)]
+    pub fn connected_folder_attaches(&self) -> Vec<(String, String, Option<bool>)> {
+        self.connected_folder_attaches.lock().unwrap().clone()
+    }
+
     #[cfg(test)]
     pub fn failing_workspace_deletes(count: usize) -> Self {
         Self {
             workspace_delete_failures: std::sync::atomic::AtomicUsize::new(count),
             sandbox_authentication: None,
+            connected_folder_attaches: std::sync::Mutex::default(),
         }
     }
 
@@ -10097,6 +10109,7 @@ impl NoopTestDriver {
         Self {
             workspace_delete_failures: std::sync::atomic::AtomicUsize::new(0),
             sandbox_authentication: Some(Ok((sandbox_id.into(), "test-runtime".to_string()))),
+            connected_folder_attaches: std::sync::Mutex::default(),
         }
     }
 
@@ -10108,6 +10121,7 @@ impl NoopTestDriver {
         Self {
             workspace_delete_failures: std::sync::atomic::AtomicUsize::new(0),
             sandbox_authentication: Some(Ok((sandbox_id.into(), runtime_identity.into()))),
+            connected_folder_attaches: std::sync::Mutex::default(),
         }
     }
 
@@ -10116,6 +10130,7 @@ impl NoopTestDriver {
         Self {
             workspace_delete_failures: std::sync::atomic::AtomicUsize::new(0),
             sandbox_authentication: Some(Err((code, message.into()))),
+            connected_folder_attaches: std::sync::Mutex::default(),
         }
     }
 }
@@ -10126,6 +10141,7 @@ impl Default for NoopTestDriver {
         Self {
             workspace_delete_failures: std::sync::atomic::AtomicUsize::new(0),
             sandbox_authentication: None,
+            connected_folder_attaches: std::sync::Mutex::default(),
         }
     }
 }
@@ -10327,6 +10343,11 @@ impl ComputeDriver for NoopTestDriver {
         Status,
     > {
         let folder = request.into_inner().folder.unwrap_or_default();
+        self.connected_folder_attaches.lock().unwrap().push((
+            folder.name.clone(),
+            folder.host_path.clone(),
+            folder.read_only,
+        ));
         if folder.host_path.starts_with("/denied") {
             return Err(Status::permission_denied(
                 "connected folder refused: test policy",
@@ -11265,16 +11286,33 @@ mod tests {
     #[tokio::test]
     async fn driver_spec_and_start_replay_carry_persisted_connected_folders() {
         let public = SandboxSpec {
-            connected_folders: vec![openshell_core::proto::ConnectedFolder {
-                name: "docs".to_string(),
-                host_path: "/Users/dev/docs".to_string(),
-            }],
+            // A stored read-write folder: replay must still send read-only.
+            connected_folders: vec![
+                openshell_core::proto::ConnectedFolder {
+                    name: "docs".to_string(),
+                    host_path: "/Users/dev/docs".to_string(),
+                    read_only: Some(false),
+                },
+                openshell_core::proto::ConnectedFolder {
+                    name: "notes".to_string(),
+                    host_path: "/Users/dev/notes".to_string(),
+                    read_only: None,
+                },
+            ],
             ..Default::default()
         };
-        let expected = vec![DriverConnectedFolder {
-            name: "docs".to_string(),
-            host_path: "/Users/dev/docs".to_string(),
-        }];
+        let expected = vec![
+            DriverConnectedFolder {
+                name: "docs".to_string(),
+                host_path: "/Users/dev/docs".to_string(),
+                read_only: Some(true),
+            },
+            DriverConnectedFolder {
+                name: "notes".to_string(),
+                host_path: "/Users/dev/notes".to_string(),
+                read_only: Some(true),
+            },
+        ];
         let driver = driver_sandbox_spec_from_public(&public, "test-driver").unwrap();
         assert_eq!(driver.connected_folders, expected);
         let runtime = test_runtime(ControlledDriver::new()).await;

@@ -73,7 +73,9 @@ service ComputeDriver {
   // Tear down platform resources for a workspace.
   rpc DeleteWorkspace(DeleteWorkspaceRequest) returns (DeleteWorkspaceResponse);
 
-  // Attach a read-only host folder into a sandbox's connected folder share.
+  // Attach a host folder (read-only unless the folder says otherwise) into a
+  // sandbox's connected folder share. Attaching an attached folder again
+  // changes its mode.
   // Drivers without connected folder support return UNIMPLEMENTED.
   rpc AttachConnectedFolder(AttachConnectedFolderRequest)
       returns (AttachConnectedFolderResponse);
@@ -289,12 +291,16 @@ message DriverSandboxSpec {
   repeated DriverConnectedFolder connected_folders = 18;
 }
 
-// A read-only host folder attached at `<workspace>/connected/<name>`.
+// A host folder attached at `<workspace>/connected/<name>`.
 message DriverConnectedFolder {
   // Folder name: 1-40 characters from [a-z0-9-].
   string name = 1;
   // Absolute, canonical host path.
   string host_path = 2;
+  // Absent means true. Drivers skip the read-only remount only when this is
+  // explicitly false. The gateway sends false only on a live
+  // AttachConnectedFolder, never on start, recreate or replay.
+  optional bool read_only = 3;
 }
 
 // Trusted operator registration delivered to the compute driver on every

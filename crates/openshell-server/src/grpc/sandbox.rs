@@ -2939,6 +2939,20 @@ pub(super) async fn handle_attach_connected_folder(
     .await?;
     validate_connected_folder_name(&request.name)?;
     validate_connected_folder_host_path(&request.host_path)?;
+    // Absent means read-only. Read-write is an operator opt-in checked before
+    // any lock or driver call, and refused for every caller alike.
+    let read_only = request.read_only.unwrap_or(true);
+    if !read_only && !state.config.connected_folders.allow_read_write {
+        audit_connected_folder(
+            "read_write_refused",
+            &sandbox,
+            &request.name,
+            &request.host_path,
+            false,
+            Some("read_write_disabled"),
+        );
+        return Err(read_write_disabled());
+    }
 
     let _sandbox_guards = state
         .compute
@@ -2965,6 +2979,7 @@ pub(super) async fn handle_attach_connected_folder(
         .connected_folders
         .iter()
         .find(|folder| folder.name == request.name);
+    let previous_read_only = existing.map(|folder| folder.read_only.unwrap_or(true));
     if let Some(existing) = existing
         && existing.host_path != request.host_path
     {
@@ -2988,46 +3003,84 @@ pub(super) async fn handle_attach_connected_folder(
             openshell_core::proto::compute::v1::DriverConnectedFolder {
                 name: request.name.clone(),
                 host_path: request.host_path.clone(),
+                read_only: Some(read_only),
             },
         )
         .await?;
-    if existing.is_some() {
+    if previous_read_only == Some(read_only) {
+        // Same folder, same mode: nothing to persist. A read-write repeat is
+        // still a read-write attach worth recording.
+        if !read_only {
+            audit_connected_folder(
+                "attach",
+                &sandbox,
+                &request.name,
+                &request.host_path,
+                false,
+                None,
+            );
+        }
         return Ok(Response::new(SandboxResponse {
             sandbox: Some(sandbox),
             ..SandboxResponse::default()
         }));
     }
 
+    // Only a read-write mode is written down, so a row without the field
+    // (every row written before read-write support) stays read-only.
+    let stored_read_only = (!read_only).then_some(false);
     let folder = ConnectedFolder {
         name: request.name.clone(),
         host_path: request.host_path.clone(),
+        read_only: stored_read_only,
     };
     let updated = update_sandbox_cas(state, &sandbox_id, 0, |sandbox| {
         let Some(ref mut spec) = sandbox.spec else {
             return;
         };
-        if !spec
+        match spec
             .connected_folders
-            .iter()
-            .any(|existing| existing.name == folder.name)
+            .iter_mut()
+            .find(|existing| existing.name == folder.name)
         {
-            spec.connected_folders.push(folder.clone());
+            Some(existing) => existing.read_only = folder.read_only,
+            None => spec.connected_folders.push(folder.clone()),
         }
     })
     .await;
     let updated = match updated {
         Ok(updated) => updated,
         Err(err) => {
-            // Never leave a mount the spec does not record.
-            if let Err(detach_error) = state
-                .compute
-                .detach_connected_folder(&sandbox, &request.name)
-                .await
-            {
+            // Never leave a mount the spec does not record, and never leave a
+            // read-write mount the spec calls read-only.
+            let rollback = if previous_read_only.is_none() {
+                state
+                    .compute
+                    .detach_connected_folder(&sandbox, &request.name)
+                    .await
+            } else if !read_only {
+                state
+                    .compute
+                    .attach_connected_folder(
+                        &sandbox,
+                        openshell_core::proto::compute::v1::DriverConnectedFolder {
+                            name: request.name.clone(),
+                            host_path: request.host_path.clone(),
+                            read_only: Some(true),
+                        },
+                    )
+                    .await
+                    .map(|_| ())
+            } else {
+                // Spec still says read-write while the mount is now read-only:
+                // the safe direction, corrected on the next attach or restart.
+                Ok(())
+            };
+            if let Err(rollback_error) = rollback {
                 warn!(
                     sandbox_id = %sandbox_id,
                     folder = %request.name,
-                    error = %detach_error,
+                    error = %rollback_error,
                     "Failed to roll back connected folder after persistence error"
                 );
             }
@@ -3037,10 +3090,24 @@ pub(super) async fn handle_attach_connected_folder(
             ));
         }
     };
+    let event = if previous_read_only == Some(false) && read_only {
+        "downgrade"
+    } else {
+        "attach"
+    };
+    audit_connected_folder(
+        event,
+        &sandbox,
+        &request.name,
+        &request.host_path,
+        read_only,
+        None,
+    );
     info!(
         sandbox_name = %updated.object_name(),
         folder = %request.name,
         live,
+        read_only,
         "AttachConnectedFolder request completed successfully"
     );
     Ok(Response::new(SandboxResponse {
@@ -3081,17 +3148,18 @@ pub(super) async fn handle_detach_connected_folder(
         .map_err(|err| super::persistence_error_to_status(err, "read sandbox"))?
         .ok_or_else(|| Status::not_found("sandbox not found"))?;
     ensure_connected_folder_mutable(&sandbox)?;
-    let attached = sandbox.spec.as_ref().is_some_and(|spec| {
+    let attached_folder = sandbox.spec.as_ref().and_then(|spec| {
         spec.connected_folders
             .iter()
-            .any(|folder| folder.name == request.name)
+            .find(|folder| folder.name == request.name)
+            .cloned()
     });
-    if !attached {
+    let Some(attached_folder) = attached_folder else {
         return Ok(Response::new(SandboxResponse {
             sandbox: Some(sandbox),
             ..SandboxResponse::default()
         }));
-    }
+    };
 
     // Unmount first: a spec without the folder must never leave it visible.
     state
@@ -3106,6 +3174,14 @@ pub(super) async fn handle_detach_connected_folder(
     })
     .await
     .map_err(|err| super::persistence_error_to_status(err, "detach connected folder"))?;
+    audit_connected_folder(
+        "detach",
+        &sandbox,
+        &request.name,
+        &attached_folder.host_path,
+        attached_folder.read_only.unwrap_or(true),
+        None,
+    );
     info!(
         sandbox_name = %updated.object_name(),
         folder = %request.name,
@@ -3115,6 +3191,148 @@ pub(super) async fn handle_detach_connected_folder(
         sandbox: Some(updated),
         ..SandboxResponse::default()
     }))
+}
+
+/// The refusal for a read-write attach while `connected_folders.allow_read_write`
+/// is off. `ErrorInfo.reason` is the gateway-shaped `READ_WRITE_DISABLED`; the
+/// lowercase `reason_code` metadata is the code Connect maps.
+fn read_write_disabled() -> Status {
+    use openshell_core::rpc_error::{ERROR_DOMAIN, ErrorDetails, READ_WRITE_DISABLED, StatusExt};
+    Status::with_error_details(
+        tonic::Code::FailedPrecondition,
+        "read-write connected folders are disabled on this gateway",
+        ErrorDetails::with_error_info(
+            READ_WRITE_DISABLED,
+            ERROR_DOMAIN,
+            HashMap::from([("reason_code".to_string(), "read_write_disabled".to_string())]),
+        ),
+    )
+}
+
+/// Gateway-local audit line for connected-folder events (attach, detach,
+/// read-write to read-only downgrade, refused read-write). Names the folder,
+/// its host path and the sandbox; never file contents.
+fn audit_connected_folder(
+    event: &str,
+    sandbox: &Sandbox,
+    folder: &str,
+    host_path: &str,
+    read_only: bool,
+    reason: Option<&str>,
+) {
+    info!(
+        target: "connected_folder_audit",
+        event,
+        sandbox_id = %sandbox.object_id(),
+        sandbox_name = %sandbox.object_name(),
+        folder,
+        host_path,
+        read_only,
+        reason = reason.unwrap_or(""),
+        "connected folder audit"
+    );
+}
+
+/// Return every read-write connected folder to read-only. Runs once at gateway
+/// startup: read-write is never persisted across a restart, whether the last
+/// session ended cleanly or not, so a folder the spec still records as
+/// read-write is re-attached read-only on the driver and the record is
+/// corrected. Failures leave the record in place (replay is read-only
+/// regardless) and are retried at the next startup or attach.
+pub async fn downgrade_read_write_connected_folders(
+    state: &Arc<ServerState>,
+) -> Result<(), Status> {
+    let sandboxes = state
+        .store
+        .collect_messages::<Sandbox>(ObjectListQuery::AllWorkspaces)
+        .await
+        .map_err(|e| Status::internal(format!("list sandboxes failed: {e}")))?;
+    for listed in sandboxes {
+        let has_read_write = listed.spec.as_ref().is_some_and(|spec| {
+            spec.connected_folders
+                .iter()
+                .any(|folder| folder.read_only == Some(false))
+        });
+        if !has_read_write {
+            continue;
+        }
+        let sandbox_id = listed.object_id().to_string();
+        let _guards = state
+            .compute
+            .sandbox_create_guards(listed.object_workspace(), listed.object_id())
+            .await
+            .map_err(|err| {
+                super::persistence_error_to_status(err, "acquire sandbox mutation lock")
+            })?;
+        let Some(sandbox) = state
+            .store
+            .get_message::<Sandbox>(&sandbox_id)
+            .await
+            .map_err(|err| super::persistence_error_to_status(err, "read sandbox"))?
+        else {
+            continue;
+        };
+        let read_write: Vec<ConnectedFolder> = sandbox
+            .spec
+            .as_ref()
+            .map(|spec| {
+                spec.connected_folders
+                    .iter()
+                    .filter(|folder| folder.read_only == Some(false))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut downgraded = Vec::new();
+        for folder in read_write {
+            match state
+                .compute
+                .attach_connected_folder(
+                    &sandbox,
+                    openshell_core::proto::compute::v1::DriverConnectedFolder {
+                        name: folder.name.clone(),
+                        host_path: folder.host_path.clone(),
+                        read_only: Some(true),
+                    },
+                )
+                .await
+            {
+                Ok(_) => downgraded.push(folder),
+                Err(error) => warn!(
+                    sandbox_id = %sandbox_id,
+                    folder = %folder.name,
+                    error = %error,
+                    "Failed to downgrade read-write connected folder at startup"
+                ),
+            }
+        }
+        if downgraded.is_empty() {
+            continue;
+        }
+        let names: Vec<String> = downgraded.iter().map(|f| f.name.clone()).collect();
+        update_sandbox_cas(state, &sandbox_id, 0, |sandbox| {
+            if let Some(ref mut spec) = sandbox.spec {
+                for folder in &mut spec.connected_folders {
+                    if names.contains(&folder.name) {
+                        folder.read_only = None;
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(|err| super::persistence_error_to_status(err, "downgrade connected folders"))?;
+        for folder in &downgraded {
+            audit_connected_folder(
+                "downgrade",
+                &sandbox,
+                &folder.name,
+                &folder.host_path,
+                true,
+                Some("gateway_restart"),
+            );
+        }
+    }
+    Ok(())
 }
 
 fn ensure_connected_folder_mutable(sandbox: &Sandbox) -> Result<(), Status> {
@@ -8482,6 +8700,14 @@ mod tests {
     }
 
     fn attach_folder_request(name: &str, host_path: &str) -> Request<AttachConnectedFolderRequest> {
+        attach_folder_request_mode(name, host_path, None)
+    }
+
+    fn attach_folder_request_mode(
+        name: &str,
+        host_path: &str,
+        read_only: Option<bool>,
+    ) -> Request<AttachConnectedFolderRequest> {
         authed_request(AttachConnectedFolderRequest {
             request_id: String::new(),
             sandbox: "work".to_string(),
@@ -8490,6 +8716,7 @@ mod tests {
             )),
             name: name.to_string(),
             host_path: host_path.to_string(),
+            read_only,
         })
     }
 
@@ -8537,7 +8764,8 @@ mod tests {
             folders,
             vec![ConnectedFolder {
                 name: "docs".into(),
-                host_path: "/Users/dev/docs".into()
+                host_path: "/Users/dev/docs".into(),
+                read_only: None,
             }]
         );
         assert_eq!(stored_folders(&state).await, folders);
@@ -8556,6 +8784,281 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(error.code(), tonic::Code::AlreadyExists);
+    }
+
+    /// A state whose driver records connected-folder attaches, with the
+    /// operator's read-write switch set as given.
+    async fn read_write_state(allow_read_write: bool) -> (Arc<ServerState>, Arc<NoopTestDriver>) {
+        let driver = Arc::new(NoopTestDriver::default());
+        let mut state = test_server_state_with_compute_driver("test", driver.clone()).await;
+        Arc::get_mut(&mut state)
+            .unwrap()
+            .config
+            .connected_folders
+            .allow_read_write = allow_read_write;
+        state
+            .store
+            .put_message(&test_sandbox("work", Vec::new()))
+            .await
+            .unwrap();
+        (state, driver)
+    }
+
+    #[test]
+    fn read_write_is_off_unless_the_operator_enables_it() {
+        assert!(
+            !openshell_core::Config::new(None)
+                .connected_folders
+                .allow_read_write
+        );
+    }
+
+    #[tokio::test]
+    async fn read_only_is_the_default_attach_mode() {
+        let (state, driver) = read_write_state(false).await;
+        handle_attach_connected_folder(&state, attach_folder_request("docs", "/Users/dev/docs"))
+            .await
+            .unwrap();
+        handle_attach_connected_folder(
+            &state,
+            attach_folder_request_mode("code", "/Users/dev/code", Some(true)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            driver.connected_folder_attaches(),
+            vec![
+                ("docs".into(), "/Users/dev/docs".into(), Some(true)),
+                ("code".into(), "/Users/dev/code".into(), Some(true)),
+            ]
+        );
+        assert!(
+            stored_folders(&state)
+                .await
+                .iter()
+                .all(|folder| folder.read_only.is_none())
+        );
+    }
+
+    #[tokio::test]
+    async fn read_write_attach_is_refused_when_disabled() {
+        let (state, driver) = read_write_state(false).await;
+        let error = handle_attach_connected_folder(
+            &state,
+            attach_folder_request_mode("docs", "/Users/dev/docs", Some(false)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        let details = openshell_core::rpc_error::decode_details(&error).unwrap();
+        let info = details.error_info().unwrap();
+        assert_eq!(info.reason, "READ_WRITE_DISABLED");
+        assert_eq!(info.metadata["reason_code"], "read_write_disabled");
+        // Refused before any driver call or write.
+        assert!(driver.connected_folder_attaches().is_empty());
+        assert!(stored_folders(&state).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn read_write_attach_reaches_the_driver_and_is_listed_when_enabled() {
+        let (state, driver) = read_write_state(true).await;
+        let response = handle_attach_connected_folder(
+            &state,
+            attach_folder_request_mode("docs", "/Users/dev/docs", Some(false)),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(
+            driver.connected_folder_attaches(),
+            vec![("docs".into(), "/Users/dev/docs".into(), Some(false))]
+        );
+        let listed = response.sandbox.unwrap().spec.unwrap().connected_folders;
+        assert_eq!(listed[0].read_only, Some(false));
+        assert_eq!(stored_folders(&state).await, listed);
+    }
+
+    #[tokio::test]
+    async fn reattaching_read_only_downgrades_a_read_write_folder() {
+        let (state, driver) = read_write_state(true).await;
+        handle_attach_connected_folder(
+            &state,
+            attach_folder_request_mode("docs", "/Users/dev/docs", Some(false)),
+        )
+        .await
+        .unwrap();
+        // The session-end downgrade: the same folder again, read-only.
+        handle_attach_connected_folder(&state, attach_folder_request("docs", "/Users/dev/docs"))
+            .await
+            .unwrap();
+        let attaches = driver.connected_folder_attaches();
+        assert_eq!(attaches.len(), 2);
+        assert_eq!(attaches[1].2, Some(true));
+        let folders = stored_folders(&state).await;
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0].read_only.unwrap_or(true), true);
+    }
+
+    #[tokio::test]
+    async fn downgrade_stays_possible_after_the_operator_turns_read_write_off() {
+        let (state, _driver) = read_write_state(false).await;
+        // A folder left read-write by a previous gateway run.
+        let mut sandbox = test_sandbox("work", Vec::new());
+        sandbox
+            .spec
+            .as_mut()
+            .unwrap()
+            .connected_folders
+            .push(ConnectedFolder {
+                name: "docs".into(),
+                host_path: "/Users/dev/docs".into(),
+                read_only: Some(false),
+            });
+        state.store.put_message(&sandbox).await.unwrap();
+        handle_attach_connected_folder(&state, attach_folder_request("docs", "/Users/dev/docs"))
+            .await
+            .unwrap();
+        assert!(stored_folders(&state).await[0].read_only.unwrap_or(true));
+    }
+
+    #[tokio::test]
+    async fn gateway_startup_returns_read_write_folders_to_read_only() {
+        let (state, driver) = read_write_state(false).await;
+        let mut sandbox = test_sandbox("work", Vec::new());
+        let folders = &mut sandbox.spec.as_mut().unwrap().connected_folders;
+        folders.push(ConnectedFolder {
+            name: "docs".into(),
+            host_path: "/Users/dev/docs".into(),
+            read_only: Some(false),
+        });
+        folders.push(ConnectedFolder {
+            name: "code".into(),
+            host_path: "/Users/dev/code".into(),
+            read_only: None,
+        });
+        state.store.put_message(&sandbox).await.unwrap();
+
+        downgrade_read_write_connected_folders(&state)
+            .await
+            .unwrap();
+
+        // Only the read-write folder is touched, and re-attached read-only.
+        assert_eq!(
+            driver.connected_folder_attaches(),
+            vec![("docs".into(), "/Users/dev/docs".into(), Some(true))]
+        );
+        assert!(
+            stored_folders(&state)
+                .await
+                .iter()
+                .all(|folder| folder.read_only.unwrap_or(true))
+        );
+        // Nothing left to do on a second run.
+        downgrade_read_write_connected_folders(&state)
+            .await
+            .unwrap();
+        assert_eq!(driver.connected_folder_attaches().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn startup_keeps_the_read_write_record_when_the_driver_refuses_the_downgrade() {
+        let (state, _driver) = read_write_state(false).await;
+        let mut sandbox = test_sandbox("work", Vec::new());
+        sandbox
+            .spec
+            .as_mut()
+            .unwrap()
+            .connected_folders
+            .push(ConnectedFolder {
+                name: "keys".into(),
+                host_path: "/denied/keys".into(),
+                read_only: Some(false),
+            });
+        state.store.put_message(&sandbox).await.unwrap();
+        downgrade_read_write_connected_folders(&state)
+            .await
+            .unwrap();
+        // Retried at the next startup; replay is read-only regardless.
+        assert_eq!(stored_folders(&state).await[0].read_only, Some(false));
+    }
+
+    #[tokio::test]
+    async fn read_write_attach_downgrade_detach_and_refusal_are_audited() {
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(log.reopen().unwrap()))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let (state, _driver) = read_write_state(true).await;
+        handle_attach_connected_folder(
+            &state,
+            attach_folder_request_mode("docs", "/Users/dev/docs", Some(false)),
+        )
+        .await
+        .unwrap();
+        handle_attach_connected_folder(&state, attach_folder_request("docs", "/Users/dev/docs"))
+            .await
+            .unwrap();
+        handle_detach_connected_folder(&state, detach_folder_request("docs"))
+            .await
+            .unwrap();
+        let (refusing, _driver) = read_write_state(false).await;
+        handle_attach_connected_folder(
+            &refusing,
+            attach_folder_request_mode("code", "/Users/dev/code", Some(false)),
+        )
+        .await
+        .unwrap_err();
+
+        let output = std::fs::read_to_string(log.path()).unwrap();
+        let audit: Vec<&str> = output
+            .lines()
+            .filter(|line| line.contains("connected_folder_audit"))
+            .collect();
+        let events: Vec<&str> = audit
+            .iter()
+            .map(|line| {
+                ["read_write_refused", "downgrade", "attach", "detach"]
+                    .into_iter()
+                    .find(|event| line.contains(&format!("event=\"{event}\"")))
+                    .unwrap_or("?")
+            })
+            .collect();
+        assert_eq!(
+            events,
+            ["attach", "downgrade", "detach", "read_write_refused"]
+        );
+        assert!(audit[0].contains("read_only=false"), "{}", audit[0]);
+        assert!(
+            audit[0].contains("host_path=\"/Users/dev/docs\""),
+            "{}",
+            audit[0]
+        );
+        assert!(audit[0].contains("sandbox_id="), "{}", audit[0]);
+        assert!(audit[1].contains("read_only=true"), "{}", audit[1]);
+        assert!(
+            audit[3].contains("reason=\"read_write_disabled\""),
+            "{}",
+            audit[3]
+        );
+    }
+
+    #[tokio::test]
+    async fn read_write_folder_detaches_and_audits_like_any_other() {
+        let (state, _driver) = read_write_state(true).await;
+        handle_attach_connected_folder(
+            &state,
+            attach_folder_request_mode("docs", "/Users/dev/docs", Some(false)),
+        )
+        .await
+        .unwrap();
+        handle_detach_connected_folder(&state, detach_folder_request("docs"))
+            .await
+            .unwrap();
+        assert!(stored_folders(&state).await.is_empty());
     }
 
     #[tokio::test]
@@ -8633,6 +9136,7 @@ mod tests {
         spec.connected_folders.push(ConnectedFolder {
             name: "docs".into(),
             host_path: "/Users/dev/docs".into(),
+            read_only: None,
         });
         assert_eq!(
             reject_client_connected_folders(&spec).unwrap_err().code(),
@@ -8645,6 +9149,7 @@ mod tests {
         let folder = |name: &str| ConnectedFolder {
             name: name.into(),
             host_path: format!("/Users/dev/{name}"),
+            read_only: None,
         };
         let mut spec = SandboxSpec {
             connected_folders: vec![folder("a"), folder("a")],
