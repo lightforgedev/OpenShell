@@ -1094,6 +1094,13 @@ pub(crate) async fn run_server(
         oidc_cache,
         credentials,
     )?;
+    // Start fenced: until the first startup scan has settled the connected
+    // folders (or handed unresolved sandboxes to their own fences), nobody
+    // knows which retained sandbox still holds a read-write folder. The
+    // gateway serves supervisors and read-only attaches meanwhile; start,
+    // exec, SSH, forward and read-write attach refuse. The scan clears this
+    // right after it succeeds.
+    state.connected_folder_startup_unsettled = AtomicBool::new(true);
     state.middleware_registry = middleware_registry;
     state.supervisor_session_config = config_file
         .as_ref()

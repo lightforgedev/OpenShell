@@ -3763,10 +3763,19 @@ pub async fn downgrade_read_write_connected_folders(
     state: &Arc<ServerState>,
 ) -> Result<(), Status> {
     match Box::pin(list_and_settle_connected_folders(state)).await {
-        Ok(0) => Ok(()),
-        Ok(not_isolated) => Err(Status::unavailable(format!(
-            "{not_isolated} sandboxes with unsettled connected folders are fenced but not confirmed stopped"
-        ))),
+        Ok(not_isolated) => {
+            // Every sandbox holding read-write is settled, or fenced and
+            // stopped on its own: the gateway-wide boot fence is done.
+            state
+                .connected_folder_startup_unsettled
+                .store(false, Ordering::Release);
+            if not_isolated == 0 {
+                return Ok(());
+            }
+            Err(Status::unavailable(format!(
+                "{not_isolated} sandboxes with unsettled connected folders are fenced but not confirmed stopped"
+            )))
+        }
         Err(error) => {
             // Which retained sandbox still holds read-write is unknown, so
             // every sandbox is fenced until a listing succeeds and settles
@@ -3804,6 +3813,10 @@ fn audit_gateway_connected_folders(event: &str, reason: &str) {
 /// Returns how many sandboxes could not be confirmed stopped, or the listing
 /// error (nothing is known then).
 async fn list_and_settle_connected_folders(state: &Arc<ServerState>) -> Result<usize, Status> {
+    #[cfg(test)]
+    if let Some(hold) = tests::listing_hold() {
+        hold.notified().await;
+    }
     #[cfg(test)]
     if tests::list_fails() {
         return Err(Status::unavailable("injected listing failure"));
@@ -6952,6 +6965,13 @@ mod tests {
             const { std::cell::RefCell::new(None) };
         static RETRY_WAIT_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(5) };
         static FAIL_LISTINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static HOLD_LISTING: std::cell::RefCell<Option<Arc<tokio::sync::Notify>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// The barrier the next listing waits on, if a test holds it.
+    pub(super) fn listing_hold() -> Option<Arc<tokio::sync::Notify>> {
+        HOLD_LISTING.with(|hold| hold.borrow_mut().take())
     }
 
     /// Whether this global listing should fail (counts down the injected failures).
@@ -10082,6 +10102,88 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(ensure_not_fenced(&state, &stored).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_gateway_that_boots_fenced_refuses_gated_operations_until_the_first_scan_settles() {
+        audit_lines();
+        let (state, driver) = read_write_state(true).await;
+        let work = put_work_sandbox(
+            &state,
+            vec![folder_record("rw", "/Users/dev/rw", Some(false), false)],
+        )
+        .await;
+        // The production start-up state: fenced before anything is served.
+        state
+            .connected_folder_startup_unsettled
+            .store(true, Ordering::Release);
+        let hold = Arc::new(tokio::sync::Notify::new());
+        HOLD_LISTING.with(|h| *h.borrow_mut() = Some(hold.clone()));
+        let scan = {
+            let state = state.clone();
+            tokio::spawn(async move { downgrade_read_write_connected_folders(&state).await })
+        };
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!scan.is_finished(), "the first listing is held");
+
+        // While the scan has not finished: start and read-write attach refuse,
+        // and the sandbox reads as fenced.
+        assert_eq!(
+            start_work(&state).await.unwrap_err().code(),
+            tonic::Code::FailedPrecondition
+        );
+        assert_eq!(
+            handle_attach_connected_folder(
+                &state,
+                attach_folder_request_mode("docs", "/Users/dev/docs", Some(false)),
+            )
+            .await
+            .unwrap_err()
+            .code(),
+            tonic::Code::FailedPrecondition
+        );
+        assert!(ensure_not_fenced(&state, &work).is_err());
+        // A read-only attach stays available (it can only make things safer).
+        handle_attach_connected_folder(&state, attach_folder_request("ro", "/Users/dev/ro"))
+            .await
+            .unwrap();
+        assert!(
+            driver
+                .connected_folder_attaches()
+                .iter()
+                .all(|a| a.2 != Some(false))
+        );
+
+        // The scan finishes: the retained read-write folder is settled and
+        // the same operations are admitted.
+        hold.notify_one();
+        scan.await.unwrap().unwrap();
+        assert!(
+            !state
+                .connected_folder_startup_unsettled
+                .load(Ordering::Acquire)
+        );
+        let work_now = state
+            .store
+            .get_message::<Sandbox>(work.object_id())
+            .await
+            .unwrap()
+            .unwrap();
+        ensure_not_fenced(&state, &work_now).unwrap();
+        handle_attach_connected_folder(
+            &state,
+            attach_folder_request_mode("docs", "/Users/dev/docs", Some(false)),
+        )
+        .await
+        .unwrap();
+        let rw = stored_folders(&state)
+            .await
+            .into_iter()
+            .find(|f| f.name == "rw")
+            .unwrap();
+        assert!(rw.read_only.unwrap_or(true) && !rw.pending);
     }
 
     async fn put_other_sandbox(state: &Arc<ServerState>) -> Sandbox {
