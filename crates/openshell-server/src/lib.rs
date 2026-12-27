@@ -378,6 +378,13 @@ pub struct ServerState {
     /// fences the same way after a restart.
     pub(crate) fenced_sandboxes: Mutex<HashMap<String, grpc::SandboxFence>>,
 
+    /// Set when the startup settle could not list the sandboxes, so no one
+    /// knows which retained sandbox still holds a read-write folder. While
+    /// set, every sandbox is fenced (no start, exec, SSH, forward or
+    /// read-write attach); a background retry of the listing clears it after
+    /// a successful settle.
+    pub(crate) connected_folder_startup_unsettled: AtomicBool,
+
     /// Active service forward connection counts per sandbox id.
     pub service_connections_by_sandbox: Mutex<HashMap<String, u32>>,
 
@@ -737,6 +744,7 @@ impl ServerState {
             ssh_connections_by_token: Mutex::new(HashMap::new()),
             ssh_connections_by_sandbox: Mutex::new(HashMap::new()),
             fenced_sandboxes: Mutex::new(HashMap::new()),
+            connected_folder_startup_unsettled: AtomicBool::new(false),
             service_connections_by_sandbox: Mutex::new(HashMap::new()),
             supervisor_sessions,
             gateway_shutting_down: AtomicBool::new(false),

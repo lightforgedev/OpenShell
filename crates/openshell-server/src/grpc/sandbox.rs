@@ -3523,13 +3523,17 @@ fn fence_folders_settled(state: &ServerState, sandbox_id: &str) -> bool {
 }
 
 /// Refuse access to a sandbox with an unsettled connected folder: fenced in
-/// this process, or a durable `pending` folder record.
+/// this process, a durable `pending` folder record, or the whole gateway
+/// fenced because the startup settle could not list the sandboxes.
 fn ensure_not_fenced(state: &ServerState, sandbox: &Sandbox) -> Result<(), Status> {
     let fenced = state
-        .fenced_sandboxes
-        .lock()
-        .expect("fence set")
-        .contains_key(sandbox.object_id())
+        .connected_folder_startup_unsettled
+        .load(Ordering::Acquire)
+        || state
+            .fenced_sandboxes
+            .lock()
+            .expect("fence set")
+            .contains_key(sandbox.object_id())
         || sandbox
             .spec
             .as_ref()
@@ -3758,6 +3762,52 @@ fn spawn_isolation_retry(state: &Arc<ServerState>, sandbox: Sandbox) {
 pub async fn downgrade_read_write_connected_folders(
     state: &Arc<ServerState>,
 ) -> Result<(), Status> {
+    match Box::pin(list_and_settle_connected_folders(state)).await {
+        Ok(0) => Ok(()),
+        Ok(not_isolated) => Err(Status::unavailable(format!(
+            "{not_isolated} sandboxes with unsettled connected folders are fenced but not confirmed stopped"
+        ))),
+        Err(error) => {
+            // Which retained sandbox still holds read-write is unknown, so
+            // every sandbox is fenced until a listing succeeds and settles
+            // them. The listing is retried in the background.
+            warn!(error = %error,
+                "Could not list sandboxes to settle connected folders; every sandbox is fenced until it can");
+            state
+                .connected_folder_startup_unsettled
+                .store(true, Ordering::Release);
+            audit_gateway_connected_folders("startup_list_failed", "all_sandboxes_fenced");
+            spawn_startup_settle_retry(state);
+            Err(error)
+        }
+    }
+}
+
+/// Gateway-level audit line (no sandbox): the startup settle's own events.
+fn audit_gateway_connected_folders(event: &str, reason: &str) {
+    #[cfg(test)]
+    tests::AUDIT_LINES.with(|lines| {
+        lines.borrow_mut().push(format!(
+            "event=\"{event}\" scope=\"gateway\" reason=\"{reason}\""
+        ));
+    });
+    info!(
+        target: "connected_folder_audit",
+        event,
+        scope = "gateway",
+        reason,
+        "connected folder audit"
+    );
+}
+
+/// List every sandbox and settle the ones with read-write or pending folders.
+/// Returns how many sandboxes could not be confirmed stopped, or the listing
+/// error (nothing is known then).
+async fn list_and_settle_connected_folders(state: &Arc<ServerState>) -> Result<usize, Status> {
+    #[cfg(test)]
+    if tests::list_fails() {
+        return Err(Status::unavailable("injected listing failure"));
+    }
     let sandboxes = state
         .store
         .collect_messages::<Sandbox>(ObjectListQuery::AllWorkspaces)
@@ -3801,12 +3851,46 @@ pub async fn downgrade_read_write_connected_folders(
             not_isolated += 1;
         }
     }
-    if not_isolated > 0 {
-        return Err(Status::unavailable(format!(
-            "{not_isolated} sandboxes with unsettled connected folders are fenced but not confirmed stopped"
-        )));
-    }
-    Ok(())
+    Ok(not_isolated)
+}
+
+/// Retry the startup listing in the background until it works (waits grow to
+/// five minutes; ended by gateway shutdown). Each attempt is audited
+/// (`startup_list_retry`); a successful listing settles every sandbox (each
+/// one that cannot be settled is fenced and isolated on its own) and lifts the
+/// gateway-wide fence (`startup_list_settled`).
+fn spawn_startup_settle_retry(state: &Arc<ServerState>) {
+    let state = state.clone();
+    tokio::spawn(async move {
+        let mut attempt = 0_u32;
+        loop {
+            tokio::time::sleep(isolation_retry_wait(attempt)).await;
+            if state.gateway_shutting_down.load(Ordering::Relaxed) {
+                return;
+            }
+            attempt = attempt.saturating_add(1);
+            audit_gateway_connected_folders("startup_list_retry", "listing");
+            match Box::pin(list_and_settle_connected_folders(&state)).await {
+                Ok(not_isolated) => {
+                    if not_isolated > 0 {
+                        warn!(
+                            not_isolated,
+                            "Sandboxes with unsettled connected folders stay fenced and are not confirmed stopped"
+                        );
+                    }
+                    state
+                        .connected_folder_startup_unsettled
+                        .store(false, Ordering::Release);
+                    audit_gateway_connected_folders("startup_list_settled", "listing");
+                    return;
+                }
+                Err(error) => {
+                    warn!(error = %error, attempt,
+                        "Still cannot list sandboxes to settle connected folders");
+                }
+            }
+        }
+    });
 }
 
 /// Settle one sandbox's folders under its mutation lock. Returns the folders
@@ -6867,6 +6951,16 @@ mod tests {
         static FAIL_SETTLE_FOR: std::cell::RefCell<Option<String>> =
             const { std::cell::RefCell::new(None) };
         static RETRY_WAIT_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(5) };
+        static FAIL_LISTINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Whether this global listing should fail (counts down the injected failures).
+    pub(super) fn list_fails() -> bool {
+        FAIL_LISTINGS.with(|n| {
+            let left = n.get();
+            n.set(left.saturating_sub(1));
+            left > 0
+        })
     }
 
     /// Wait before each isolation retry attempt in this test (default 5 ms).
@@ -9988,6 +10082,135 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(ensure_not_fenced(&state, &stored).is_err());
+    }
+
+    async fn put_other_sandbox(state: &Arc<ServerState>) -> Sandbox {
+        let mut other = test_sandbox("other", Vec::new());
+        other.metadata.as_mut().unwrap().id = "sandbox-other".into();
+        state.store.put_message(&other).await.unwrap();
+        other
+    }
+
+    #[tokio::test]
+    async fn when_the_startup_listing_fails_every_sandbox_is_fenced_until_a_retry_settles() {
+        audit_lines();
+        let (state, driver) = read_write_state(true).await;
+        let work = put_work_sandbox(
+            &state,
+            vec![folder_record("rw", "/Users/dev/rw", Some(false), false)],
+        )
+        .await;
+        let other = put_other_sandbox(&state).await;
+        // The startup listing and the first retry both fail.
+        FAIL_LISTINGS.with(|n| n.set(2));
+        RETRY_WAIT_MS.with(|w| w.set(100));
+
+        let error = downgrade_read_write_connected_folders(&state)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+        let mut seen = audit_lines();
+        assert!(
+            seen.iter()
+                .any(|l| l.contains("event=\"startup_list_failed\"")),
+            "{seen:#?}"
+        );
+
+        // Nothing could be settled, and every sandbox is fenced: start,
+        // read-write attach and the rest refuse, including a sandbox with no
+        // folders at all, because nothing says which one holds read-write.
+        assert!(driver.connected_folder_attaches().is_empty());
+        for sandbox in [&work, &other] {
+            assert_eq!(
+                ensure_not_fenced(&state, sandbox).unwrap_err().code(),
+                tonic::Code::FailedPrecondition
+            );
+        }
+        assert_eq!(
+            start_work(&state).await.unwrap_err().code(),
+            tonic::Code::FailedPrecondition
+        );
+        assert_eq!(
+            handle_attach_connected_folder(
+                &state,
+                attach_folder_request_mode("docs", "/Users/dev/docs", Some(false)),
+            )
+            .await
+            .unwrap_err()
+            .code(),
+            tonic::Code::FailedPrecondition
+        );
+
+        // The retry keeps listing in the background, audited; the third
+        // listing works and settles the retained read-write folder.
+        wait_for_audit(&mut seen, "event=\"startup_list_settled\"").await;
+        RETRY_WAIT_MS.with(|w| w.set(5));
+        assert_eq!(
+            seen.iter()
+                .filter(|l| l.contains("event=\"startup_list_retry\""))
+                .count(),
+            2,
+            "{seen:#?}"
+        );
+        assert!(
+            !state
+                .connected_folder_startup_unsettled
+                .load(Ordering::Acquire)
+        );
+        assert_eq!(
+            driver.connected_folder_attaches(),
+            vec![("rw".into(), "/Users/dev/rw".into(), Some(true))]
+        );
+        let stored = stored_folders(&state).await;
+        assert!(stored[0].read_only.unwrap_or(true) && !stored[0].pending);
+        let work_now = state
+            .store
+            .get_message::<Sandbox>(work.object_id())
+            .await
+            .unwrap()
+            .unwrap();
+        ensure_not_fenced(&state, &work_now).unwrap();
+        ensure_not_fenced(&state, &other).unwrap();
+    }
+
+    #[tokio::test]
+    async fn after_a_failed_listing_a_sandbox_that_still_cannot_be_settled_stays_fenced_alone() {
+        audit_lines();
+        let (state, _driver) = read_write_state(false).await;
+        let work = put_work_sandbox(
+            &state,
+            vec![folder_record("rw", "/Users/dev/rw", Some(false), false)],
+        )
+        .await;
+        let other = put_other_sandbox(&state).await;
+        // The listing fails once, and the settle of `work` keeps failing when
+        // the listing recovers (both the global read and the per-sandbox read).
+        FAIL_LISTINGS.with(|n| n.set(1));
+        FAIL_SETTLE_FOR.with(|id| *id.borrow_mut() = Some(work.object_id().to_string()));
+        downgrade_read_write_connected_folders(&state)
+            .await
+            .unwrap_err();
+        let mut seen = audit_lines();
+        wait_for_audit(&mut seen, "event=\"startup_list_settled\"").await;
+        FAIL_SETTLE_FOR.with(|id| *id.borrow_mut() = None);
+
+        // The gateway-wide fence is lifted, `work` is fenced on its own and
+        // stopped, `other` is free.
+        assert!(
+            !state
+                .connected_folder_startup_unsettled
+                .load(Ordering::Acquire)
+        );
+        ensure_not_fenced(&state, &other).unwrap();
+        let work_now = state
+            .store
+            .get_message::<Sandbox>(work.object_id())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(ensure_not_fenced(&state, &work_now).is_err());
+        assert_eq!(phase_of(&state, "work").await, SandboxPhase::Stopped as i32);
+        assert!(stored_folders(&state).await[0].pending);
     }
 
     #[tokio::test]
