@@ -3769,6 +3769,7 @@ pub async fn downgrade_read_write_connected_folders(
             state
                 .connected_folder_startup_unsettled
                 .store(false, Ordering::Release);
+            info!(not_isolated, "Connected folder startup fence lifted");
             if not_isolated == 0 {
                 return Ok(());
             }
