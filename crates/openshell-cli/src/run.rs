@@ -3783,8 +3783,8 @@ fn sandbox_to_json(sandbox: &Sandbox) -> serde_json::Value {
             "driver_operation_id": record.driver_operation_id,
         }));
     // Gateway-owned connected folders. Always present (empty when none) so a
-    // client can tell this CLI apart from one that predates the field. Every
-    // connected folder is read-only: the API has no read-write mode.
+    // client can tell this CLI apart from one that predates the field.
+    // `read_only` is the recorded mode; absent means read-only.
     let connected_folders = sandbox.spec.as_ref().map_or_else(Vec::new, |spec| {
         spec.connected_folders
             .iter()
@@ -3792,7 +3792,8 @@ fn sandbox_to_json(sandbox: &Sandbox) -> serde_json::Value {
                 serde_json::json!({
                     "name": folder.name,
                     "host_path": folder.host_path,
-                    "read_only": true,
+                    "read_only": folder.read_only.unwrap_or(true),
+                    "pending": folder.pending,
                 })
             })
             .collect::<Vec<_>>()
@@ -4983,12 +4984,14 @@ pub async fn sandbox_stop(
 }
 
 /// Start a stopped sandbox and wait until it is ready.
-/// Attach a read-only host folder to a sandbox at `<workspace>/connected/<name>`.
+/// Attach a host folder to a sandbox at `<workspace>/connected/<name>`,
+/// read-only unless `read_write` is set. Attaching again changes the mode.
 pub async fn sandbox_folder_attach(
     server: &str,
     sandbox: &str,
     folder_name: &str,
     host_path: &str,
+    read_write: bool,
     workspace: &str,
     tls: &TlsOptions,
 ) -> Result<()> {
@@ -5002,6 +5005,7 @@ pub async fn sandbox_folder_attach(
             )),
             name: folder_name.to_string(),
             host_path: host_path.to_string(),
+            read_only: Some(!read_write),
         })
         .await
         .map_err(|status| {
@@ -5012,8 +5016,13 @@ pub async fn sandbox_folder_attach(
             )
         })?;
     println!(
-        "{} Attached {host_path} read-only to sandbox {sandbox} as connected/{folder_name}",
-        "✓".green().bold()
+        "{} Attached {host_path} {} to sandbox {sandbox} as connected/{folder_name}",
+        "✓".green().bold(),
+        if read_write {
+            "read-write"
+        } else {
+            "read-only"
+        }
     );
     Ok(())
 }
@@ -10694,7 +10703,7 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_detail_to_json_lists_connected_folders_read_only() {
+    fn sandbox_detail_to_json_lists_connected_folders_with_their_mode() {
         let sandbox = Sandbox {
             metadata: Some(ObjectMeta {
                 id: "sb-cf".to_string(),
@@ -10706,10 +10715,14 @@ mod tests {
                     openshell_core::proto::ConnectedFolder {
                         name: "docs".to_string(),
                         host_path: "/Users/dev/docs".to_string(),
+                        read_only: None,
+                        pending: false,
                     },
                     openshell_core::proto::ConnectedFolder {
                         name: "notes".to_string(),
                         host_path: "/Users/dev/work/notes".to_string(),
+                        read_only: Some(false),
+                        pending: false,
                     },
                 ],
                 ..Default::default()
@@ -10726,8 +10739,8 @@ mod tests {
         assert_eq!(
             json["connected_folders"],
             serde_json::json!([
-                {"name": "docs", "host_path": "/Users/dev/docs", "read_only": true},
-                {"name": "notes", "host_path": "/Users/dev/work/notes", "read_only": true},
+                {"name": "docs", "host_path": "/Users/dev/docs", "read_only": true, "pending": false},
+                {"name": "notes", "host_path": "/Users/dev/work/notes", "read_only": false, "pending": false},
             ])
         );
         // The YAML output carries the same list.

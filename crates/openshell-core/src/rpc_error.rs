@@ -24,6 +24,12 @@ pub const MUTATION_LOCK_TIMEOUT: &str = "MUTATION_LOCK_TIMEOUT";
 /// lift.
 pub const RATE_LIMITED: &str = "RATE_LIMITED";
 
+/// `ErrorInfo.reason` of a refused read-write connected-folder attach.
+///
+/// Raised while the gateway's `connected_folders.allow_read_write` is off. The
+/// error metadata carries `reason_code = read_write_disabled`.
+pub const READ_WRITE_DISABLED: &str = "READ_WRITE_DISABLED";
+
 /// Decode supported details without trusting inconsistent envelopes or delays.
 /// Unknown and malformed details remain available on the original status.
 pub fn decode_details(status: &Status) -> Option<ErrorDetails> {

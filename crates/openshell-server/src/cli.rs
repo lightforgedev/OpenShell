@@ -712,6 +712,12 @@ fn assemble_server_config(
     {
         config.audit = audit;
     }
+    if let Some(connected_folders) = file
+        .as_ref()
+        .and_then(|f| f.openshell.gateway.connected_folders)
+    {
+        config.connected_folders = connected_folders;
+    }
     config.mtls_auth.enabled = mtls_auth_enabled;
     config.mtls_auth.operator_enabled = args.enable_operator_auth;
     config.mtls_auth.discovery_enabled = discovery_auth_enabled(file);
@@ -6584,6 +6590,55 @@ mem_mib = "not-a-number"
                         .expect("server config is prepared");
                     assert_eq!(prepared.config.enable_child_sandboxes, enabled, "{settings}");
                     assert_eq!(prepared.config.max_concurrent_children, limit, "{settings}");
+                }
+            });
+    }
+
+    #[test]
+    fn server_config_reads_connected_folders_read_write_switch() {
+        let state = tempfile::tempdir().unwrap();
+        let tls = tempfile::tempdir().unwrap();
+        Environment::new()
+            .set("XDG_STATE_HOME", state.path().to_str().unwrap())
+            .set("OPENSHELL_LOCAL_TLS_DIR", tls.path().to_str().unwrap())
+            .run(|| {
+                let state = std::path::PathBuf::from(std::env::var_os("XDG_STATE_HOME").unwrap());
+                let config_path = state.join("gateway.toml");
+                // Omitted or empty means off; only an explicit true turns it on.
+                let cases = [
+                    ("", false),
+                    ("[openshell.gateway.connected_folders]\n", false),
+                    (
+                        "[openshell.gateway.connected_folders]\nallow_read_write = false\n",
+                        false,
+                    ),
+                    (
+                        "[openshell.gateway.connected_folders]\nallow_read_write = true\n",
+                        true,
+                    ),
+                ];
+                for (settings, allowed) in cases {
+                    std::fs::write(
+                        &config_path,
+                        format!("[openshell]\nversion = 2\n[openshell.gateway]\n{settings}"),
+                    )
+                    .unwrap();
+                    let (mut args, matches) = parse_with_args(&[
+                        "openshell-gateway",
+                        "--config",
+                        config_path.to_str().unwrap(),
+                        "--db-url",
+                        "sqlite::memory:",
+                        "--compute-driver",
+                        "podman",
+                        "--disable-tls",
+                    ]);
+                    let prepared = super::prepare_server_config(&mut args, &matches)
+                        .expect("server config is prepared");
+                    assert_eq!(
+                        prepared.config.connected_folders.allow_read_write, allowed,
+                        "{settings}"
+                    );
                 }
             });
     }

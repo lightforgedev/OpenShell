@@ -2155,7 +2155,10 @@ impl ProviderReadinessArgs {
 
 #[derive(Subcommand, Debug)]
 enum SandboxFolderCommands {
-    /// Attach a host folder read-only at `<workspace>/connected/<NAME>`.
+    /// Attach a host folder at `<workspace>/connected/<NAME>`, read-only unless
+    /// `--read-write` is given. Attaching an attached folder again changes its
+    /// mode, so repeating the command without `--read-write` returns it to
+    /// read-only.
     #[command(help_template = LEAF_HELP_TEMPLATE, next_help_heading = "FLAGS")]
     Attach {
         /// Sandbox name.
@@ -2169,6 +2172,11 @@ enum SandboxFolderCommands {
         /// Absolute, canonical host path (no symlinks).
         #[arg(long)]
         path: String,
+
+        /// Mount read-write. The gateway refuses it unless its
+        /// `connected_folders.allow_read_write` is set.
+        #[arg(long)]
+        read_write: bool,
     },
 
     /// Detach a connected folder.
@@ -4276,12 +4284,14 @@ async fn run_async() -> Result<()> {
                                 sandbox,
                                 name,
                                 path,
+                                read_write,
                             } => {
                                 run::sandbox_folder_attach(
                                     endpoint,
                                     &sandbox,
                                     &name,
                                     &path,
+                                    read_write,
                                     &cli.workspace,
                                     &tls,
                                 )
@@ -5160,6 +5170,7 @@ mod tests {
                     sandbox,
                     name,
                     path,
+                    read_write,
                 })),
             ..
         }) = cli.command
@@ -5169,6 +5180,31 @@ mod tests {
         assert_eq!(sandbox, "work-sandbox");
         assert_eq!(name, "docs");
         assert_eq!(path, "/Users/dev/docs");
+        assert!(!read_write, "read-only is the default");
+
+        let cli = Cli::try_parse_from([
+            "openshell",
+            "sandbox",
+            "folder",
+            "attach",
+            "work-sandbox",
+            "--name",
+            "docs",
+            "--path",
+            "/Users/dev/docs",
+            "--read-write",
+        ])
+        .expect("sandbox folder attach --read-write should parse");
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Sandbox {
+                command: Some(SandboxCommands::Folder(SandboxFolderCommands::Attach {
+                    read_write: true,
+                    ..
+                })),
+                ..
+            })
+        ));
 
         let cli = Cli::try_parse_from([
             "openshell",
@@ -5189,22 +5225,6 @@ mod tests {
                 ..
             })
         ));
-        assert!(
-            Cli::try_parse_from([
-                "openshell",
-                "sandbox",
-                "folder",
-                "attach",
-                "s",
-                "--name",
-                "docs",
-                "--path",
-                "/x",
-                "--read-write",
-            ])
-            .is_err(),
-            "v1 is read-only only"
-        );
     }
 
     #[test]

@@ -369,6 +369,22 @@ pub struct ServerState {
     /// Active SSH tunnel connection counts per sandbox id.
     pub ssh_connections_by_sandbox: Mutex<HashMap<String, u32>>,
 
+    /// Sandboxes fenced because a connected folder could not be settled to a
+    /// verified read-only mount or detached. A fenced sandbox accepts no
+    /// start, exec, SSH or forward, and no read-write attach, until every
+    /// affected folder is settled (a verified read-only attach or a detach of
+    /// that folder; nothing else clears it). Each entry lists the affected
+    /// folders. Isolation also writes `pending` on those folder records, which
+    /// fences the same way after a restart.
+    pub(crate) fenced_sandboxes: Mutex<HashMap<String, grpc::SandboxFence>>,
+
+    /// Set when the startup settle could not list the sandboxes, so no one
+    /// knows which retained sandbox still holds a read-write folder. While
+    /// set, every sandbox is fenced (no start, exec, SSH, forward or
+    /// read-write attach); a background retry of the listing clears it after
+    /// a successful settle.
+    pub(crate) connected_folder_startup_unsettled: AtomicBool,
+
     /// Active service forward connection counts per sandbox id.
     pub service_connections_by_sandbox: Mutex<HashMap<String, u32>>,
 
@@ -727,6 +743,8 @@ impl ServerState {
             telemetry: telemetry::TelemetryState::new(),
             ssh_connections_by_token: Mutex::new(HashMap::new()),
             ssh_connections_by_sandbox: Mutex::new(HashMap::new()),
+            fenced_sandboxes: Mutex::new(HashMap::new()),
+            connected_folder_startup_unsettled: AtomicBool::new(false),
             service_connections_by_sandbox: Mutex::new(HashMap::new()),
             supervisor_sessions,
             gateway_shutting_down: AtomicBool::new(false),
@@ -1076,6 +1094,13 @@ pub(crate) async fn run_server(
         oidc_cache,
         credentials,
     )?;
+    // Start fenced: until the first startup scan has settled the connected
+    // folders (or handed unresolved sandboxes to their own fences), nobody
+    // knows which retained sandbox still holds a read-write folder. The
+    // gateway serves supervisors and read-only attaches meanwhile; start,
+    // exec, SSH, forward and read-write attach refuse. The scan clears this
+    // right after it succeeds.
+    state.connected_folder_startup_unsettled = AtomicBool::new(true);
     state.middleware_registry = middleware_registry;
     state.supervisor_session_config = config_file
         .as_ref()
@@ -1516,6 +1541,12 @@ pub(crate) async fn run_server(
         .await
     {
         warn!(error = %err, "Failed to start persisted sandboxes during startup");
+    }
+
+    // Read-write connected folders never survive a restart: return any the
+    // spec still records as read-write to read-only.
+    if let Err(err) = grpc::downgrade_read_write_connected_folders(&state).await {
+        warn!(error = %err, "Failed to downgrade read-write connected folders during startup");
     }
 
     startup_tx.send_replace(true);

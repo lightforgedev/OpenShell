@@ -411,6 +411,9 @@ pub struct Config {
     /// Optional details gateway mutation records capture.
     pub audit: GatewayAuditConfig,
 
+    /// Connected-folder policy owned by the gateway operator.
+    pub connected_folders: ConnectedFoldersConfig,
+
     /// Gateway-minted sandbox JWT configuration. When `Some`, the gateway
     /// loads the signing key from disk and accepts gateway-issued sandbox
     /// JWTs as `Principal::Sandbox`. Required for the per-sandbox identity
@@ -767,6 +770,20 @@ pub struct OidcConfig {
     /// Keycloak: `scope` (space-delimited string). Okta: `scp` (JSON array).
     #[serde(default)]
     pub scopes_claim: String,
+}
+
+/// `[openshell.gateway.connected_folders]`: operator policy for host folders.
+///
+/// Only the gateway's configuration file sets it; no RPC, sandbox or
+/// environment variable the sandbox controls can change it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectedFoldersConfig {
+    /// Allow `AttachConnectedFolder` with `read_only = false`. Defaults to
+    /// false: every folder is read-only and a read-write request is refused
+    /// with `READ_WRITE_DISABLED`.
+    #[serde(default)]
+    pub allow_read_write: bool,
 }
 
 /// `[openshell.gateway.audit]`: optional details OCSF records capture.
@@ -1414,6 +1431,7 @@ impl Config {
             provider_profile_sources: vec![GatewayProviderProfileSourceConfig::User],
             mtls_auth: MtlsAuthConfig::default(),
             audit: GatewayAuditConfig::default(),
+            connected_folders: ConnectedFoldersConfig::default(),
             gateway_jwt: None,
             spiffe_broker: None,
             database_url: String::new(),
